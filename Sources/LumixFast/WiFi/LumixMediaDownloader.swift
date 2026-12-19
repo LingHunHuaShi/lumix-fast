@@ -229,15 +229,19 @@ public final class LumixMediaDownloader: NSObject, @unchecked Sendable {
         }
     }
 
-    /// Structured, cancellation-propagating fetch for lightweight thumbnails (`DT*.JPG`) and previews (`DL*.JPG`).
-    /// When a cell scrolls off-screen or preview mode activates, `Task` cancellation immediately cancels
-    /// both the `AsyncSemaphore` waiter AND the underlying `URLSessionDataTask` socket!
-    public func fetchSmallMediaData(
+    public struct SmallMediaPayload: Sendable {
+        public let data: Data
+        public let httpOrientation: Int?
+        public let extraXHeaders: String
+    }
+
+    /// Structured, cancellation-propagating fetch returning both image bytes and any camera HTTP rotation header.
+    public func fetchSmallMediaPayload(
         url: URL,
         convertHeader: String? = nil,
         highPriority: Bool = true,
         isPreview: Bool = false
-    ) async throws -> Data {
+    ) async throws -> SmallMediaPayload {
         try Task.checkCancellation()
         if !isPreview {
             try await thumbPauseGate.waitIfPaused()
@@ -279,7 +283,7 @@ public final class LumixMediaDownloader: NSObject, @unchecked Sendable {
             }
 
             do {
-                let data = try await executeCancelableDataRequest(
+                let payload = try await executeCancelableDataRequest(
                     request,
                     on: targetSession,
                     trackAsThumb: !isPreview,
@@ -287,8 +291,9 @@ public final class LumixMediaDownloader: NSObject, @unchecked Sendable {
                 )
                 if isPreview {
                     let ms = Int(Date().timeIntervalSince(startTime) * 1000)
-                    let kb = data.count / 1024
-                    DebugLogger.shared.info("Perf", "Wi-Fi 预览 \(url.lastPathComponent): \(kb) KB, \(ms) ms")
+                    let kb = payload.data.count / 1024
+                    let orientHint = payload.httpOrientation.map { ", hdrOrient=\($0)" } ?? ""
+                    DebugLogger.shared.info("Perf", "Wi-Fi 预览 \(url.lastPathComponent): \(kb) KB, \(ms) ms\(orientHint)")
                 } else {
                     let n = taskLock.withLock { () -> Int in
                         loggedThumbCount += 1
@@ -296,10 +301,12 @@ public final class LumixMediaDownloader: NSObject, @unchecked Sendable {
                     }
                     if n <= 5 || n % 25 == 0 {
                         let ms = Int(Date().timeIntervalSince(startTime) * 1000)
-                        DebugLogger.shared.info("Perf", "Wi-Fi 缩略图 #\(n) \(url.lastPathComponent): \(data.count / 1024) KB, \(ms) ms")
+                        let binOrient = ImageThumbnailCache.parseEXIFOrientationFromJPEGOrTIFF(payload.data) ?? 1
+                        let hdrPart = payload.extraXHeaders.isEmpty ? "" : ", hdr={\(payload.extraXHeaders)}"
+                        DebugLogger.shared.info("Perf", "Wi-Fi 缩略图 #\(n) \(url.lastPathComponent): \(payload.data.count / 1024) KB, \(ms) ms (exif=\(binOrient)\(hdrPart))")
                     }
                 }
-                return data
+                return payload
             } catch {
                 lastError = error
                 if Task.isCancelled { throw CancellationError() }
@@ -311,12 +318,26 @@ public final class LumixMediaDownloader: NSObject, @unchecked Sendable {
         throw lastError
     }
 
+    public func fetchSmallMediaData(
+        url: URL,
+        convertHeader: String? = nil,
+        highPriority: Bool = true,
+        isPreview: Bool = false
+    ) async throws -> Data {
+        try await fetchSmallMediaPayload(
+            url: url,
+            convertHeader: convertHeader,
+            highPriority: highPriority,
+            isPreview: isPreview
+        ).data
+    }
+
     private func executeCancelableDataRequest(
         _ request: URLRequest,
         on targetSession: URLSession,
         trackAsThumb: Bool,
         priority: Float
-    ) async throws -> Data {
+    ) async throws -> SmallMediaPayload {
         let token = UUID()
         final class TaskBox: @unchecked Sendable {
             private let boxLock = NSLock()
@@ -367,7 +388,24 @@ public final class LumixMediaDownloader: NSObject, @unchecked Sendable {
                         )
                         return
                     }
-                    continuation.resume(returning: data)
+                    var httpOrient: Int?
+                    var xHeaders: [String] = []
+                    for (rawKey, rawVal) in http.allHeaderFields {
+                        let key = "\(rawKey)"
+                        let val = "\(rawVal)"
+                        let lower = key.lowercased()
+                        if lower.contains("rotat") || lower.contains("orient") {
+                            httpOrient = ImageThumbnailCache.exifOrientation(fromHeaderValue: val)
+                        }
+                        if lower.hasPrefix("x-") {
+                            xHeaders.append("\(key)=\(val)")
+                        }
+                    }
+                    continuation.resume(returning: SmallMediaPayload(
+                        data: data,
+                        httpOrientation: httpOrient,
+                        extraXHeaders: xHeaders.joined(separator: ";")
+                    ))
                 }
                 dt.priority = priority
                 if trackAsThumb {

@@ -233,10 +233,11 @@ public final class USBPTPCameraSource: NSObject, CameraPhotoSource, @unchecked S
 
         // Fast path (iOS 17+ Mass Storage — S5M2 PC(Storage) & SD readers):
         // Request a direct kernel filesystem URL for the file (zero XPC image serialization!),
-        // then read ONLY the first 64 KB for the embedded 160x120 EXIF thumbnail (~2-5ms!).
+        // then read ONLY the first 64 KB for the embedded 160x120 EXIF thumbnail (~2-5ms!)
+        // with deterministic IFD0 orientation applied so portrait shots are ALWAYS upright!
         if let fileURL = await requestDirectFileURL(for: file) {
             let prio: TaskPriority = highPriority ? .userInitiated : .utility
-            let extracted: (image: UIImage, methodTag: String)? = await Task.detached(priority: prio) {
+            let extracted: (image: UIImage, methodTag: String, exifOrientation: Int)? = await Task.detached(priority: prio) {
                 let scoped = fileURL.startAccessingSecurityScopedResource()
                 defer { if scoped { fileURL.stopAccessingSecurityScopedResource() } }
                 return ImageThumbnailCache.extractFastListThumbnail(
@@ -246,19 +247,30 @@ public final class USBPTPCameraSource: NSObject, CameraPhotoSource, @unchecked S
             }.value
 
             if let extracted {
-                logThumbPerf(filename: filename, image: extracted.image, bytes: nil, tag: "msc-\(extracted.methodTag)", since: t0)
+                logThumbPerf(
+                    filename: filename,
+                    image: extracted.image,
+                    bytes: nil,
+                    tag: "msc-\(extracted.methodTag),orient=\(extracted.exifOrientation)",
+                    since: t0
+                )
                 return extracted.image
             }
         }
 
         // Fallback (pure PTP cameras): pass `options: nil` so ImageCaptureCore returns native fast GetThumb (~10 KB)
-        // WITHOUT reading or downsampling the full 10-30 MB file!
+        // WITHOUT reading or downsampling the full 10-30 MB file, and apply `file.orientation` from IC!
         let data = try await fetchICThumbnailData(for: file, options: nil, fallbackName: item.primaryFilename)
+        let icOrientation = Int(file.orientation.rawValue)
         let img = await Task.detached(priority: highPriority ? .userInitiated : .utility) {
-            ImageThumbnailCache.decodeImage(from: data, maxPixelSize: ThumbnailTier.listMaxPixelSize)
+            ImageThumbnailCache.decodeImage(
+                from: data,
+                maxPixelSize: ThumbnailTier.listMaxPixelSize,
+                fallbackEXIFOrientation: icOrientation
+            )
         }.value
         guard let img else { throw CameraSourceError.resourceUnavailable(item.primaryFilename) }
-        logThumbPerf(filename: filename, image: img, bytes: data.count, tag: "ic-getthumb", since: t0)
+        logThumbPerf(filename: filename, image: img, bytes: data.count, tag: "ic-getthumb,orient=\(icOrientation)", since: t0)
         return img
     }
 
@@ -314,8 +326,13 @@ public final class USBPTPCameraSource: NSObject, CameraPhotoSource, @unchecked S
             .imageSourceThumbnailMaxPixelSize: ThumbnailTier.previewMaxPixelSize
         ]
         let data = try await fetchICThumbnailData(for: targetFile, options: options, fallbackName: item.primaryFilename)
+        let icOrientation = Int(targetFile.orientation.rawValue)
         let img = await Task.detached(priority: .userInitiated) {
-            ImageThumbnailCache.decodeImage(from: data, maxPixelSize: ThumbnailTier.previewMaxPixelSize)
+            ImageThumbnailCache.decodeImage(
+                from: data,
+                maxPixelSize: ThumbnailTier.previewMaxPixelSize,
+                fallbackEXIFOrientation: icOrientation
+            )
         }.value
         guard let img else { throw CameraSourceError.resourceUnavailable(item.primaryFilename) }
         let ms = Int(Date().timeIntervalSince(t0) * 1000)

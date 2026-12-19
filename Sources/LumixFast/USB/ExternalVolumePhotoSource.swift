@@ -148,7 +148,7 @@ public final class ExternalVolumePhotoSource: CameraPhotoSource, @unchecked Send
         }
         let t0 = Date()
         let prio: TaskPriority = highPriority ? .userInitiated : .utility
-        let result: (image: UIImage, methodTag: String) = try await Task.detached(priority: prio) {
+        let result: (image: UIImage, methodTag: String, exifOrientation: Int) = try await Task.detached(priority: prio) {
             // Tier 1 (List Grid): read ONLY first 64 KB for JPG embedded EXIF thumbnail (~2-5ms over USB!)
             if let extracted = ImageThumbnailCache.extractFastListThumbnail(
                 fromFileURL: targetURL,
@@ -167,7 +167,7 @@ public final class ExternalVolumePhotoSource: CameraPhotoSource, @unchecked Send
             let ms = Int(Date().timeIntervalSince(t0) * 1000)
             let w = result.image.cgImage?.width ?? Int(result.image.size.width)
             let h = result.image.cgImage?.height ?? Int(result.image.size.height)
-            DebugLogger.shared.info("Perf", "USB目录 缩略图 #\(n) \(targetURL.lastPathComponent): \(w)x\(h), \(ms) ms (\(result.methodTag))")
+            DebugLogger.shared.info("Perf", "USB目录 缩略图 #\(n) \(targetURL.lastPathComponent): \(w)x\(h), \(ms) ms (\(result.methodTag),orient=\(result.exifOrientation))")
         }
         return result.image
     }

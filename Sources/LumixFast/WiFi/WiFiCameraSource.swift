@@ -1,4 +1,5 @@
 import Foundation
+import UIKit
 
 /// Full Wi-Fi 5GHz `CameraPhotoSource` implementation for Panasonic Lumix S5M2 (firmware 3.74)
 /// and compatible Lumix bodies.
@@ -512,6 +513,48 @@ public final class WiFiCameraSource: CameraPhotoSource, @unchecked Sendable {
     }
 
     // MARK: - Media Fetch & Streaming Download
+
+    public func loadThumbnailImage(for item: CameraPhotoItem, highPriority: Bool) async throws -> UIImage {
+        let payload: LumixMediaDownloader.SmallMediaPayload
+        if let url = item.thumbnailResource?.url ?? item.previewResource?.url {
+            payload = try await downloader.fetchSmallMediaPayload(url: url, highPriority: highPriority, isPreview: false)
+        } else if let url = item.jpgResource?.url {
+            payload = try await downloader.fetchSmallMediaPayload(url: url, convertHeader: "SmallSize", highPriority: highPriority, isPreview: false)
+        } else {
+            throw CameraSourceError.resourceUnavailable(item.primaryFilename)
+        }
+
+        let img = await Task.detached(priority: highPriority ? .userInitiated : .utility) {
+            ImageThumbnailCache.decodeImage(
+                from: payload.data,
+                maxPixelSize: ThumbnailTier.listMaxPixelSize,
+                fallbackEXIFOrientation: payload.httpOrientation
+            )
+        }.value
+        guard let img else { throw CameraSourceError.resourceUnavailable(item.primaryFilename) }
+        return img
+    }
+
+    public func loadPreviewImage(for item: CameraPhotoItem) async throws -> UIImage {
+        let payload: LumixMediaDownloader.SmallMediaPayload
+        if let url = item.previewResource?.url ?? item.thumbnailResource?.url {
+            payload = try await downloader.fetchSmallMediaPayload(url: url, highPriority: true, isPreview: true)
+        } else if let url = item.jpgResource?.url {
+            payload = try await downloader.fetchSmallMediaPayload(url: url, convertHeader: "MediumSize", highPriority: true, isPreview: true)
+        } else {
+            throw CameraSourceError.resourceUnavailable(item.primaryFilename)
+        }
+
+        let img = await Task.detached(priority: .userInitiated) {
+            ImageThumbnailCache.decodeImage(
+                from: payload.data,
+                maxPixelSize: ThumbnailTier.previewMaxPixelSize,
+                fallbackEXIFOrientation: payload.httpOrientation
+            )
+        }.value
+        guard let img else { throw CameraSourceError.resourceUnavailable(item.primaryFilename) }
+        return img
+    }
 
     public func loadThumbnailData(for item: CameraPhotoItem, highPriority: Bool) async throws -> Data {
         // Tier 1 (List Grid): strictly smallest thumbnail DT*.JPG (CAM_TN, 160x120, ~5-15 KB);

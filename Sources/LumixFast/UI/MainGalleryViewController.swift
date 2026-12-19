@@ -1,8 +1,8 @@
 import UIKit
 import UniformTypeIdentifiers
 
-/// Minimalist native UIKit gallery controller uniting Wi-Fi 5GHz, USB PTP (ImageCaptureCore),
-/// and USB External Storage under `CameraPhotoSource`.
+/// Minimalist Liquid Glass native UIKit gallery controller uniting Wi-Fi 5GHz,
+/// USB Auto (ImageCaptureCore), and USB External Storage under `CameraPhotoSource`.
 @MainActor
 public final class MainGalleryViewController: UIViewController {
     // MARK: - Sources & Services
@@ -35,32 +35,43 @@ public final class MainGalleryViewController: UIViewController {
     private var isTransferring = false
     private var latestState: CameraConnectionState = .disconnected(reason: nil)
     private var catalogLoading: CatalogLoadingProgress = .idle
+    private var cachedDiskUsageBytes: Int64 = 0
 
     private var prefetchTasks: [String: Task<Void, Never>] = [:]
     private let haptic = UISelectionFeedbackGenerator()
     private let notificationHaptic = UINotificationFeedbackGenerator()
 
-    // MARK: - UI Components
+    // MARK: - Liquid Glass UI Hierarchy
 
+    private let backdropView = LiquidGlassBackdropView()
+
+    // Floating top Liquid Glass island stack (photos scroll & refract underneath!)
+    private let floatingHeaderStack: UIStackView = {
+        let s = UIStackView()
+        s.axis = .vertical
+        s.spacing = 8
+        s.translatesAutoresizingMaskIntoConstraints = false
+        return s
+    }()
+
+    private let linkGlass = LiquidGlassView(tone: .regular, cornerRadius: 19, isCapsule: true, interactive: true)
     private let linkSegmentControl: UISegmentedControl = {
         let sc = UISegmentedControl(items: CameraLinkType.allCases.map(\.shortLabel))
         sc.selectedSegmentIndex = 0
+        LiquidGlassFactory.styleSegmentedControl(sc)
         sc.translatesAutoresizingMaskIntoConstraints = false
         return sc
     }()
 
-    private let statusCard: UIView = {
-        let v = UIView()
-        v.backgroundColor = .secondarySystemBackground
-        v.layer.cornerRadius = 12
-        v.translatesAutoresizingMaskIntoConstraints = false
-        return v
-    }()
+    private let statusGlass = LiquidGlassView(tone: .regular, cornerRadius: 20, isCapsule: false, interactive: false)
 
     private let statusDot: UIView = {
         let v = UIView()
         v.backgroundColor = .systemGray
         v.layer.cornerRadius = 5
+        v.layer.shadowRadius = 4
+        v.layer.shadowOffset = .zero
+        v.layer.shadowOpacity = 0.0
         v.translatesAutoresizingMaskIntoConstraints = false
         return v
     }()
@@ -78,23 +89,27 @@ public final class MainGalleryViewController: UIViewController {
         let sc = UISegmentedControl(items: ["SD1", "SD2"])
         sc.selectedSegmentIndex = 0
         sc.isHidden = true
+        LiquidGlassFactory.styleSegmentedControl(sc, compact: true)
         sc.translatesAutoresizingMaskIntoConstraints = false
         return sc
     }()
 
-    private let connectButton: UIButton = {
-        var cfg = UIButton.Configuration.filled()
-        cfg.cornerStyle = .capsule
-        cfg.buttonSize = .small
-        cfg.title = "连接"
-        let b = UIButton(configuration: cfg)
-        b.translatesAutoresizingMaskIntoConstraints = false
-        return b
+    private let connectButton: LiquidGlassInteractiveButton = {
+        LiquidGlassFactory.makeGlassActionButton(
+            title: "连接",
+            systemImage: nil,
+            prominent: true,
+            accentColor: .systemBlue,
+            mini: true
+        )
     }()
+
+    private let controlsGlass = LiquidGlassView(tone: .regular, cornerRadius: 20, isCapsule: false, interactive: false)
 
     private let filterControl: UISegmentedControl = {
         let sc = UISegmentedControl(items: PhotoFilter.allCases.map(\.title))
         sc.selectedSegmentIndex = 0
+        LiquidGlassFactory.styleSegmentedControl(sc, compact: true)
         sc.translatesAutoresizingMaskIntoConstraints = false
         return sc
     }()
@@ -102,7 +117,7 @@ public final class MainGalleryViewController: UIViewController {
     private let quickActionStack: UIStackView = {
         let s = UIStackView()
         s.axis = .horizontal
-        s.spacing = 8
+        s.spacing = 6
         s.alignment = .center
         s.translatesAutoresizingMaskIntoConstraints = false
         return s
@@ -156,6 +171,8 @@ public final class MainGalleryViewController: UIViewController {
         return v
     }()
 
+    private let emptyCardGlass = LiquidGlassView(tone: .regular, cornerRadius: 28, isCapsule: false, interactive: false)
+
     private let emptyLoadingSpinner: UIActivityIndicatorView = {
         let ai = UIActivityIndicatorView(style: .large)
         ai.hidesWhenStopped = true
@@ -167,14 +184,14 @@ public final class MainGalleryViewController: UIViewController {
     private let emptyIconView: UIImageView = {
         let cfg = UIImage.SymbolConfiguration(pointSize: 42, weight: .light)
         let iv = UIImageView(image: UIImage(systemName: "camera.aperture", withConfiguration: cfg))
-        iv.tintColor = .tertiaryLabel
+        iv.tintColor = .systemBlue
         iv.translatesAutoresizingMaskIntoConstraints = false
         return iv
     }()
 
     private let emptyTitleLabel: UILabel = {
         let l = UILabel()
-        l.font = .systemFont(ofSize: 17, weight: .semibold)
+        l.font = .systemFont(ofSize: 17.5, weight: .semibold)
         l.textColor = .label
         l.textAlignment = .center
         l.translatesAutoresizingMaskIntoConstraints = false
@@ -191,13 +208,14 @@ public final class MainGalleryViewController: UIViewController {
         return l
     }()
 
-    private let emptyCTAButton: UIButton = {
-        var cfg = UIButton.Configuration.filled()
-        cfg.cornerStyle = .large
-        cfg.buttonSize = .medium
-        cfg.title = "连接 Lumix S5M2"
-        let b = UIButton(configuration: cfg)
-        b.translatesAutoresizingMaskIntoConstraints = false
+    private let emptyCTAButton: LiquidGlassInteractiveButton = {
+        let b = LiquidGlassFactory.makeGlassActionButton(
+            title: "连接 Lumix S5M2",
+            systemImage: "bolt.horizontal.fill",
+            prominent: true,
+            accentColor: .systemBlue
+        )
+        b.heightAnchor.constraint(equalToConstant: 44).isActive = true
         return b
     }()
 
@@ -209,7 +227,7 @@ public final class MainGalleryViewController: UIViewController {
     public override func viewDidLoad() {
         super.viewDidLoad()
         title = "LumixFast"
-        view.backgroundColor = .systemBackground
+        view.backgroundColor = .clear
 
         setupNavigationBar()
         setupCollectionView()
@@ -221,14 +239,37 @@ public final class MainGalleryViewController: UIViewController {
         Task {
             importedKeys = await ImportHistoryStore.shared.allImportedKeys()
             applyFilterAndReload()
+            await refreshDiskCacheUsageAndMenu()
+        }
+    }
+
+    public override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        // Keep full-bleed photo grid starting cleanly below floating Liquid Glass header
+        // while allowing scrolling photos to glide & refract right underneath the floating glass!
+        let headerBottom = floatingHeaderStack.frame.maxY
+        let topInset = max(0, headerBottom - view.safeAreaInsets.top + 8)
+        if abs(collectionView.contentInset.top - topInset) > 0.5 {
+            let wasAtTop = collectionView.contentOffset.y <= -collectionView.adjustedContentInset.top + 2
+            collectionView.contentInset.top = topInset
+            collectionView.verticalScrollIndicatorInsets.top = topInset
+            if wasAtTop {
+                collectionView.contentOffset.y = -collectionView.adjustedContentInset.top
+            }
         }
     }
 
     // MARK: - Setup
 
     private func setupNavigationBar() {
+        LiquidGlassFactory.configureTransparentNavigationBar(navigationController?.navigationBar)
         rebuildSettingsMenu()
         updateNavRightButtons()
+    }
+
+    private func refreshDiskCacheUsageAndMenu() async {
+        cachedDiskUsageBytes = await ImageThumbnailCache.shared.currentDiskUsageBytes()
+        rebuildSettingsMenu()
     }
 
     private func rebuildSettingsMenu() {
@@ -250,8 +291,55 @@ public final class MainGalleryViewController: UIViewController {
             children: albumActions
         )
 
+        let currentCapMB = ImageThumbnailCache.shared.diskLimitMB
+        let usedText = ByteCountFormatter.string(fromByteCount: cachedDiskUsageBytes, countStyle: .file)
+        let cacheSubtitle = (currentCapMB == 0)
+            ? "已关闭（仅内存）"
+            : "已用 \(usedText) / 上限 \(currentCapMB) MB"
+
+        var cacheActions: [UIAction] = ImageThumbnailCache.presetDiskLimitsMB.map { mb in
+            let label: String
+            if mb == 0 {
+                label = "关闭本地缓存（仅内存）"
+            } else if mb == ImageThumbnailCache.defaultDiskLimitMB {
+                label = "\(mb) MB（推荐）"
+            } else {
+                label = "\(mb) MB"
+            }
+            return UIAction(
+                title: label,
+                state: (currentCapMB == mb) ? .on : .off
+            ) { [weak self] _ in
+                ImageThumbnailCache.shared.setDiskLimitMB(mb)
+                Task { [weak self] in
+                    try? await Task.sleep(nanoseconds: 150_000_000)
+                    await self?.refreshDiskCacheUsageAndMenu()
+                }
+                self?.showToast(mb == 0 ? "已关闭缩略图本地缓存" : "缩略图本地缓存上限已设为 \(mb) MB")
+            }
+        }
+
+        let isCustomCap = !ImageThumbnailCache.presetDiskLimitsMB.contains(currentCapMB)
+        cacheActions.append(
+            UIAction(
+                title: isCustomCap ? "自定义容量（当前 \(currentCapMB) MB）..." : "自定义容量 (MB)...",
+                image: UIImage(systemName: "slider.horizontal.3"),
+                state: isCustomCap ? .on : .off
+            ) { [weak self] _ in
+                self?.presentCustomCacheLimitAlert()
+            }
+        )
+
+        let cacheMenu = UIMenu(
+            title: "缩略图本地缓存上限",
+            subtitle: cacheSubtitle,
+            image: UIImage(systemName: "internaldrive"),
+            children: cacheActions
+        )
+
         let settingsMenu = UIMenu(title: "设置与工具", children: [
             albumMenu,
+            cacheMenu,
             UIAction(title: "设置 Wi-Fi 相机 IP", image: UIImage(systemName: "network")) { [weak self] _ in
                 self?.presentIPSettingsAlert()
             },
@@ -261,9 +349,13 @@ public final class MainGalleryViewController: UIViewController {
             UIAction(title: "展开/折叠 Debug 日志", image: UIImage(systemName: "terminal")) { [weak self] _ in
                 self?.debugDrawer.toggleExpanded()
             },
-            UIAction(title: "清空内存缩略图缓存", image: UIImage(systemName: "trash")) { [weak self] _ in
+            UIAction(title: "清空缩略图缓存（内存+本地）", image: UIImage(systemName: "trash")) { [weak self] _ in
                 ImageThumbnailCache.shared.clearAll()
-                self?.showToast("已清空内存缩略图缓存")
+                Task { [weak self] in
+                    try? await Task.sleep(nanoseconds: 150_000_000)
+                    await self?.refreshDiskCacheUsageAndMenu()
+                }
+                self?.showToast("已清空全部缩略图缓存")
             },
             UIAction(title: "重置已导入记录", image: UIImage(systemName: "arrow.counterclockwise"), attributes: .destructive) { [weak self] _ in
                 Task { [weak self] in
@@ -301,7 +393,7 @@ public final class MainGalleryViewController: UIViewController {
         let layout = UICollectionViewCompositionalLayout { _, env in
             let width = env.container.effectiveContentSize.width
             let columns: Int = width >= 410 ? 4 : 3
-            let spacing: CGFloat = 2
+            let spacing: CGFloat = 5
             let fraction = 1.0 / CGFloat(columns)
 
             let itemSize = NSCollectionLayoutSize(
@@ -319,12 +411,12 @@ public final class MainGalleryViewController: UIViewController {
 
             let section = NSCollectionLayoutSection(group: group)
             section.interGroupSpacing = spacing
-            section.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 0, bottom: 180, trailing: 0)
+            section.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 8, bottom: 200, trailing: 8)
             return section
         }
 
         collectionView = UICollectionView(frame: .zero, collectionViewLayout: layout)
-        collectionView.backgroundColor = .systemBackground
+        collectionView.backgroundColor = .clear
         collectionView.translatesAutoresizingMaskIntoConstraints = false
         collectionView.register(PhotoGridCell.self, forCellWithReuseIdentifier: PhotoGridCell.reuseIdentifier)
         collectionView.delegate = self
@@ -360,19 +452,20 @@ public final class MainGalleryViewController: UIViewController {
     }
 
     private func setupLayout() {
-        view.addSubview(linkSegmentControl)
-        view.addSubview(statusCard)
-        view.addSubview(filterControl)
-        view.addSubview(quickActionStack)
+        // Full-bleed optical backdrop + full-bleed photo grid underneath floating Liquid Glass islands
+        view.addSubview(backdropView)
         view.addSubview(collectionView)
         view.addSubview(emptyStateView)
+        view.addSubview(floatingHeaderStack)
         view.addSubview(transferBar)
         view.addSubview(debugDrawer)
 
-        statusCard.addSubview(statusDot)
-        statusCard.addSubview(statusLabel)
-        statusCard.addSubview(sdSlotControl)
-        statusCard.addSubview(connectButton)
+        linkGlass.contentView.addSubview(linkSegmentControl)
+
+        statusGlass.contentView.addSubview(statusDot)
+        statusGlass.contentView.addSubview(statusLabel)
+        statusGlass.contentView.addSubview(sdSlotControl)
+        statusGlass.contentView.addSubview(connectButton)
 
         let spacer = UIView()
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
@@ -383,74 +476,95 @@ public final class MainGalleryViewController: UIViewController {
         quickActionStack.addArrangedSubview(selectAllButton)
         quickActionStack.addArrangedSubview(clearSelectionButton)
 
+        let controlsInner = UIStackView(arrangedSubviews: [filterControl, quickActionStack])
+        controlsInner.axis = .vertical
+        controlsInner.spacing = 6
+        controlsInner.translatesAutoresizingMaskIntoConstraints = false
+        controlsGlass.contentView.addSubview(controlsInner)
+
+        floatingHeaderStack.addArrangedSubview(linkGlass)
+        floatingHeaderStack.addArrangedSubview(statusGlass)
+        floatingHeaderStack.addArrangedSubview(controlsGlass)
+
         let emptyStack = UIStackView(arrangedSubviews: [emptyLoadingSpinner, emptyIconView, emptyTitleLabel, emptySubtitleLabel, emptyCTAButton])
         emptyStack.axis = .vertical
         emptyStack.alignment = .center
         emptyStack.spacing = 12
-        emptyStack.setCustomSpacing(18, after: emptySubtitleLabel)
+        emptyStack.setCustomSpacing(20, after: emptySubtitleLabel)
         emptyStack.translatesAutoresizingMaskIntoConstraints = false
-        emptyStateView.addSubview(emptyStack)
+        emptyCardGlass.contentView.addSubview(emptyStack)
+        emptyStateView.addSubview(emptyCardGlass)
 
         transferBar.isHidden = true
 
         NSLayoutConstraint.activate([
-            linkSegmentControl.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 6),
-            linkSegmentControl.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 12),
-            linkSegmentControl.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -12),
+            backdropView.topAnchor.constraint(equalTo: view.topAnchor),
+            backdropView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            backdropView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            backdropView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
 
-            statusCard.topAnchor.constraint(equalTo: linkSegmentControl.bottomAnchor, constant: 8),
-            statusCard.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 12),
-            statusCard.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -12),
-
-            statusDot.leadingAnchor.constraint(equalTo: statusCard.leadingAnchor, constant: 12),
-            statusDot.centerYAnchor.constraint(equalTo: statusCard.centerYAnchor),
-            statusDot.widthAnchor.constraint(equalToConstant: 10),
-            statusDot.heightAnchor.constraint(equalToConstant: 10),
-
-            connectButton.trailingAnchor.constraint(equalTo: statusCard.trailingAnchor, constant: -10),
-            connectButton.centerYAnchor.constraint(equalTo: statusCard.centerYAnchor),
-
-            sdSlotControl.trailingAnchor.constraint(equalTo: connectButton.leadingAnchor, constant: -8),
-            sdSlotControl.centerYAnchor.constraint(equalTo: statusCard.centerYAnchor),
-            sdSlotControl.widthAnchor.constraint(equalToConstant: 86),
-            sdSlotControl.heightAnchor.constraint(equalToConstant: 26),
-
-            statusLabel.leadingAnchor.constraint(equalTo: statusDot.trailingAnchor, constant: 8),
-            statusLabel.trailingAnchor.constraint(lessThanOrEqualTo: sdSlotControl.leadingAnchor, constant: -8),
-            statusLabel.topAnchor.constraint(equalTo: statusCard.topAnchor, constant: 10),
-            statusLabel.bottomAnchor.constraint(equalTo: statusCard.bottomAnchor, constant: -10),
-
-            filterControl.topAnchor.constraint(equalTo: statusCard.bottomAnchor, constant: 8),
-            filterControl.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 12),
-            filterControl.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -12),
-
-            quickActionStack.topAnchor.constraint(equalTo: filterControl.bottomAnchor, constant: 6),
-            quickActionStack.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 14),
-            quickActionStack.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -12),
-            quickActionStack.heightAnchor.constraint(equalToConstant: 28),
-
-            collectionView.topAnchor.constraint(equalTo: quickActionStack.bottomAnchor, constant: 4),
+            collectionView.topAnchor.constraint(equalTo: view.topAnchor),
             collectionView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             collectionView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             collectionView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
 
-            emptyStateView.topAnchor.constraint(equalTo: collectionView.topAnchor),
-            emptyStateView.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 28),
-            emptyStateView.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -28),
+            floatingHeaderStack.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 4),
+            floatingHeaderStack.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 12),
+            floatingHeaderStack.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -12),
+
+            linkSegmentControl.topAnchor.constraint(equalTo: linkGlass.contentView.topAnchor, constant: 4),
+            linkSegmentControl.leadingAnchor.constraint(equalTo: linkGlass.contentView.leadingAnchor, constant: 4),
+            linkSegmentControl.trailingAnchor.constraint(equalTo: linkGlass.contentView.trailingAnchor, constant: -4),
+            linkSegmentControl.bottomAnchor.constraint(equalTo: linkGlass.contentView.bottomAnchor, constant: -4),
+
+            statusDot.leadingAnchor.constraint(equalTo: statusGlass.contentView.leadingAnchor, constant: 14),
+            statusDot.centerYAnchor.constraint(equalTo: statusGlass.contentView.centerYAnchor),
+            statusDot.widthAnchor.constraint(equalToConstant: 10),
+            statusDot.heightAnchor.constraint(equalToConstant: 10),
+
+            connectButton.trailingAnchor.constraint(equalTo: statusGlass.contentView.trailingAnchor, constant: -10),
+            connectButton.centerYAnchor.constraint(equalTo: statusGlass.contentView.centerYAnchor),
+
+            sdSlotControl.trailingAnchor.constraint(equalTo: connectButton.leadingAnchor, constant: -8),
+            sdSlotControl.centerYAnchor.constraint(equalTo: statusGlass.contentView.centerYAnchor),
+            sdSlotControl.widthAnchor.constraint(equalToConstant: 84),
+            sdSlotControl.heightAnchor.constraint(equalToConstant: 26),
+
+            statusLabel.leadingAnchor.constraint(equalTo: statusDot.trailingAnchor, constant: 9),
+            statusLabel.trailingAnchor.constraint(lessThanOrEqualTo: sdSlotControl.leadingAnchor, constant: -8),
+            statusLabel.topAnchor.constraint(equalTo: statusGlass.contentView.topAnchor, constant: 11),
+            statusLabel.bottomAnchor.constraint(equalTo: statusGlass.contentView.bottomAnchor, constant: -11),
+
+            controlsInner.topAnchor.constraint(equalTo: controlsGlass.contentView.topAnchor, constant: 8),
+            controlsInner.leadingAnchor.constraint(equalTo: controlsGlass.contentView.leadingAnchor, constant: 10),
+            controlsInner.trailingAnchor.constraint(equalTo: controlsGlass.contentView.trailingAnchor, constant: -10),
+            controlsInner.bottomAnchor.constraint(equalTo: controlsGlass.contentView.bottomAnchor, constant: -8),
+            quickActionStack.heightAnchor.constraint(equalToConstant: 28),
+
+            emptyStateView.topAnchor.constraint(equalTo: floatingHeaderStack.bottomAnchor, constant: 12),
+            emptyStateView.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 20),
+            emptyStateView.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -20),
             emptyStateView.bottomAnchor.constraint(equalTo: debugDrawer.topAnchor, constant: -16),
 
-            emptyStack.centerXAnchor.constraint(equalTo: emptyStateView.centerXAnchor),
-            emptyStack.centerYAnchor.constraint(equalTo: emptyStateView.centerYAnchor, constant: -20),
-            emptyStack.leadingAnchor.constraint(greaterThanOrEqualTo: emptyStateView.leadingAnchor),
-            emptyStack.trailingAnchor.constraint(lessThanOrEqualTo: emptyStateView.trailingAnchor),
+            emptyCardGlass.centerXAnchor.constraint(equalTo: emptyStateView.centerXAnchor),
+            emptyCardGlass.centerYAnchor.constraint(equalTo: emptyStateView.centerYAnchor, constant: -10),
+            emptyCardGlass.leadingAnchor.constraint(greaterThanOrEqualTo: emptyStateView.leadingAnchor),
+            emptyCardGlass.trailingAnchor.constraint(lessThanOrEqualTo: emptyStateView.trailingAnchor),
+            emptyCardGlass.widthAnchor.constraint(lessThanOrEqualToConstant: 360),
 
-            debugDrawer.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 10),
-            debugDrawer.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -10),
+            emptyStack.topAnchor.constraint(equalTo: emptyCardGlass.contentView.topAnchor, constant: 26),
+            emptyStack.leadingAnchor.constraint(equalTo: emptyCardGlass.contentView.leadingAnchor, constant: 22),
+            emptyStack.trailingAnchor.constraint(equalTo: emptyCardGlass.contentView.trailingAnchor, constant: -22),
+            emptyStack.bottomAnchor.constraint(equalTo: emptyCardGlass.contentView.bottomAnchor, constant: -24),
+            emptyCTAButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 200),
+
+            debugDrawer.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 12),
+            debugDrawer.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -12),
             debugDrawer.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -6),
 
             transferBar.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 12),
             transferBar.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -12),
-            transferBar.bottomAnchor.constraint(equalTo: debugDrawer.topAnchor, constant: -8)
+            transferBar.bottomAnchor.constraint(equalTo: debugDrawer.topAnchor, constant: -10)
         ])
     }
 
@@ -565,6 +679,7 @@ public final class MainGalleryViewController: UIViewController {
             do {
                 try await activeSource.connect()
                 _ = try await activeSource.refreshPhotoList()
+                await refreshDiskCacheUsageAndMenu()
             } catch {
                 updateCatalogLoading(.idle)
                 DebugLogger.shared.error("UI", "连接流程失败: \(error.localizedDescription)")
@@ -651,6 +766,7 @@ public final class MainGalleryViewController: UIViewController {
         Task {
             do {
                 _ = try await activeSource.refreshPhotoList()
+                await refreshDiskCacheUsageAndMenu()
             } catch {
                 updateCatalogLoading(.idle)
                 showToast("刷新失败: \(error.localizedDescription)")
@@ -664,6 +780,7 @@ public final class MainGalleryViewController: UIViewController {
             guard latestState.isConnected else { return }
             do {
                 _ = try await activeSource.refreshPhotoList()
+                await refreshDiskCacheUsageAndMenu()
             } catch {
                 updateCatalogLoading(.idle)
                 showToast("刷新失败: \(error.localizedDescription)")
@@ -739,11 +856,11 @@ public final class MainGalleryViewController: UIViewController {
             if result.cancelled {
                 self.showToast("已取消传输（已导入 \(result.succeeded) 张）")
             } else if result.failed == 0 {
-                notificationHaptic.notificationOccurred(.success)
-                showToast(String(format: "成功导入 %d 张 · 平均 %.1f MB/s", result.succeeded, avgMBs))
+                self.notificationHaptic.notificationOccurred(.success)
+                self.showToast(String(format: "成功导入 %d 张 · 平均 %.1f MB/s", result.succeeded, avgMBs))
             } else {
-                notificationHaptic.notificationOccurred(.warning)
-                showToast("导入完成: 成功 \(result.succeeded) / 失败 \(result.failed)（详见 Debug 日志）")
+                self.notificationHaptic.notificationOccurred(.warning)
+                self.showToast("导入完成: 成功 \(result.succeeded) / 失败 \(result.failed)（详见 Debug 日志）")
             }
         }
     }
@@ -774,12 +891,12 @@ public final class MainGalleryViewController: UIViewController {
         latestState = state
         statusLabel.text = state.statusSummary
 
-        var btnCfg = connectButton.configuration
         switch state {
         case .connected(let status):
-            statusDot.backgroundColor = .systemGreen
-            btnCfg?.title = activeLink == .usbStorage ? "换目录" : "断开"
-            btnCfg?.baseBackgroundColor = activeLink == .usbStorage ? .systemBlue : .systemGray2
+            setStatusDotColor(.systemGreen, glowing: true)
+            let isVol = (activeLink == .usbStorage)
+            connectButton.setAccent(color: isVol ? .systemBlue : .secondaryLabel, prominent: isVol)
+            connectButton.applyTitle(isVol ? "换目录" : "断开")
             if (activeLink == .wifi || activeLink == .usbPTP), (status.sd1Inserted || status.sd2Inserted) {
                 sdSlotControl.isHidden = !(status.sd1Inserted && status.sd2Inserted)
                 if let cur = status.currentSlot {
@@ -789,27 +906,32 @@ public final class MainGalleryViewController: UIViewController {
                 sdSlotControl.isHidden = true
             }
         case .discovering, .connecting, .reconnecting:
-            statusDot.backgroundColor = .systemOrange
-            btnCfg?.title = "连接中"
-            btnCfg?.baseBackgroundColor = .systemOrange
+            setStatusDotColor(.systemOrange, glowing: true)
+            connectButton.setAccent(color: .systemOrange, prominent: true)
+            connectButton.applyTitle("连接中")
             sdSlotControl.isHidden = true
         case .awaitingCameraApproval:
-            statusDot.backgroundColor = .systemYellow
-            btnCfg?.title = "等待确认"
-            btnCfg?.baseBackgroundColor = .systemOrange
+            setStatusDotColor(.systemYellow, glowing: true)
+            connectButton.setAccent(color: .systemOrange, prominent: true)
+            connectButton.applyTitle("等待确认")
             sdSlotControl.isHidden = true
         case .error:
-            statusDot.backgroundColor = .systemRed
-            btnCfg?.title = "重试"
-            btnCfg?.baseBackgroundColor = .systemBlue
+            setStatusDotColor(.systemRed, glowing: true)
+            connectButton.setAccent(color: .systemBlue, prominent: true)
+            connectButton.applyTitle("重试")
             sdSlotControl.isHidden = true
         case .disconnected:
-            statusDot.backgroundColor = .systemGray
-            btnCfg?.title = activeLink == .usbStorage ? "选目录" : "连接"
-            btnCfg?.baseBackgroundColor = .systemBlue
+            setStatusDotColor(.systemGray, glowing: false)
+            connectButton.setAccent(color: .systemBlue, prominent: true)
+            connectButton.applyTitle(activeLink == .usbStorage ? "选目录" : "连接")
             sdSlotControl.isHidden = true
         }
-        connectButton.configuration = btnCfg
+    }
+
+    private func setStatusDotColor(_ color: UIColor, glowing: Bool) {
+        statusDot.backgroundColor = color
+        statusDot.layer.shadowColor = color.cgColor
+        statusDot.layer.shadowOpacity = glowing ? 0.65 : 0.0
     }
 
     private func updateItems(_ items: [CameraPhotoItem]) {
@@ -898,25 +1020,24 @@ public final class MainGalleryViewController: UIViewController {
         emptyIconView.isHidden = false
         emptyCTAButton.isHidden = false
 
-        var ctaCfg = emptyCTAButton.configuration
+        let symCfg = UIImage.SymbolConfiguration(pointSize: 42, weight: .light)
         switch activeLink {
         case .wifi:
-            emptyIconView.image = UIImage(systemName: "wifi")
+            emptyIconView.image = UIImage(systemName: "wifi", withConfiguration: symCfg)
             emptyTitleLabel.text = "Wi-Fi 5GHz 极速直连"
             emptySubtitleLabel.text = "1. 在 S5M2 开启 Wi-Fi（建议 5GHz 频段）\n2. 在 iPhone 系统设置中连上 S5M2 热点\n3. 点击下方按钮连接（默认 \(wifiSource.configuredHost)）"
-            ctaCfg?.title = latestState.isConnected ? "刷新相机照片" : "连接 Lumix S5M2"
+            emptyCTAButton.applyTitle(latestState.isConnected ? "刷新相机照片" : "连接 Lumix S5M2", systemImage: "wifi")
         case .usbPTP:
-            emptyIconView.image = UIImage(systemName: "cable.connector")
+            emptyIconView.image = UIImage(systemName: "cable.connector", withConfiguration: symCfg)
             emptyTitleLabel.text = "USB-C 自动发现 (相机 / 读卡器)"
             emptySubtitleLabel.text = "推荐：S5M2 设「USB 模式 = PC(Storage)」且「USB 供电 = 关(OFF)」，用 USB 3.0/10Gbps 线直连；或直接插 USB-C SD 读卡器。\n若未自动识别，请切右侧「USB 选目录」极速直读。"
-            ctaCfg?.title = "扫描 USB 设备"
+            emptyCTAButton.applyTitle("扫描 USB 设备", systemImage: "cable.connector")
         case .usbStorage:
-            emptyIconView.image = UIImage(systemName: "externaldrive.connected.to.line.below")
+            emptyIconView.image = UIImage(systemName: "externaldrive.connected.to.line.below", withConfiguration: symCfg)
             emptyTitleLabel.text = "USB-C 外置存储极速直读"
             emptySubtitleLabel.text = "支持 USB-C UHS-II 读卡器（实测 150–260 MB/s，双卡自由切换）或 S5M2 PC(Storage) 挂载卷。\n点击下方按钮选择 LUMIX / SD 卡卷或 DCIM 目录即可秒传，绝不修改原卡文件。"
-            ctaCfg?.title = "选择 SD 卡 / LUMIX 目录"
+            emptyCTAButton.applyTitle("选择 SD 卡 / LUMIX 目录", systemImage: "folder.fill")
         }
-        emptyCTAButton.configuration = ctaCfg
     }
 
     private func refreshTransferBar() {
@@ -956,7 +1077,37 @@ public final class MainGalleryViewController: UIViewController {
         prefetchTasks.removeAll()
     }
 
-    // MARK: - Alerts & Toast
+    // MARK: - Alerts & Liquid Glass Toast
+
+    private func presentCustomCacheLimitAlert() {
+        let currentMB = ImageThumbnailCache.shared.diskLimitMB
+        let alert = UIAlertController(
+            title: "自定义缩略图本地缓存上限",
+            message: "仅缓存用于列表快速显示的小尺寸缩略图（不含预览大图与原图）。输入 0 表示关闭本地缓存，范围 0 ~ 4096 MB。",
+            preferredStyle: .alert
+        )
+        alert.addTextField { tf in
+            tf.text = "\(currentMB)"
+            tf.placeholder = "例如 150"
+            tf.keyboardType = .numberPad
+        }
+        alert.addAction(UIAlertAction(title: "保存", style: .default) { [weak self] _ in
+            let raw = alert.textFields?.first?.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard let mb = Int(raw), mb >= 0 else {
+                self?.showToast("请输入有效的数字（MB）")
+                return
+            }
+            let clamped = min(4096, mb)
+            ImageThumbnailCache.shared.setDiskLimitMB(clamped)
+            Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 150_000_000)
+                await self?.refreshDiskCacheUsageAndMenu()
+            }
+            self?.showToast(clamped == 0 ? "已关闭缩略图本地缓存" : "缩略图本地缓存上限已设为 \(clamped) MB")
+        })
+        alert.addAction(UIAlertAction(title: "取消", style: .cancel))
+        present(alert, animated: true)
+    }
 
     private func presentIPSettingsAlert() {
         let alert = UIAlertController(
@@ -1001,34 +1152,41 @@ public final class MainGalleryViewController: UIViewController {
     }
 
     private func showToast(_ message: String) {
+        let toastGlass = LiquidGlassView(tone: .darkClear, cornerRadius: 18, isCapsule: true, interactive: false)
+        toastGlass.alpha = 0
+        toastGlass.transform = CGAffineTransform(translationX: 0, y: -10).scaledBy(x: 0.94, y: 0.94)
+
         let label = UILabel()
-        label.text = "  \(message)  "
-        label.font = .systemFont(ofSize: 13, weight: .medium)
+        label.text = message
+        label.font = .systemFont(ofSize: 13, weight: .semibold)
         label.textColor = .white
-        label.backgroundColor = UIColor.black.withAlphaComponent(0.82)
-        label.layer.cornerRadius = 16
-        label.layer.masksToBounds = true
         label.numberOfLines = 2
         label.textAlignment = .center
-        label.alpha = 0
         label.translatesAutoresizingMaskIntoConstraints = false
+        toastGlass.contentView.addSubview(label)
 
-        view.addSubview(label)
+        view.addSubview(toastGlass)
         NSLayoutConstraint.activate([
-            label.centerXAnchor.constraint(equalTo: view.centerXAnchor),
-            label.topAnchor.constraint(equalTo: statusCard.bottomAnchor, constant: 12),
-            label.leadingAnchor.constraint(greaterThanOrEqualTo: view.leadingAnchor, constant: 24),
-            label.trailingAnchor.constraint(lessThanOrEqualTo: view.trailingAnchor, constant: -24),
-            label.heightAnchor.constraint(greaterThanOrEqualToConstant: 34)
+            toastGlass.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            toastGlass.topAnchor.constraint(equalTo: floatingHeaderStack.bottomAnchor, constant: 10),
+            toastGlass.leadingAnchor.constraint(greaterThanOrEqualTo: view.leadingAnchor, constant: 24),
+            toastGlass.trailingAnchor.constraint(lessThanOrEqualTo: view.trailingAnchor, constant: -24),
+
+            label.topAnchor.constraint(equalTo: toastGlass.contentView.topAnchor, constant: 9),
+            label.bottomAnchor.constraint(equalTo: toastGlass.contentView.bottomAnchor, constant: -9),
+            label.leadingAnchor.constraint(equalTo: toastGlass.contentView.leadingAnchor, constant: 16),
+            label.trailingAnchor.constraint(equalTo: toastGlass.contentView.trailingAnchor, constant: -16)
         ])
 
-        UIView.animate(withDuration: 0.2) {
-            label.alpha = 1
+        UIView.animate(withDuration: 0.28, delay: 0, usingSpringWithDamping: 0.78, initialSpringVelocity: 0.5) {
+            toastGlass.alpha = 1
+            toastGlass.transform = .identity
         } completion: { _ in
             UIView.animate(withDuration: 0.25, delay: 2.2) {
-                label.alpha = 0
+                toastGlass.alpha = 0
+                toastGlass.transform = CGAffineTransform(translationX: 0, y: -6).scaledBy(x: 0.96, y: 0.96)
             } completion: { _ in
-                label.removeFromSuperview()
+                toastGlass.removeFromSuperview()
             }
         }
     }
@@ -1082,6 +1240,9 @@ extension MainGalleryViewController: UICollectionViewDelegate, UICollectionViewD
                     guard let self else { return false }
                     return await self.importSingleItem(single, preference: pref)
                 },
+                onThumbnailHealed: { [weak self] healedID in
+                    self?.reconfigureItem(healedID)
+                },
                 onDismiss: { [weak self] in
                     previewSource.setPreviewPriorityActive(false)
                     self?.reconfigureVisibleCells()
@@ -1098,14 +1259,17 @@ extension MainGalleryViewController: UICollectionViewDelegate, UICollectionViewD
         // Keep prefetch strictly low-priority (max 4 ahead) so visible on-screen cells ALWAYS load first!
         for ip in indexPaths.prefix(4) where ip.item < filteredItems.count {
             let item = filteredItems[ip.item]
-            let cacheKey = "\(item.linkType.shortLabel)-tn-\(item.dedupKey)"
+            let cacheKey = "tn-\(item.dedupKey)"
             if ImageThumbnailCache.shared.memoryImage(forKey: cacheKey) != nil { continue }
             if prefetchTasks[item.id] != nil { continue }
 
+            let dedupKey = item.dedupKey
             let task = Task(priority: .background) { [weak self] in
-                if let img = try? await source.loadThumbnailImage(for: item, highPriority: false),
+                if await ImageThumbnailCache.shared.loadDiskListThumbnail(forDedupKey: dedupKey, memoryKey: cacheKey) == nil,
+                   !Task.isCancelled,
+                   let img = try? await source.loadThumbnailImage(for: item, highPriority: false),
                    !Task.isCancelled {
-                    ImageThumbnailCache.shared.store(image: img, forKey: cacheKey)
+                    ImageThumbnailCache.shared.storeListThumbnail(image: img, memoryKey: cacheKey, dedupKey: dedupKey)
                 }
                 await MainActor.run { [weak self] in
                     _ = self?.prefetchTasks.removeValue(forKey: item.id)
@@ -1134,6 +1298,7 @@ extension MainGalleryViewController: UIDocumentPickerDelegate {
                 let items = try await usbStorageSource.attachFolder(url: folderURL)
                 updateItems(items)
                 showToast("已读取 \(items.count) 项媒体")
+                await refreshDiskCacheUsageAndMenu()
             } catch {
                 DebugLogger.shared.error("USBStorage", "读取目录失败: \(error.localizedDescription)")
                 showToast("读取目录失败: \(error.localizedDescription)")

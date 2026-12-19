@@ -15,6 +15,7 @@ public final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         let rootVC = MainGalleryViewController()
         let nav = UINavigationController(rootViewController: rootVC)
         nav.navigationBar.prefersLargeTitles = false
+        LiquidGlassFactory.configureTransparentNavigationBar(nav.navigationBar)
         window.rootViewController = nav
         window.makeKeyAndVisible()
         self.window = window

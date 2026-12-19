@@ -1,6 +1,6 @@
 import UIKit
 
-/// Floating bottom bar handling both selection actions (format preference + 1-tap import)
+/// Floating Liquid Glass bottom dock handling both selection actions (format preference + 1-tap import)
 /// and real-time high-speed transfer progress (MB/s + file count + cancel).
 @MainActor
 public final class TransferBarView: UIView {
@@ -8,19 +8,13 @@ public final class TransferBarView: UIView {
     public var onCancelTapped: (() -> Void)?
     public var onFormatPreferenceChanged: ((ImportFormatPreference) -> Void)?
 
-    private let blurView: UIVisualEffectView = {
-        let v = UIVisualEffectView(effect: UIBlurEffect(style: .systemChromeMaterial))
-        v.layer.cornerRadius = 16
-        v.clipsToBounds = true
-        v.translatesAutoresizingMaskIntoConstraints = false
-        return v
-    }()
+    private let glassView = LiquidGlassView(tone: .regular, cornerRadius: 26, interactive: false)
 
     // Idle / selection state stack
     private let idleStack: UIStackView = {
         let s = UIStackView()
         s.axis = .vertical
-        s.spacing = 8
+        s.spacing = 9
         s.translatesAutoresizingMaskIntoConstraints = false
         return s
     }()
@@ -35,19 +29,18 @@ public final class TransferBarView: UIView {
     private let formatControl: UISegmentedControl = {
         let sc = UISegmentedControl(items: ImportFormatPreference.allCases.map(\.title))
         sc.selectedSegmentIndex = 0
+        LiquidGlassFactory.styleSegmentedControl(sc, compact: true)
         return sc
     }()
 
-    private let importButton: UIButton = {
-        var cfg = UIButton.Configuration.filled()
-        cfg.cornerStyle = .medium
-        cfg.baseBackgroundColor = .systemBlue
-        cfg.baseForegroundColor = .white
-        cfg.title = "极速导入相册"
-        cfg.image = UIImage(systemName: "arrow.down.circle.fill")
-        cfg.imagePadding = 6
-        let btn = UIButton(configuration: cfg)
-        btn.heightAnchor.constraint(equalToConstant: 42).isActive = true
+    private let importButton: LiquidGlassInteractiveButton = {
+        let btn = LiquidGlassFactory.makeGlassActionButton(
+            title: "极速导入相册",
+            systemImage: "arrow.down.circle.fill",
+            prominent: true,
+            accentColor: .systemBlue
+        )
+        btn.heightAnchor.constraint(equalToConstant: 44).isActive = true
         return btn
     }()
 
@@ -55,7 +48,7 @@ public final class TransferBarView: UIView {
     private let activeStack: UIStackView = {
         let s = UIStackView()
         s.axis = .vertical
-        s.spacing = 6
+        s.spacing = 8
         s.isHidden = true
         s.translatesAutoresizingMaskIntoConstraints = false
         return s
@@ -63,14 +56,14 @@ public final class TransferBarView: UIView {
 
     private let progressTitleLabel: UILabel = {
         let l = UILabel()
-        l.font = .monospacedDigitSystemFont(ofSize: 13, weight: .semibold)
+        l.font = .monospacedDigitSystemFont(ofSize: 13.5, weight: .semibold)
         l.textColor = .label
         return l
     }()
 
     private let speedLabel: UILabel = {
         let l = UILabel()
-        l.font = .monospacedDigitSystemFont(ofSize: 13, weight: .bold)
+        l.font = .monospacedDigitSystemFont(ofSize: 13.5, weight: .bold)
         l.textColor = .systemGreen
         l.textAlignment = .right
         return l
@@ -79,6 +72,10 @@ public final class TransferBarView: UIView {
     private let progressView: UIProgressView = {
         let pv = UIProgressView(progressViewStyle: .default)
         pv.progressTintColor = .systemBlue
+        pv.trackTintColor = UIColor.tertiarySystemFill.withAlphaComponent(0.55)
+        pv.layer.cornerRadius = 3
+        pv.clipsToBounds = true
+        pv.heightAnchor.constraint(equalToConstant: 6).isActive = true
         return pv
     }()
 
@@ -89,13 +86,14 @@ public final class TransferBarView: UIView {
         return l
     }()
 
-    private let cancelButton: UIButton = {
-        var cfg = UIButton.Configuration.tinted()
-        cfg.baseForegroundColor = .systemRed
-        cfg.baseBackgroundColor = .systemRed
-        cfg.title = "取消"
-        cfg.buttonSize = .small
-        return UIButton(configuration: cfg)
+    private let cancelButton: LiquidGlassInteractiveButton = {
+        LiquidGlassFactory.makeGlassActionButton(
+            title: "取消",
+            systemImage: "xmark",
+            prominent: false,
+            accentColor: .systemRed,
+            mini: true
+        )
     }()
 
     public override init(frame: CGRect) {
@@ -111,11 +109,7 @@ public final class TransferBarView: UIView {
     }
 
     private func setupLayout() {
-        addSubview(blurView)
-        layer.shadowColor = UIColor.black.cgColor
-        layer.shadowOpacity = 0.14
-        layer.shadowRadius = 10
-        layer.shadowOffset = CGSize(width: 0, height: 3)
+        addSubview(glassView)
 
         let topRow = UIStackView(arrangedSubviews: [summaryLabel])
         topRow.axis = .horizontal
@@ -136,24 +130,24 @@ public final class TransferBarView: UIView {
         activeStack.addArrangedSubview(progressView)
         activeStack.addArrangedSubview(activeBottom)
 
-        blurView.contentView.addSubview(idleStack)
-        blurView.contentView.addSubview(activeStack)
+        glassView.contentView.addSubview(idleStack)
+        glassView.contentView.addSubview(activeStack)
 
         NSLayoutConstraint.activate([
-            blurView.topAnchor.constraint(equalTo: topAnchor),
-            blurView.leadingAnchor.constraint(equalTo: leadingAnchor),
-            blurView.trailingAnchor.constraint(equalTo: trailingAnchor),
-            blurView.bottomAnchor.constraint(equalTo: bottomAnchor),
+            glassView.topAnchor.constraint(equalTo: topAnchor),
+            glassView.leadingAnchor.constraint(equalTo: leadingAnchor),
+            glassView.trailingAnchor.constraint(equalTo: trailingAnchor),
+            glassView.bottomAnchor.constraint(equalTo: bottomAnchor),
 
-            idleStack.topAnchor.constraint(equalTo: blurView.contentView.topAnchor, constant: 12),
-            idleStack.leadingAnchor.constraint(equalTo: blurView.contentView.leadingAnchor, constant: 14),
-            idleStack.trailingAnchor.constraint(equalTo: blurView.contentView.trailingAnchor, constant: -14),
-            idleStack.bottomAnchor.constraint(equalTo: blurView.contentView.bottomAnchor, constant: -12),
+            idleStack.topAnchor.constraint(equalTo: glassView.contentView.topAnchor, constant: 14),
+            idleStack.leadingAnchor.constraint(equalTo: glassView.contentView.leadingAnchor, constant: 16),
+            idleStack.trailingAnchor.constraint(equalTo: glassView.contentView.trailingAnchor, constant: -16),
+            idleStack.bottomAnchor.constraint(equalTo: glassView.contentView.bottomAnchor, constant: -14),
 
-            activeStack.topAnchor.constraint(equalTo: blurView.contentView.topAnchor, constant: 12),
-            activeStack.leadingAnchor.constraint(equalTo: blurView.contentView.leadingAnchor, constant: 14),
-            activeStack.trailingAnchor.constraint(equalTo: blurView.contentView.trailingAnchor, constant: -14),
-            activeStack.bottomAnchor.constraint(equalTo: blurView.contentView.bottomAnchor, constant: -12)
+            activeStack.topAnchor.constraint(equalTo: glassView.contentView.topAnchor, constant: 14),
+            activeStack.leadingAnchor.constraint(equalTo: glassView.contentView.leadingAnchor, constant: 16),
+            activeStack.trailingAnchor.constraint(equalTo: glassView.contentView.trailingAnchor, constant: -16),
+            activeStack.bottomAnchor.constraint(equalTo: glassView.contentView.bottomAnchor, constant: -14)
         ])
     }
 
@@ -184,9 +178,7 @@ public final class TransferBarView: UIView {
 
         let sizeText = ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file)
         summaryLabel.text = "已选 \(count) 张 · 预计 \(sizeText)"
-        var cfg = importButton.configuration
-        cfg?.title = "导入 \(count) 张（\(preference.title)）"
-        importButton.configuration = cfg
+        importButton.applyTitle("导入 \(count) 张（\(preference.title)）", systemImage: "arrow.down.circle.fill")
         importButton.isEnabled = count > 0
     }
 
