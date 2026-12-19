@@ -196,21 +196,59 @@ public actor LumixCommandActor {
             "getstate: batt=\(initialState.displayBattery ?? "?") mode=\(initialState.camMode ?? "?") sd1=\(initialState.sd1Memory ?? "?") sd2=\(initialState.sd2Memory ?? "?") cur=\(initialState.currentSD?.rawValue ?? "?")"
         )
 
-        if initialState.camMode?.lowercased() != "play" {
-            let playData = try await sendCamCGIData(host: cameraHost, query: "mode=camcmd&value=playmode")
+        var currentState = initialState
+        let wasInRecMode = (initialState.camMode?.lowercased() != "play")
+
+        // Send playmode (retry up to 5x on err_busy, matching LUMIX Sync)
+        for attempt in 1...5 {
+            let playData = try await sendCamCGIData(host: cameraHost, query: "mode=camcmd&value=playmode", timeout: 10)
             let playReply = LumixCamXMLParser.parseDictionary(data: playData)
-            DebugLogger.shared.info("WiFi", "playmode -> \(playReply["result"] ?? "?")")
-            try await Task.sleep(nanoseconds: 700_000_000)
-        } else {
-            // Confirm playmode cleanly as verified in probe_s5m2.ps1
-            _ = try? await sendCamCGIData(host: cameraHost, query: "mode=camcmd&value=playmode")
-            try await Task.sleep(nanoseconds: 350_000_000)
+            let res = playReply["result"] ?? "?"
+            DebugLogger.shared.info("WiFi", "playmode #\(attempt) -> \(res)")
+            if res.lowercased() == "ok" {
+                break
+            }
+            if res.lowercased() == "err_busy" && attempt < 5 {
+                try await Task.sleep(nanoseconds: 1_000_000_000)
+                continue
+            }
+            break
         }
 
-        var currentState = initialState
+        // CRITICAL (verified on S5M2 fw 3.74): When switching from rec -> play, `playmode -> ok` returns
+        // immediately while the camera is still mounting the playback DB (takes ~1.5-3.5s).
+        // Poll `getstate` until `cammode == play` before querying `get_content_info` or CDS Browse!
+        if wasInRecMode {
+            for poll in 1...15 {
+                try await Task.sleep(nanoseconds: 400_000_000)
+                if let st = try? await getState(cameraHost: cameraHost) {
+                    currentState = st
+                    if st.camMode?.lowercased() == "play" {
+                        DebugLogger.shared.info("WiFi", "机身已切换至回放模式 (poll #\(poll), cur=\(st.currentSD?.rawValue ?? "?"))")
+                        break
+                    }
+                    DebugLogger.shared.info("WiFi", "等待机身进入回放模式 #\(poll): cammode=\(st.camMode ?? "?")")
+                }
+            }
+            // CDS/DLNA server briefly returns UPnP 701 right after mode switch; let it settle
+            try await Task.sleep(nanoseconds: 600_000_000)
+        } else {
+            try await Task.sleep(nanoseconds: 400_000_000)
+        }
+
         var contentInfo = try await getContentInfo(cameraHost: cameraHost)
-        for attempt in 1...3 where contentInfo.result.lowercased() != "ok" {
-            DebugLogger.shared.warn("WiFi", "get_content_info 暂未就绪 (\(contentInfo.result))，第 \(attempt) 次重试...")
+        // Wait for playback DB indexing (handles `err_db`/`err_busy` AND transient `total=0` right after rec->play)
+        let maxContentPolls = wasInRecMode ? 6 : 3
+        for attempt in 1...maxContentPolls {
+            let notOK = (contentInfo.result.lowercased() != "ok")
+            let maybeStillIndexing = (wasInRecMode && contentInfo.totalContentNumber == 0 && attempt <= 4)
+            if !notOK && !maybeStillIndexing {
+                break
+            }
+            DebugLogger.shared.info(
+                "WiFi",
+                "等待 SD 卡媒体索引就绪 #\(attempt) (result=\(contentInfo.result) total=\(contentInfo.totalContentNumber))..."
+            )
             try await Task.sleep(nanoseconds: 500_000_000)
             contentInfo = try await getContentInfo(cameraHost: cameraHost)
         }
@@ -219,17 +257,17 @@ public actor LumixCommandActor {
             "get_content_info: result=\(contentInfo.result) total=\(contentInfo.totalContentNumber) count=\(contentInfo.contentNumber) pos=\(contentInfo.currentPosition)"
         )
 
-        // If the currently active SD slot is empty (e.g. cur=sd2 with 0 photos) while the other slot is inserted,
-        // automatically switch to the other slot so the user immediately sees their photos!
+        // Only if the current slot is STILL empty after playmode + DB indexing settle, and the other slot is inserted,
+        // try switching to the other slot.
         if contentInfo.totalContentNumber == 0,
            currentState.sd1Inserted && currentState.sd2Inserted,
            let curSlot = currentState.currentSD {
             let otherSlot: SDSlot = (curSlot == .sd2) ? .sd1 : .sd2
-            DebugLogger.shared.info("WiFi", "当前卡槽 \(curSlot.rawValue) 照片数为 0，自动尝试切换到 \(otherSlot.rawValue)...")
+            DebugLogger.shared.info("WiFi", "卡槽 \(curSlot.rawValue) 索引后仍为 0 张，尝试切换到 \(otherSlot.rawValue)...")
             if let switched = try? await switchSDSlot(cameraHost: cameraHost, slot: otherSlot) {
                 DebugLogger.shared.info(
                     "WiFi",
-                    "自动切换到 \(otherSlot.rawValue) 完成: total=\(switched.1.totalContentNumber)"
+                    "切换到 \(otherSlot.rawValue) 完成: total=\(switched.1.totalContentNumber)"
                 )
                 currentState = switched.0
                 contentInfo = switched.1
@@ -264,12 +302,22 @@ public actor LumixCommandActor {
         guard dict["result"]?.lowercased() == "ok" else {
             throw CameraSourceError.protocolError("切换卡槽失败: \(dict["result"] ?? "unknown")")
         }
-        // Brief settle before re-entering playmode & fetching content info
+        // Brief settle before re-entering playmode & waiting for playback DB readiness
         try await Task.sleep(nanoseconds: 500_000_000)
-        _ = try? await sendCamCGIData(host: cameraHost, query: "mode=camcmd&value=playmode", timeout: 6)
-        try await Task.sleep(nanoseconds: 400_000_000)
-        let state = try await getState(cameraHost: cameraHost)
-        let info = try await getContentInfo(cameraHost: cameraHost)
+        _ = try? await sendCamCGIData(host: cameraHost, query: "mode=camcmd&value=playmode", timeout: 8)
+        var state = try await getState(cameraHost: cameraHost)
+        for _ in 1...8 where state.camMode?.lowercased() != "play" {
+            try await Task.sleep(nanoseconds: 400_000_000)
+            if let st = try? await getState(cameraHost: cameraHost) {
+                state = st
+            }
+        }
+        try await Task.sleep(nanoseconds: 500_000_000)
+        var info = try await getContentInfo(cameraHost: cameraHost)
+        for _ in 1...3 where info.result.lowercased() != "ok" {
+            try await Task.sleep(nanoseconds: 400_000_000)
+            info = try await getContentInfo(cameraHost: cameraHost)
+        }
         return (state, info)
     }
 
@@ -307,19 +355,28 @@ public actor LumixCommandActor {
         request.setValue("\"\(soapAction)\"", forHTTPHeaderField: "SOAPACTION")
         request.httpBody = Data(body.utf8)
 
-        let (data, response) = try await session.data(for: request)
-        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+        // CDS/DLNA on Lumix S-series frequently answers HTTP 500 UPnPError (701) for 1-3s right after
+        // switching from rec -> play or switching SD slots. Retry before giving up!
+        let maxAttempts = (startingIndex == 0) ? 5 : 2
+        for attempt in 1...maxAttempts {
+            let (data, response) = try await session.data(for: request)
+            if let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) {
+                return try LumixBrowseParser.parseSOAPResponse(data)
+            }
             let code = (response as? HTTPURLResponse)?.statusCode ?? -1
             let snippet = String(data: data.prefix(240), encoding: .utf8) ?? ""
-            // Panasonic Lumix returns HTTP 500 SOAP Fault (UPnPError 701) when browsing an empty SD card
             if code == 500 && snippet.contains("UPnPError") {
-                DebugLogger.shared.warn("WiFi", "SOAP Browse 返回 UPnPError (通常为空卡槽或索引尚未就绪)，按空列表处理")
+                if attempt < maxAttempts {
+                    DebugLogger.shared.warn("WiFi", "SOAP Browse 返回 UPnPError (相机索引预热中)，第 \(attempt)/\(maxAttempts) 次重试...")
+                    try await Task.sleep(nanoseconds: 650_000_000)
+                    continue
+                }
+                DebugLogger.shared.warn("WiFi", "SOAP Browse 多次重试后仍返回 UPnPError，按空列表处理")
                 return LumixBrowsePage(numberReturned: 0, totalMatches: 0, containers: [], items: [])
             }
             throw CameraSourceError.protocolError("SOAP Browse HTTP \(code): \(snippet)")
         }
-
-        return try LumixBrowseParser.parseSOAPResponse(data)
+        return LumixBrowsePage(numberReturned: 0, totalMatches: 0, containers: [], items: [])
     }
 
     // MARK: - Low-level /cam.cgi Helper

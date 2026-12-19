@@ -151,19 +151,14 @@ public final class WiFiCameraSource: CameraPhotoSource, @unchecked Sendable {
 
         let host = configuredHost
         if let info = try? await commandActor.getContentInfo(cameraHost: host) {
-            DebugLogger.shared.info("WiFi", "刷新前卡槽媒体数: total=\(info.totalContentNumber)")
-            if info.totalContentNumber == 0 {
-                DebugLogger.shared.info("WiFi", "当前卡槽暂无照片 (total=0)，跳过 SOAP Browse")
-                onItemsUpdated?([])
-                return []
-            }
+            DebugLogger.shared.info("WiFi", "刷新前卡槽媒体数: result=\(info.result) total=\(info.totalContentNumber)")
         }
 
         DebugLogger.shared.info("WiFi", "开始分页拉取照片目录: \(ddd.cdsControlURL.absoluteString)")
         var items = try await browseRecursive(cdsControlURL: ddd.cdsControlURL, objectID: "0")
         if items.isEmpty {
             // Brief retry in case camera DLNA index just warmed up after playmode / slot switch
-            try await Task.sleep(nanoseconds: 600_000_000)
+            try await Task.sleep(nanoseconds: 700_000_000)
             items = try await browseRecursive(cdsControlURL: ddd.cdsControlURL, objectID: "0")
         }
         // Sort newest first (reverse camera chronological order if dates match, or by captureDate descending)
