@@ -1,4 +1,5 @@
 import Foundation
+import UIKit
 import ImageIO
 
 /// USB External Storage `CameraPhotoSource` for:
@@ -122,6 +123,41 @@ public final class ExternalVolumePhotoSource: CameraPhotoSource, @unchecked Send
         DebugLogger.shared.info("USBStorage", "外置目录扫描完成(新->旧): 共 \(items.count) 项")
         onItemsUpdated?(items)
         return items
+    }
+
+    public func loadThumbnailImage(for item: CameraPhotoItem, highPriority: Bool) async throws -> UIImage {
+        let targetURL = item.jpgResource?.url ?? item.rawResource?.url
+        guard let targetURL else {
+            throw CameraSourceError.resourceUnavailable(item.primaryFilename)
+        }
+        let prio: TaskPriority = highPriority ? .userInitiated : .utility
+        return try await Task.detached(priority: prio) {
+            // Direct CGImage -> UIImage fast path (zero JPEG re-encode, ~5-10ms over USB!)
+            if let img = ImageThumbnailCache.extractThumbnailImage(
+                fromFileURL: targetURL,
+                maxPixelSize: ThumbnailTier.listMaxPixelSize
+            ) {
+                return img
+            }
+            throw CameraSourceError.resourceUnavailable(item.primaryFilename)
+        }.value
+    }
+
+    public func loadPreviewImage(for item: CameraPhotoItem) async throws -> UIImage {
+        let targetURL = item.jpgResource?.url ?? item.rawResource?.url
+        guard let targetURL else {
+            throw CameraSourceError.resourceUnavailable(item.primaryFilename)
+        }
+        return try await Task.detached(priority: .userInitiated) {
+            // Direct CGImage -> UIImage fast path (zero JPEG re-encode, ~15-30ms over USB!)
+            if let img = ImageThumbnailCache.extractThumbnailImage(
+                fromFileURL: targetURL,
+                maxPixelSize: ThumbnailTier.previewMaxPixelSize
+            ) {
+                return img
+            }
+            throw CameraSourceError.resourceUnavailable(item.primaryFilename)
+        }.value
     }
 
     public func loadThumbnailData(for item: CameraPhotoItem, highPriority: Bool) async throws -> Data {

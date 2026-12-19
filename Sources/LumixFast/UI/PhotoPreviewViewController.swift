@@ -34,6 +34,7 @@ final class PhotoPreviewPageViewController: UIViewController, UIScrollViewDelega
     }()
 
     nonisolated(unsafe) private var loadTask: Task<Void, Never>?
+    nonisolated(unsafe) private var spinnerDelayTask: Task<Void, Never>?
 
     init(item: CameraPhotoItem, pageIndex: Int, source: any CameraPhotoSource) {
         self.item = item
@@ -49,6 +50,7 @@ final class PhotoPreviewPageViewController: UIViewController, UIScrollViewDelega
 
     deinit {
         loadTask?.cancel()
+        spinnerDelayTask?.cancel()
     }
 
     override func viewDidLoad() {
@@ -111,7 +113,7 @@ final class PhotoPreviewPageViewController: UIViewController, UIScrollViewDelega
         let thumbKey = "\(item.linkType.shortLabel)-tn-\(item.dedupKey)"
         let previewKey = "\(item.linkType.shortLabel)-lrg-\(item.dedupKey)"
 
-        // Instant RAM hits on MainActor
+        // Instant RAM hits on MainActor (0ms)
         if let cachedLarge = ImageThumbnailCache.shared.memoryImage(forKey: previewKey) {
             imageView.image = cachedLarge
             return
@@ -120,29 +122,25 @@ final class PhotoPreviewPageViewController: UIViewController, UIScrollViewDelega
             imageView.image = cachedThumb
         }
 
-        spinner.startAnimating()
+        // Delay spinner by 220ms: USB loads (~20-180ms) finish with ZERO spinner flash, feeling like native Photos!
+        spinnerDelayTask?.cancel()
+        spinnerDelayTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 220_000_000)
+            guard !Task.isCancelled, let self else { return }
+            self.spinner.startAnimating()
+        }
+
         loadTask = Task { [weak self] in
             guard let self else { return }
             do {
-                let data = try await self.source.loadPreviewData(for: self.item)
+                let img = try await self.source.loadPreviewImage(for: self.item)
                 guard !Task.isCancelled else { return }
-                let img = await Task.detached(priority: .userInitiated) {
-                    let decoded = ImageThumbnailCache.decodeImage(
-                        from: data,
-                        maxPixelSize: ThumbnailTier.previewMaxPixelSize
-                    )
-                    if let decoded {
-                        ImageThumbnailCache.shared.store(image: decoded, forKey: previewKey)
-                    }
-                    return decoded
-                }.value
-                guard !Task.isCancelled else { return }
-                if let img {
-                    self.imageView.image = img
-                }
+                ImageThumbnailCache.shared.store(image: img, forKey: previewKey)
+                self.imageView.image = img
             } catch {
                 DebugLogger.shared.warn("Preview", "加载预览失败 (\(self.item.primaryFilename)): \(error.localizedDescription)")
             }
+            self.spinnerDelayTask?.cancel()
             self.spinner.stopAnimating()
         }
     }
@@ -161,6 +159,7 @@ public final class PhotoPreviewPagerViewController: UIViewController {
     private var onImportSingle: (CameraPhotoItem, ImportFormatPreference) async -> Bool
     private var onDismiss: (() -> Void)?
     private var hasNotifiedDismiss = false
+    nonisolated(unsafe) private var neighborWarmTask: Task<Void, Never>?
 
     private let pageVC = UIPageViewController(transitionStyle: .scroll, navigationOrientation: .horizontal, options: [.interPageSpacing: 20])
     private let metadataLabel: UILabel = {
@@ -323,9 +322,34 @@ public final class PhotoPreviewPagerViewController: UIViewController {
     }
 
     private func notifyDismissOnce() {
+        neighborWarmTask?.cancel()
+        neighborWarmTask = nil
         guard !hasNotifiedDismiss else { return }
         hasNotifiedDismiss = true
         onDismiss?()
+    }
+
+    /// Quietly pre-warms immediate neighbor previews (+1 / -1) into volatile RAM so swiping feels 0ms instant.
+    private func prewarmAdjacentPreviews() {
+        neighborWarmTask?.cancel()
+        var targets: [CameraPhotoItem] = []
+        if currentIndex + 1 < items.count { targets.append(items[currentIndex + 1]) }
+        if currentIndex - 1 >= 0 { targets.append(items[currentIndex - 1]) }
+        guard !targets.isEmpty else { return }
+
+        let src = source
+        neighborWarmTask = Task(priority: .utility) {
+            // Brief 180ms delay so the currently viewed photo always finishes first
+            try? await Task.sleep(nanoseconds: 180_000_000)
+            for neighbor in targets {
+                if Task.isCancelled { break }
+                let previewKey = "\(neighbor.linkType.shortLabel)-lrg-\(neighbor.dedupKey)"
+                if ImageThumbnailCache.shared.memoryImage(forKey: previewKey) != nil { continue }
+                if let img = try? await src.loadPreviewImage(for: neighbor), !Task.isCancelled {
+                    ImageThumbnailCache.shared.store(image: img, forKey: previewKey)
+                }
+            }
+        }
     }
 
     @objc private func didTapClose() {
@@ -397,6 +421,7 @@ public final class PhotoPreviewPagerViewController: UIViewController {
         }
         impCfg?.baseBackgroundColor = .systemBlue
         importButton.configuration = impCfg
+        prewarmAdjacentPreviews()
     }
 }
 

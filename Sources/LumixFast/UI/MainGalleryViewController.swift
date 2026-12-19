@@ -1080,16 +1080,9 @@ extension MainGalleryViewController: UICollectionViewDelegate, UICollectionViewD
             if prefetchTasks[item.id] != nil { continue }
 
             let task = Task(priority: .background) { [weak self] in
-                if let data = try? await source.loadThumbnailData(for: item, highPriority: false),
+                if let img = try? await source.loadThumbnailImage(for: item, highPriority: false),
                    !Task.isCancelled {
-                    await Task.detached(priority: .utility) {
-                        if let img = ImageThumbnailCache.decodeImage(
-                            from: data,
-                            maxPixelSize: ThumbnailTier.listMaxPixelSize
-                        ) {
-                            ImageThumbnailCache.shared.store(image: img, forKey: cacheKey)
-                        }
-                    }.value
+                    ImageThumbnailCache.shared.store(image: img, forKey: cacheKey)
                 }
                 await MainActor.run { [weak self] in
                     _ = self?.prefetchTasks.removeValue(forKey: item.id)

@@ -1,4 +1,5 @@
 import Foundation
+import UIKit
 
 /// Identifies the physical transport used to connect to the Lumix camera or storage media.
 public enum CameraLinkType: String, Sendable, CaseIterable {
@@ -383,6 +384,8 @@ public protocol CameraPhotoSource: AnyObject, Sendable {
     func switchSDSlot(_ slot: SDSlot) async throws
     func loadThumbnailData(for item: CameraPhotoItem, highPriority: Bool) async throws -> Data
     func loadPreviewData(for item: CameraPhotoItem) async throws -> Data
+    func loadThumbnailImage(for item: CameraPhotoItem, highPriority: Bool) async throws -> UIImage
+    func loadPreviewImage(for item: CameraPhotoItem) async throws -> UIImage
     func setPreviewPriorityActive(_ active: Bool)
     func downloadOriginalFiles(
         for item: CameraPhotoItem,
@@ -394,6 +397,24 @@ public protocol CameraPhotoSource: AnyObject, Sendable {
 public extension CameraPhotoSource {
     func loadThumbnailData(for item: CameraPhotoItem) async throws -> Data {
         try await loadThumbnailData(for: item, highPriority: true)
+    }
+
+    func loadThumbnailImage(for item: CameraPhotoItem, highPriority: Bool) async throws -> UIImage {
+        let data = try await loadThumbnailData(for: item, highPriority: highPriority)
+        let img = await Task.detached(priority: highPriority ? .userInitiated : .utility) {
+            ImageThumbnailCache.decodeImage(from: data, maxPixelSize: ThumbnailTier.listMaxPixelSize)
+        }.value
+        guard let img else { throw CameraSourceError.resourceUnavailable(item.primaryFilename) }
+        return img
+    }
+
+    func loadPreviewImage(for item: CameraPhotoItem) async throws -> UIImage {
+        let data = try await loadPreviewData(for: item)
+        let img = await Task.detached(priority: .userInitiated) {
+            ImageThumbnailCache.decodeImage(from: data, maxPixelSize: ThumbnailTier.previewMaxPixelSize)
+        }.value
+        guard let img else { throw CameraSourceError.resourceUnavailable(item.primaryFilename) }
+        return img
     }
 
     func setPreviewPriorityActive(_ active: Bool) {}

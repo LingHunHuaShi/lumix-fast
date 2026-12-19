@@ -177,21 +177,12 @@ public final class PhotoGridCell: UICollectionViewCell {
 
         let targetID = item.id
         loadTask = Task { [weak self] in
-            // Tier 1 (List Grid): fetch smallest thumbnail & decode off MainActor (RAM cache only)
+            // Tier 1 (List Grid): direct UIImage fast path (skips JPEG re-encode on USB, RAM cache only)
             do {
-                let data = try await source.loadThumbnailData(for: item, highPriority: true)
+                let image = try await source.loadThumbnailImage(for: item, highPriority: true)
                 guard !Task.isCancelled else { return }
-                let image = await Task.detached(priority: .userInitiated) {
-                    let decoded = ImageThumbnailCache.decodeImage(
-                        from: data,
-                        maxPixelSize: ThumbnailTier.listMaxPixelSize
-                    )
-                    if let decoded {
-                        ImageThumbnailCache.shared.store(image: decoded, forKey: cacheKey)
-                    }
-                    return decoded
-                }.value
-                guard !Task.isCancelled, let self, self.representedItemID == targetID else { return }
+                ImageThumbnailCache.shared.store(image: image, forKey: cacheKey)
+                guard let self, self.representedItemID == targetID else { return }
                 self.imageView.image = image
             } catch {
                 // Keep placeholder quietly for scrolled-past cells
