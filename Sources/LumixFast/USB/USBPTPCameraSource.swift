@@ -23,6 +23,7 @@ public final class USBPTPCameraSource: NSObject, CameraPhotoSource, @unchecked S
 
     private var _state: CameraConnectionState = .disconnected(reason: "插上 USB-C 读卡器或 PC(Storage) 模式的 S5M2 后点击扫描")
     private var browser: ICDeviceBrowser?
+    private var discoveredDevices: [ICCameraDevice] = []
     private var activeDevice: ICCameraDevice?
     private var filesByID: [String: ICCameraFile] = [:]
     private var currentItems: [CameraPhotoItem] = []
@@ -108,10 +109,11 @@ public final class USBPTPCameraSource: NSObject, CameraPhotoSource, @unchecked S
     }
 
     public func disconnect() async {
-        let (dev, br, progresses, pendingConn, pendingCat) = lock.withLock {
-            let d = activeDevice
+        let (devs, br, progresses, pendingConn, pendingCat) = lock.withLock {
+            let ds = discoveredDevices.isEmpty ? (activeDevice.map { [$0] } ?? []) : discoveredDevices
             let b = browser
             let ps = Array(activeProgresses.values)
+            discoveredDevices.removeAll()
             activeDevice = nil
             browser = nil
             activeProgresses.removeAll()
@@ -122,14 +124,14 @@ public final class USBPTPCameraSource: NSObject, CameraPhotoSource, @unchecked S
             connectContinuation = nil
             let pcat = catalogReadyContinuation
             catalogReadyContinuation = nil
-            return (d, b, ps, pc, pcat)
+            return (ds, b, ps, pc, pcat)
         }
 
         for p in progresses { p.cancel() }
         pendingConn?.resume(throwing: CameraSourceError.cancelled)
         pendingCat?.resume(throwing: CameraSourceError.cancelled)
 
-        if let dev {
+        for dev in devs {
             try? await dev.requestCloseSession()
         }
         br?.stop()
@@ -137,7 +139,30 @@ public final class USBPTPCameraSource: NSObject, CameraPhotoSource, @unchecked S
     }
 
     public func switchSDSlot(_ slot: SDSlot) async throws {
-        throw CameraSourceError.unsupportedOperation("S5M2 USB 直连仅暴露当前活动卡槽；需切卡请在机身切槽或使用 USB-C 读卡器")
+        let target: ICCameraDevice? = lock.withLock {
+            let idx = (slot == .sd1) ? 0 : 1
+            guard idx < discoveredDevices.count else { return nil }
+            let chosen = discoveredDevices[idx]
+            activeDevice = chosen
+            filesByID.removeAll()
+            currentItems.removeAll()
+            if let media = chosen.mediaFiles {
+                for item in media {
+                    if let file = item as? ICCameraFile {
+                        indexFileLocked(file)
+                    }
+                }
+            }
+            isCatalogReady = true
+            return chosen
+        }
+
+        guard let target else {
+            throw CameraSourceError.unsupportedOperation("当前 USB 连接仅发现 1 个卷，如需切换另一张 SD 卡请在机身切换或使用读卡器")
+        }
+        DebugLogger.shared.info("USBAuto", "USB 自动切换卡槽 -> \(slot.rawValue) (\(target.name ?? "LUMIX"))")
+        let rebuilt = rebuildPhotoItems()
+        onItemsUpdated?(rebuilt)
     }
 
     public func refreshPhotoList() async throws -> [CameraPhotoItem] {
@@ -402,8 +427,9 @@ public final class USBPTPCameraSource: NSObject, CameraPhotoSource, @unchecked S
 
     @discardableResult
     private func rebuildPhotoItems() -> [CameraPhotoItem] {
-        let (allFiles, dev) = lock.withLock {
-            (Array(filesByID.values), activeDevice)
+        let (allFiles, dev, devCount, slotIndex) = lock.withLock { () -> ([ICCameraFile], ICCameraDevice?, Int, Int?) in
+            let idx = activeDevice.flatMap { cur in discoveredDevices.firstIndex(where: { $0 === cur }) }
+            return (Array(filesByID.values), activeDevice, discoveredDevices.count, idx)
         }
 
         struct PendingGroup {
@@ -500,17 +526,18 @@ public final class USBPTPCameraSource: NSObject, CameraPhotoSource, @unchecked S
         }
 
         if let dev {
+            let currentSlot: SDSlot? = (devCount > 1) ? ((slotIndex == 1) ? .sd2 : .sd1) : nil
             let status = CameraDeviceStatus(
                 linkType: .usbPTP,
                 modelName: dev.name ?? "USB 存储/相机",
                 friendlyName: dev.name ?? "USB 存储/相机",
                 firmwareVersion: nil,
                 batteryText: dev.batteryLevelAvailable ? "\(dev.batteryLevel)%" : nil,
-                currentSlot: nil,
+                currentSlot: currentSlot,
                 sd1Inserted: true,
-                sd2Inserted: false,
+                sd2Inserted: devCount > 1,
                 totalContentCount: results.count,
-                endpointDescription: "USB-C ImageCapture"
+                endpointDescription: devCount > 1 ? "USB-C 双卡卷 (\(devCount))" : "USB-C ImageCapture"
             )
             updateState(.connected(status))
         }
@@ -550,21 +577,27 @@ extension USBPTPCameraSource: ICDeviceBrowserDelegate, ICCameraDeviceDelegate {
         guard let camera = device as? ICCameraDevice else { return }
         DebugLogger.shared.info("USBAuto", "自动发现 USB 设备: \(camera.name ?? "Unknown")")
 
-        let alreadyHave = lock.withLock { () -> Bool in
-            let had = (activeDevice != nil)
-            if !had {
+        let (isNew, isPrimary) = lock.withLock { () -> (Bool, Bool) in
+            if discoveredDevices.contains(where: { $0 === camera }) {
+                return (false, activeDevice === camera)
+            }
+            discoveredDevices.append(camera)
+            let primary = (activeDevice == nil)
+            if primary {
                 activeDevice = camera
             }
-            return had
+            return (true, primary)
         }
 
-        guard !alreadyHave else { return }
+        guard isNew else { return }
         camera.delegate = self
-        updateState(.connecting(detail: "正在打开 USB 会话 (\(camera.name ?? "Camera"))..."))
-        camera.requestOpenSession(options: nil) { error in
-            if let error {
-                DebugLogger.shared.warn("USBAuto", "requestOpenSession completion error: \(error.localizedDescription)")
-            }
+        if isPrimary {
+            updateState(.connecting(detail: "正在打开 USB 会话 (\(camera.name ?? "Camera"))..."))
+        }
+        // NOTE: On iOS ImageCaptureCore, calling the completion-handler variant does NOT invoke
+        // delegate `device(_:didOpenSessionWithError:)`, so we MUST handle completion directly here!
+        camera.requestOpenSession(options: nil) { [weak self] error in
+            self?.handleOpenSessionResult(device: camera, error: error)
         }
     }
 
@@ -578,6 +611,7 @@ extension USBPTPCameraSource: ICDeviceBrowserDelegate, ICCameraDeviceDelegate {
 
     private func handleDeviceRemoval(_ device: ICDevice) {
         let (isCurrent, progresses) = lock.withLock { () -> (Bool, [Progress]) in
+            discoveredDevices.removeAll { $0 === device }
             let current = (activeDevice === device)
             let ps = current ? Array(activeProgresses.values) : []
             if current {
@@ -598,9 +632,11 @@ extension USBPTPCameraSource: ICDeviceBrowserDelegate, ICCameraDeviceDelegate {
         }
     }
 
-    nonisolated public func device(_ device: ICDevice, didOpenSessionWithError error: (any Error)?) {
+    private func handleOpenSessionResult(device: ICDevice, error: (any Error)?) {
+        let isPrimary = lock.withLock { activeDevice === device }
         if let error {
-            DebugLogger.shared.error("USBAuto", "打开 USB 会话失败: \(error.localizedDescription)")
+            DebugLogger.shared.error("USBAuto", "打开 USB 会话失败 (\(device.name ?? "")): \(error.localizedDescription)")
+            guard isPrimary else { return }
             updateState(.error(error.localizedDescription))
             let pending = lock.withLock { () -> CheckedContinuation<Void, Error>? in
                 let p = connectContinuation
@@ -612,19 +648,25 @@ extension USBPTPCameraSource: ICDeviceBrowserDelegate, ICCameraDeviceDelegate {
         }
 
         DebugLogger.shared.info("USBAuto", "USB 会话已打开: \(device.name ?? "")")
+        let (devCount, slotIndex, activeName) = lock.withLock { () -> (Int, Int?, String?) in
+            let idx = activeDevice.flatMap { cur in discoveredDevices.firstIndex(where: { $0 === cur }) }
+            return (discoveredDevices.count, idx, activeDevice?.name)
+        }
         let cam = device as? ICCameraDevice
         let battText: String? = cam.flatMap { $0.batteryLevelAvailable ? "\($0.batteryLevel)%" : nil }
+        let currentSlot: SDSlot? = (devCount > 1) ? ((slotIndex == 1) ? .sd2 : .sd1) : nil
+        let displayName = activeName ?? device.name ?? "USB 存储/相机"
         let status = CameraDeviceStatus(
             linkType: .usbPTP,
-            modelName: device.name ?? "USB 存储/相机",
-            friendlyName: device.name ?? "USB 存储/相机",
+            modelName: displayName,
+            friendlyName: displayName,
             firmwareVersion: nil,
             batteryText: battText,
-            currentSlot: nil,
+            currentSlot: currentSlot,
             sd1Inserted: true,
-            sd2Inserted: false,
+            sd2Inserted: devCount > 1,
             totalContentCount: nil,
-            endpointDescription: "USB-C ImageCapture"
+            endpointDescription: devCount > 1 ? "USB-C 双卡卷 (\(devCount))" : "USB-C ImageCapture"
         )
         updateState(.connected(status))
 
@@ -636,6 +678,10 @@ extension USBPTPCameraSource: ICDeviceBrowserDelegate, ICCameraDeviceDelegate {
         pending?.resume()
     }
 
+    nonisolated public func device(_ device: ICDevice, didOpenSessionWithError error: (any Error)?) {
+        handleOpenSessionResult(device: device, error: error)
+    }
+
     nonisolated public func device(_ device: ICDevice, didCloseSessionWithError error: (any Error)?) {
         DebugLogger.shared.info("USBAuto", "USB 会话已关闭")
         updateState(.disconnected(reason: "USB 会话已关闭"))
@@ -644,6 +690,15 @@ extension USBPTPCameraSource: ICDeviceBrowserDelegate, ICCameraDeviceDelegate {
     nonisolated public func cameraDevice(_ camera: ICCameraDevice, didAdd items: [ICCameraItem]) {
         let now = Date()
         let shouldEmit = lock.withLock { () -> Bool in
+            // If primary device currently has 0 files and a secondary volume receives real files, auto-switch to it!
+            if activeDevice !== camera {
+                let hasMedia = items.contains { $0 is ICCameraFile }
+                if hasMedia && filesByID.isEmpty {
+                    activeDevice = camera
+                } else {
+                    return false
+                }
+            }
             var addedFiles = 0
             for item in items {
                 if let file = item as? ICCameraFile {
@@ -680,28 +735,41 @@ extension USBPTPCameraSource: ICDeviceBrowserDelegate, ICCameraDeviceDelegate {
     }
 
     nonisolated public func deviceDidBecomeReady(withCompleteContentCatalog camera: ICCameraDevice) {
-        DebugLogger.shared.info("USBAuto", "USB 媒体目录扫描完成 (\(camera.name ?? ""))")
-        if let media = camera.mediaFiles {
-            lock.withLock {
+        let mediaCount = camera.mediaFiles?.count ?? 0
+        DebugLogger.shared.info("USBAuto", "USB 媒体目录扫描完成 (\(camera.name ?? ""), files=\(mediaCount))")
+
+        let shouldRebuild = lock.withLock { () -> Bool in
+            if activeDevice !== camera {
+                if filesByID.isEmpty && mediaCount > 0 {
+                    activeDevice = camera
+                } else {
+                    return false
+                }
+            }
+            if let media = camera.mediaFiles {
                 for item in media {
                     if let file = item as? ICCameraFile {
                         indexFileLocked(file)
                     }
                 }
             }
+            return true
         }
 
-        let built = rebuildPhotoItems()
+        let built = shouldRebuild ? rebuildPhotoItems() : lock.withLock { currentItems }
 
-        let pending = lock.withLock { () -> CheckedContinuation<[CameraPhotoItem], Error>? in
+        let (pendingConn, pendingCat) = lock.withLock { () -> (CheckedContinuation<Void, Error>?, CheckedContinuation<[CameraPhotoItem], Error>?) in
             isCatalogReady = true
-            let p = catalogReadyContinuation
+            let pc = connectContinuation
+            connectContinuation = nil
+            let pcat = catalogReadyContinuation
             catalogReadyContinuation = nil
-            return p
+            return (pc, pcat)
         }
 
+        pendingConn?.resume()
         onItemsUpdated?(built)
-        pending?.resume(returning: built)
+        pendingCat?.resume(returning: built)
     }
 
     nonisolated public func cameraDevice(_ camera: ICCameraDevice, didReceiveThumbnail thumbnail: CGImage?, for item: ICCameraItem, error: (any Error)?) {}

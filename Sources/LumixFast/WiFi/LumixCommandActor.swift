@@ -207,12 +207,36 @@ public actor LumixCommandActor {
             try await Task.sleep(nanoseconds: 350_000_000)
         }
 
-        let contentInfo = try await getContentInfo(cameraHost: cameraHost)
+        var currentState = initialState
+        var contentInfo = try await getContentInfo(cameraHost: cameraHost)
+        for attempt in 1...3 where contentInfo.result.lowercased() != "ok" {
+            DebugLogger.shared.warn("WiFi", "get_content_info 暂未就绪 (\(contentInfo.result))，第 \(attempt) 次重试...")
+            try await Task.sleep(nanoseconds: 500_000_000)
+            contentInfo = try await getContentInfo(cameraHost: cameraHost)
+        }
         DebugLogger.shared.info(
             "WiFi",
-            "get_content_info: total=\(contentInfo.totalContentNumber) count=\(contentInfo.contentNumber) pos=\(contentInfo.currentPosition)"
+            "get_content_info: result=\(contentInfo.result) total=\(contentInfo.totalContentNumber) count=\(contentInfo.contentNumber) pos=\(contentInfo.currentPosition)"
         )
-        return (initialState, contentInfo)
+
+        // If the currently active SD slot is empty (e.g. cur=sd2 with 0 photos) while the other slot is inserted,
+        // automatically switch to the other slot so the user immediately sees their photos!
+        if contentInfo.totalContentNumber == 0,
+           currentState.sd1Inserted && currentState.sd2Inserted,
+           let curSlot = currentState.currentSD {
+            let otherSlot: SDSlot = (curSlot == .sd2) ? .sd1 : .sd2
+            DebugLogger.shared.info("WiFi", "当前卡槽 \(curSlot.rawValue) 照片数为 0，自动尝试切换到 \(otherSlot.rawValue)...")
+            if let switched = try? await switchSDSlot(cameraHost: cameraHost, slot: otherSlot) {
+                DebugLogger.shared.info(
+                    "WiFi",
+                    "自动切换到 \(otherSlot.rawValue) 完成: total=\(switched.1.totalContentNumber)"
+                )
+                currentState = switched.0
+                contentInfo = switched.1
+            }
+        }
+
+        return (currentState, contentInfo)
     }
 
     public func getState(cameraHost: String) async throws -> LumixStateInfo {
@@ -287,6 +311,11 @@ public actor LumixCommandActor {
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             let code = (response as? HTTPURLResponse)?.statusCode ?? -1
             let snippet = String(data: data.prefix(240), encoding: .utf8) ?? ""
+            // Panasonic Lumix returns HTTP 500 SOAP Fault (UPnPError 701) when browsing an empty SD card
+            if code == 500 && snippet.contains("UPnPError") {
+                DebugLogger.shared.warn("WiFi", "SOAP Browse 返回 UPnPError (通常为空卡槽或索引尚未就绪)，按空列表处理")
+                return LumixBrowsePage(numberReturned: 0, totalMatches: 0, containers: [], items: [])
+            }
             throw CameraSourceError.protocolError("SOAP Browse HTTP \(code): \(snippet)")
         }
 
