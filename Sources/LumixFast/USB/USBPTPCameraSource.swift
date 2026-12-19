@@ -21,6 +21,8 @@ public final class USBPTPCameraSource: NSObject, CameraPhotoSource, @unchecked S
 
     private let lock = NSLock()
     private let thumbSemaphore = AsyncSemaphore(value: 4)
+    private let previewSemaphore = AsyncSemaphore(value: 2)
+    private let thumbPauseGate = AsyncPauseGate()
 
     private var _state: CameraConnectionState = .disconnected(reason: "插上 USB-C 读卡器或 PC(Storage) 模式的 S5M2 后点击扫描")
     private var browser: ICDeviceBrowser?
@@ -207,7 +209,12 @@ public final class USBPTPCameraSource: NSObject, CameraPhotoSource, @unchecked S
         }
     }
 
+    public func setPreviewPriorityActive(_ active: Bool) {
+        Task { await thumbPauseGate.setPaused(active) }
+    }
+
     public func loadThumbnailData(for item: CameraPhotoItem, highPriority: Bool) async throws -> Data {
+        try await thumbPauseGate.waitIfPaused()
         try await thumbSemaphore.acquire(highPriority: highPriority)
         defer {
             Task { await thumbSemaphore.release() }
@@ -236,11 +243,11 @@ public final class USBPTPCameraSource: NSObject, CameraPhotoSource, @unchecked S
     }
 
     public func loadPreviewData(for item: CameraPhotoItem) async throws -> Data {
-        // Tier 2 (Full-Screen Preview): 1440px screen-fit preview directly via ImageCaptureCore;
-        // NEVER transfer full-size original JPG/RW2 over USB during preview!
-        try await thumbSemaphore.acquire(highPriority: true)
+        // Tier 2 (Full-Screen Preview): dedicated preview lane with highest priority,
+        // 1440px screen-fit preview directly via ImageCaptureCore; NEVER transfers full original!
+        try await previewSemaphore.acquire(highPriority: true)
         defer {
-            Task { await thumbSemaphore.release() }
+            Task { await previewSemaphore.release() }
         }
 
         guard let file = preferredICFile(for: item, preferJPG: true) else {

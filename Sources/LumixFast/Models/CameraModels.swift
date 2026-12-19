@@ -383,6 +383,7 @@ public protocol CameraPhotoSource: AnyObject, Sendable {
     func switchSDSlot(_ slot: SDSlot) async throws
     func loadThumbnailData(for item: CameraPhotoItem, highPriority: Bool) async throws -> Data
     func loadPreviewData(for item: CameraPhotoItem) async throws -> Data
+    func setPreviewPriorityActive(_ active: Bool)
     func downloadOriginalFiles(
         for item: CameraPhotoItem,
         preference: ImportFormatPreference,
@@ -394,6 +395,8 @@ public extension CameraPhotoSource {
     func loadThumbnailData(for item: CameraPhotoItem) async throws -> Data {
         try await loadThumbnailData(for: item, highPriority: true)
     }
+
+    func setPreviewPriorityActive(_ active: Bool) {}
 }
 
 public enum CameraSourceError: LocalizedError, Sendable {

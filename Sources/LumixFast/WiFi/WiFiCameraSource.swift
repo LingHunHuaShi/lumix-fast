@@ -13,6 +13,7 @@ public final class WiFiCameraSource: CameraPhotoSource, @unchecked Sendable {
 
     private let commandActor = LumixCommandActor()
     private let downloader = LumixMediaDownloader()
+    private let catalogPauseGate = AsyncPauseGate()
     private let stateLock = NSLock()
 
     private var _state: CameraConnectionState = .disconnected(reason: nil)
@@ -133,8 +134,14 @@ public final class WiFiCameraSource: CameraPhotoSource, @unchecked Sendable {
         }
     }
 
+    public func setPreviewPriorityActive(_ active: Bool) {
+        downloader.setPreviewPriorityActive(active)
+        Task { await catalogPauseGate.setPaused(active) }
+    }
+
     public func disconnect() async {
         setUserDisconnected(true)
+        setPreviewPriorityActive(false)
         stopHeartbeat()
         cancelCatalogStream()
         await commandActor.resetSession()
@@ -318,6 +325,10 @@ public final class WiFiCameraSource: CameraPhotoSource, @unchecked Sendable {
         // 2. Older pages walking backwards from newest to oldest
         var cursorEnd = initialStart
         while cursorEnd > 0 && !Task.isCancelled {
+            // Yield 100% of camera bandwidth whenever full-screen preview is open
+            try? await catalogPauseGate.waitIfPaused()
+            if Task.isCancelled { break }
+
             let start = max(0, cursorEnd - pageSize)
             let count = cursorEnd - start
             guard let page = try? await commandActor.browseContentDirectory(

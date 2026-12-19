@@ -159,6 +159,8 @@ public final class PhotoPreviewPagerViewController: UIViewController {
     private var onToggleSelection: (CameraPhotoItem) -> Void
     private var onFormatPreferenceChanged: (ImportFormatPreference) -> Void
     private var onImportSingle: (CameraPhotoItem, ImportFormatPreference) async -> Bool
+    private var onDismiss: (() -> Void)?
+    private var hasNotifiedDismiss = false
 
     private let pageVC = UIPageViewController(transitionStyle: .scroll, navigationOrientation: .horizontal, options: [.interPageSpacing: 20])
     private let metadataLabel: UILabel = {
@@ -223,7 +225,8 @@ public final class PhotoPreviewPagerViewController: UIViewController {
         isSelected: @escaping (String) -> Bool,
         onToggleSelection: @escaping (CameraPhotoItem) -> Void,
         onFormatPreferenceChanged: @escaping (ImportFormatPreference) -> Void,
-        onImportSingle: @escaping (CameraPhotoItem, ImportFormatPreference) async -> Bool
+        onImportSingle: @escaping (CameraPhotoItem, ImportFormatPreference) async -> Bool,
+        onDismiss: (() -> Void)? = nil
     ) {
         self.items = items
         self.currentIndex = max(0, min(initialIndex, items.count - 1))
@@ -233,6 +236,7 @@ public final class PhotoPreviewPagerViewController: UIViewController {
         self.onToggleSelection = onToggleSelection
         self.onFormatPreferenceChanged = onFormatPreferenceChanged
         self.onImportSingle = onImportSingle
+        self.onDismiss = onDismiss
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -311,7 +315,21 @@ public final class PhotoPreviewPagerViewController: UIViewController {
         }
     }
 
+    public override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        if isBeingDismissed || (navigationController?.isBeingDismissed ?? false) {
+            notifyDismissOnce()
+        }
+    }
+
+    private func notifyDismissOnce() {
+        guard !hasNotifiedDismiss else { return }
+        hasNotifiedDismiss = true
+        onDismiss?()
+    }
+
     @objc private func didTapClose() {
+        notifyDismissOnce()
         dismiss(animated: true)
     }
 

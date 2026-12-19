@@ -59,23 +59,72 @@ public actor AsyncSemaphore {
     }
 }
 
+/// Cancellation-aware pause gate used to yield background/grid work instantly when full-screen preview is active.
+public actor AsyncPauseGate {
+    private var isPaused = false
+    private var waiters: [(id: UUID, continuation: CheckedContinuation<Void, Error>)] = []
+
+    public init() {}
+
+    public func setPaused(_ paused: Bool) {
+        isPaused = paused
+        if !paused {
+            let pending = waiters
+            waiters.removeAll()
+            for entry in pending {
+                entry.continuation.resume()
+            }
+        }
+    }
+
+    public func waitIfPaused() async throws {
+        try Task.checkCancellation()
+        guard isPaused else { return }
+        let waiterID = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                if !isPaused {
+                    continuation.resume()
+                    return
+                }
+                if Task.isCancelled {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                waiters.append((waiterID, continuation))
+            }
+        } onCancel: {
+            Task { await self.cancelWaiter(id: waiterID) }
+        }
+    }
+
+    private func cancelWaiter(id: UUID) {
+        if let idx = waiters.firstIndex(where: { $0.id == id }) {
+            let removed = waiters.remove(at: idx)
+            removed.continuation.resume(throwing: CancellationError())
+        }
+    }
+}
+
 /// High-throughput HTTP downloader dedicated to port `:50001` media endpoints on Lumix S5M2.
 /// CRITICAL HARDWARE FACT (verified on DC-S5M2 fw 3.74 & lumix-remote):
 /// Panasonic's embedded M-DMS-1.50 HTTP server on port `:50001` WEDGES on HTTP/1.1 pipelining and
 /// reused Keep-Alive sockets, causing 30s timeouts across thumbnails and previews!
 /// We therefore strictly disable pipelining (`httpShouldUsePipelining = false`) and send `Connection: close`
-/// on every request, plus isolate full-screen previews on their own dedicated lane so they NEVER wait
-/// behind grid thumbnails.
+/// on every request, plus isolate full-screen previews on their own dedicated lane AND pause/cancel
+/// grid thumbnails whenever full-screen preview is active so the camera gives 100% bandwidth to preview.
 public final class LumixMediaDownloader: NSObject, @unchecked Sendable {
     private let thumbSemaphore = AsyncSemaphore(value: 3)
     private let previewSemaphore = AsyncSemaphore(value: 2)
     private let originalSemaphore = AsyncSemaphore(value: 2)
+    private let thumbPauseGate = AsyncPauseGate()
     private var smallMediaSession: URLSession!
     private var downloadSession: URLSession!
 
     private let taskLock = NSLock()
     private var activeDownloads: [Int: ActiveDownload] = [:]
-    private var inFlightSmallTasks: [URL: Task<Data, Error>] = [:]
+    private var inFlightThumbTasks: [URL: Task<Data, Error>] = [:]
+    private var inFlightPreviewTasks: [URL: Task<Data, Error>] = [:]
     private let tempRootDir: URL
 
     private final class ActiveDownload {
@@ -131,14 +180,30 @@ public final class LumixMediaDownloader: NSObject, @unchecked Sendable {
         downloadSession?.invalidateAndCancel()
     }
 
+    /// Pauses and cancels background grid thumbnail fetches when full-screen preview is open,
+    /// giving 100% of the S5M2 camera's SD/Wi-Fi capacity exclusively to preview images.
+    public func setPreviewPriorityActive(_ active: Bool) {
+        Task { await thumbPauseGate.setPaused(active) }
+        if active {
+            let tasksToCancel = taskLock.withLock { () -> [Task<Data, Error>] in
+                let list = Array(inFlightThumbTasks.values)
+                inFlightThumbTasks.removeAll()
+                return list
+            }
+            for t in tasksToCancel {
+                t.cancel()
+            }
+        }
+    }
+
     public func fetchSmallMediaData(
         url: URL,
         convertHeader: String? = nil,
         highPriority: Bool = true,
         isPreview: Bool = false
     ) async throws -> Data {
-        // Deduplicate concurrent requests for the same thumbnail/preview URL
-        if let existing = taskLock.withLock({ inFlightSmallTasks[url] }) {
+        // Deduplicate concurrent requests for the same URL
+        if let existing = taskLock.withLock({ isPreview ? inFlightPreviewTasks[url] : inFlightThumbTasks[url] }) {
             return try await existing.value
         }
 
@@ -146,8 +211,11 @@ public final class LumixMediaDownloader: NSObject, @unchecked Sendable {
         let timeoutSec: TimeInterval = isPreview ? 10 : 6
         let maxAttempts = isPreview ? 3 : 2
 
-        let fetchTask = Task<Data, Error> {
-            try await sem.acquire(highPriority: highPriority)
+        let fetchTask = Task<Data, Error>(priority: isPreview ? .userInitiated : (highPriority ? .medium : .utility)) {
+            if !isPreview {
+                try await thumbPauseGate.waitIfPaused()
+            }
+            try await sem.acquire(highPriority: isPreview || highPriority)
             defer {
                 Task { await sem.release() }
             }
@@ -155,6 +223,9 @@ public final class LumixMediaDownloader: NSObject, @unchecked Sendable {
             var lastError: Error = CameraSourceError.downloadFailed(url.lastPathComponent)
             for attempt in 1...maxAttempts {
                 try Task.checkCancellation()
+                if !isPreview {
+                    try await thumbPauseGate.waitIfPaused()
+                }
                 var request = URLRequest(url: url)
                 request.timeoutInterval = timeoutSec
                 request.setValue("LUMIX Sync", forHTTPHeaderField: "User-Agent")
@@ -182,11 +253,19 @@ public final class LumixMediaDownloader: NSObject, @unchecked Sendable {
         }
 
         taskLock.withLock {
-            inFlightSmallTasks[url] = fetchTask
+            if isPreview {
+                inFlightPreviewTasks[url] = fetchTask
+            } else {
+                inFlightThumbTasks[url] = fetchTask
+            }
         }
         defer {
             _ = taskLock.withLock {
-                inFlightSmallTasks.removeValue(forKey: url)
+                if isPreview {
+                    inFlightPreviewTasks.removeValue(forKey: url)
+                } else {
+                    inFlightThumbTasks.removeValue(forKey: url)
+                }
             }
         }
         return try await fetchTask.value

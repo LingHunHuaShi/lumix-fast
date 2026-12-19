@@ -1028,10 +1028,15 @@ extension MainGalleryViewController: UICollectionViewDelegate, UICollectionViewD
             reconfigureItem(item.id)
             refreshTransferBar()
         } else {
+            // Give full-screen preview 100% exclusive priority on camera Wi-Fi / USB bus!
+            cancelAllPrefetches()
+            let previewSource = activeSource
+            previewSource.setPreviewPriorityActive(true)
+
             let previewVC = PhotoPreviewPagerViewController(
                 items: filteredItems,
                 initialIndex: indexPath.item,
-                source: activeSource,
+                source: previewSource,
                 preference: importPreference,
                 isSelected: { [weak self] id in
                     self?.selectedIDs.contains(id) ?? false
@@ -1053,6 +1058,10 @@ extension MainGalleryViewController: UICollectionViewDelegate, UICollectionViewD
                 onImportSingle: { [weak self] single, pref in
                     guard let self else { return false }
                     return await self.importSingleItem(single, preference: pref)
+                },
+                onDismiss: { [weak self] in
+                    previewSource.setPreviewPriorityActive(false)
+                    self?.reconfigureVisibleCells()
                 }
             )
             let nav = UINavigationController(rootViewController: previewVC)
