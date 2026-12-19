@@ -121,7 +121,8 @@ public final class ExternalVolumePhotoSource: CameraPhotoSource, @unchecked Send
             throw CameraSourceError.resourceUnavailable(item.primaryFilename)
         }
         return try await Task.detached(priority: .userInitiated) {
-            if let previewData = ImageThumbnailCache.extractThumbnailData(fromFileURL: targetURL, maxPixelSize: 2048) {
+            // Strictly extract embedded EXIF preview (~1280px) without full RAW/JPEG decoding
+            if let previewData = ImageThumbnailCache.extractThumbnailData(fromFileURL: targetURL, maxPixelSize: 1280) {
                 return previewData
             }
             throw CameraSourceError.resourceUnavailable(item.primaryFilename)

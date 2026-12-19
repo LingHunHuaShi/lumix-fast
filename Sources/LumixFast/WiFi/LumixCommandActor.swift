@@ -219,8 +219,8 @@ public actor LumixCommandActor {
         // immediately while the camera is still mounting the playback DB (takes ~1.5-3.5s).
         // Poll `getstate` until `cammode == play` before querying `get_content_info` or CDS Browse!
         if wasInRecMode {
-            for poll in 1...15 {
-                try await Task.sleep(nanoseconds: 400_000_000)
+            for poll in 1...18 {
+                try await Task.sleep(nanoseconds: 250_000_000)
                 if let st = try? await getState(cameraHost: cameraHost) {
                     currentState = st
                     if st.camMode?.lowercased() == "play" {
@@ -230,10 +230,10 @@ public actor LumixCommandActor {
                     DebugLogger.shared.info("WiFi", "等待机身进入回放模式 #\(poll): cammode=\(st.camMode ?? "?")")
                 }
             }
-            // CDS/DLNA server briefly returns UPnP 701 right after mode switch; let it settle
-            try await Task.sleep(nanoseconds: 600_000_000)
+            // Brief settle for CDS/DLNA index
+            try await Task.sleep(nanoseconds: 300_000_000)
         } else {
-            try await Task.sleep(nanoseconds: 400_000_000)
+            try await Task.sleep(nanoseconds: 150_000_000)
         }
 
         var contentInfo = try await getContentInfo(cameraHost: cameraHost)

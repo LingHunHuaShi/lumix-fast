@@ -1,47 +1,77 @@
 import Foundation
 
-/// Lightweight cooperative async semaphore to bound concurrent HTTP streams cleanly.
+/// Cooperative, cancellation-aware async semaphore with LIFO/priority scheduling so visible cells
+/// always preempt scrolled-past or background-prefetched items.
 public actor AsyncSemaphore {
+    private struct Waiter {
+        let id: UUID
+        let highPriority: Bool
+        let continuation: CheckedContinuation<Void, Error>
+    }
+
     private var permits: Int
-    private var waiters: [CheckedContinuation<Void, Error>] = []
+    private var waiters: [Waiter] = []
 
     public init(value: Int) {
         self.permits = max(1, value)
     }
 
-    public func acquire() async throws {
+    public func acquire(highPriority: Bool = true) async throws {
         try Task.checkCancellation()
         if permits > 0 {
             permits -= 1
             return
         }
-        try await withCheckedThrowingContinuation { continuation in
-            waiters.append(continuation)
+        let waiterID = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                if Task.isCancelled {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                let waiter = Waiter(id: waiterID, highPriority: highPriority, continuation: continuation)
+                if highPriority {
+                    // LIFO for visible cells: newest scrolled-to cells jump ahead of stale ones
+                    waiters.insert(waiter, at: 0)
+                } else {
+                    waiters.append(waiter)
+                }
+            }
+        } onCancel: {
+            Task { await self.cancelWaiter(id: waiterID) }
+        }
+    }
+
+    private func cancelWaiter(id: UUID) {
+        if let idx = waiters.firstIndex(where: { $0.id == id }) {
+            let removed = waiters.remove(at: idx)
+            removed.continuation.resume(throwing: CancellationError())
         }
     }
 
     public func release() {
-        if !waiters.isEmpty {
+        while !waiters.isEmpty {
             let next = waiters.removeFirst()
-            next.resume()
-        } else {
-            permits += 1
+            next.continuation.resume()
+            return
         }
+        permits += 1
     }
 }
 
 /// High-throughput HTTP downloader dedicated to port `:50001` media endpoints on Lumix S5M2.
 /// - Uses an isolated `URLSession` with HTTP Keep-Alive so media transfer never blocks `/cam.cgi` heartbeats.
-/// - Bounds thumbnail/preview fetches to 3 concurrent streams with memory+disk LRU caching.
+/// - Bounds thumbnail/preview fetches to 6 concurrent streams with in-flight deduplication (DT*.JPG is ~5-15 KB).
 /// - Bounds original JPG/RW2 downloads to 2 concurrent streaming `downloadTask`s written directly to temp files
 ///   (zero peak memory bloat for 30MB RW2 files), with automatic retry and live byte progress callbacks.
 public final class LumixMediaDownloader: NSObject, @unchecked Sendable {
-    private let thumbSemaphore = AsyncSemaphore(value: 3)
+    private let thumbSemaphore = AsyncSemaphore(value: 6)
     private let originalSemaphore = AsyncSemaphore(value: 2)
     private var session: URLSession!
 
     private let taskLock = NSLock()
     private var activeDownloads: [Int: ActiveDownload] = [:]
+    private var inFlightSmallTasks: [URL: Task<Data, Error>] = [:]
     private let tempRootDir: URL
 
     private final class ActiveDownload {
@@ -65,8 +95,9 @@ public final class LumixMediaDownloader: NSObject, @unchecked Sendable {
         super.init()
 
         let config = URLSessionConfiguration.ephemeral
-        config.httpMaximumConnectionsPerHost = 6
-        config.timeoutIntervalForRequest = 20
+        config.httpMaximumConnectionsPerHost = 8
+        config.httpShouldUsePipelining = true
+        config.timeoutIntervalForRequest = 15
         config.timeoutIntervalForResource = 300
         config.waitsForConnectivity = false
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
@@ -74,7 +105,7 @@ public final class LumixMediaDownloader: NSObject, @unchecked Sendable {
 
         let queue = OperationQueue()
         queue.name = "com.lumixfast.media.downloader"
-        queue.maxConcurrentOperationCount = 6
+        queue.maxConcurrentOperationCount = 8
 
         self.session = URLSession(configuration: config, delegate: self, delegateQueue: queue)
     }
@@ -83,24 +114,43 @@ public final class LumixMediaDownloader: NSObject, @unchecked Sendable {
         session?.invalidateAndCancel()
     }
 
-    public func fetchSmallMediaData(url: URL, cacheKey: String) async throws -> Data {
-        try await thumbSemaphore.acquire()
+    public func fetchSmallMediaData(url: URL, convertHeader: String? = nil, highPriority: Bool = true) async throws -> Data {
+        // Deduplicate concurrent requests for the same thumbnail/preview URL
+        if let existing = taskLock.withLock({ inFlightSmallTasks[url] }) {
+            return try await existing.value
+        }
+
+        let fetchTask = Task<Data, Error> {
+            try await thumbSemaphore.acquire(highPriority: highPriority)
+            defer {
+                Task { await thumbSemaphore.release() }
+            }
+
+            var request = URLRequest(url: url)
+            request.timeoutInterval = 10
+            request.setValue("LUMIX Sync", forHTTPHeaderField: "User-Agent")
+            request.setValue("keep-alive", forHTTPHeaderField: "Connection")
+            if let convertHeader {
+                request.setValue(convertHeader, forHTTPHeaderField: "X-CONVERT")
+            }
+
+            let (data, response) = try await session.data(for: request)
+            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode), !data.isEmpty else {
+                let code = (response as? HTTPURLResponse)?.statusCode ?? -1
+                throw CameraSourceError.downloadFailed("缩略图 HTTP \(code): \(url.lastPathComponent)")
+            }
+            return data
+        }
+
+        taskLock.withLock {
+            inFlightSmallTasks[url] = fetchTask
+        }
         defer {
-            Task { await thumbSemaphore.release() }
+            _ = taskLock.withLock {
+                inFlightSmallTasks.removeValue(forKey: url)
+            }
         }
-
-        var request = URLRequest(url: url)
-        request.timeoutInterval = 10
-        request.setValue("LUMIX Sync", forHTTPHeaderField: "User-Agent")
-        request.setValue("keep-alive", forHTTPHeaderField: "Connection")
-
-        let (data, response) = try await session.data(for: request)
-        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode), !data.isEmpty else {
-            let code = (response as? HTTPURLResponse)?.statusCode ?? -1
-            throw CameraSourceError.downloadFailed("缩略图 HTTP \(code): \(url.lastPathComponent)")
-        }
-        _ = ImageThumbnailCache.shared.store(data: data, forKey: cacheKey)
-        return data
+        return try await fetchTask.value
     }
 
     /// Streams an original file from `:50001` directly to disk with retry (up to 3 attempts).

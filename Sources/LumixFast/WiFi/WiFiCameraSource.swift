@@ -19,6 +19,7 @@ public final class WiFiCameraSource: CameraPhotoSource, @unchecked Sendable {
     private var _dddInfo: LumixDDDInfo?
     private var _latestDeviceStatus: CameraDeviceStatus?
     private var _heartbeatTask: Task<Void, Never>?
+    private var _catalogStreamTask: Task<Void, Never>?
     private var _isUserDisconnected = false
 
     public var configuredHost: String {
@@ -48,6 +49,7 @@ public final class WiFiCameraSource: CameraPhotoSource, @unchecked Sendable {
 
     deinit {
         _heartbeatTask?.cancel()
+        _catalogStreamTask?.cancel()
     }
 
     // MARK: - Connection Lifecycle
@@ -133,6 +135,7 @@ public final class WiFiCameraSource: CameraPhotoSource, @unchecked Sendable {
     public func disconnect() async {
         setUserDisconnected(true)
         stopHeartbeat()
+        cancelCatalogStream()
         await commandActor.resetSession()
         stateLock.withLock {
             _dddInfo = nil
@@ -149,28 +152,182 @@ public final class WiFiCameraSource: CameraPhotoSource, @unchecked Sendable {
             throw CameraSourceError.notConnected
         }
 
+        cancelCatalogStream()
         let host = configuredHost
-        if let info = try? await commandActor.getContentInfo(cameraHost: host) {
-            DebugLogger.shared.info("WiFi", "刷新前卡槽媒体数: result=\(info.result) total=\(info.totalContentNumber)")
+        let knownTotal: Int
+        if let info = try? await commandActor.getContentInfo(cameraHost: host), info.totalContentNumber > 0 {
+            knownTotal = info.totalContentNumber
+            DebugLogger.shared.info("WiFi", "刷新卡槽媒体数: result=\(info.result) total=\(knownTotal)")
+        } else {
+            knownTotal = stateLock.withLock { _latestDeviceStatus?.totalContentCount ?? 0 }
         }
 
-        DebugLogger.shared.info("WiFi", "开始分页拉取照片目录: \(ddd.cdsControlURL.absoluteString)")
-        var items = try await browseRecursive(cdsControlURL: ddd.cdsControlURL, objectID: "0")
-        if items.isEmpty {
-            // Brief retry in case camera DLNA index just warmed up after playmode / slot switch
-            try await Task.sleep(nanoseconds: 700_000_000)
-            items = try await browseRecursive(cdsControlURL: ddd.cdsControlURL, objectID: "0")
+        // FAST FIRST SCREEN: Fetch the NEWEST 50 photos FIRST so the gallery appears in ~0.2s,
+        // then stream remaining older pages backwards in the background!
+        let pageSize = 50
+        let initialStart = knownTotal > pageSize ? (knownTotal - pageSize) : 0
+        DebugLogger.shared.info("WiFi", "极速首屏加载: start=\(initialStart) count=\(pageSize) total=\(knownTotal)")
+
+        var firstPage = try await commandActor.browseContentDirectory(
+            cdsControlURL: ddd.cdsControlURL,
+            objectID: "0",
+            startingIndex: initialStart,
+            requestedCount: pageSize
+        )
+
+        // If camera reported a different total or index just warmed up, fall back cleanly to 0
+        if firstPage.items.isEmpty && firstPage.containers.isEmpty && initialStart > 0 {
+            firstPage = try await commandActor.browseContentDirectory(
+                cdsControlURL: ddd.cdsControlURL,
+                objectID: "0",
+                startingIndex: 0,
+                requestedCount: pageSize
+            )
         }
-        // Sort newest first (reverse camera chronological order if dates match, or by captureDate descending)
-        let sorted = items.sorted { lhs, rhs in
+        if firstPage.items.isEmpty && firstPage.containers.isEmpty {
+            try await Task.sleep(nanoseconds: 600_000_000)
+            firstPage = try await commandActor.browseContentDirectory(
+                cdsControlURL: ddd.cdsControlURL,
+                objectID: "0",
+                startingIndex: 0,
+                requestedCount: pageSize
+            )
+        }
+
+        var collected = firstPage.items
+        var seenIDs = Set(collected.map(\.id))
+        let totalMatches = max(firstPage.totalMatches, knownTotal)
+
+        // If first page had nested containers, expand them right away
+        if !firstPage.containers.isEmpty {
+            for container in firstPage.containers {
+                if let nested = try? await browseRecursive(cdsControlURL: ddd.cdsControlURL, objectID: container.id) {
+                    for item in nested where seenIDs.insert(item.id).inserted {
+                        collected.append(item)
+                    }
+                }
+            }
+        }
+
+        let initialSorted = sortNewestFirst(collected)
+        DebugLogger.shared.info("WiFi", "首屏已就绪: \(initialSorted.count) / \(totalMatches) 项")
+        onItemsUpdated?(initialSorted)
+
+        // Stream remaining pages backwards in background if there are older photos
+        let hasEarlierPages = (initialStart > 0)
+        let hasLaterPages = (initialStart + firstPage.numberReturned < totalMatches && firstPage.numberReturned > 0)
+        if hasEarlierPages || hasLaterPages {
+            let cdsURL = ddd.cdsControlURL
+            let seedItems = collected
+            let seedIDs = seenIDs
+            let streamTask = Task { [weak self] in
+                await self?.streamRemainingPages(
+                    cdsControlURL: cdsURL,
+                    pageSize: pageSize,
+                    initialStart: initialStart,
+                    initialReturned: firstPage.numberReturned,
+                    totalMatches: totalMatches,
+                    seedItems: seedItems,
+                    seedIDs: seedIDs
+                )
+            }
+            stateLock.withLock {
+                _catalogStreamTask = streamTask
+            }
+        }
+
+        return initialSorted
+    }
+
+    private func cancelCatalogStream() {
+        let task = stateLock.withLock { () -> Task<Void, Never>? in
+            let t = _catalogStreamTask
+            _catalogStreamTask = nil
+            return t
+        }
+        task?.cancel()
+    }
+
+    private func sortNewestFirst(_ items: [CameraPhotoItem]) -> [CameraPhotoItem] {
+        items.sorted { lhs, rhs in
             if let ld = lhs.captureDate, let rd = rhs.captureDate, ld != rd {
                 return ld > rd
             }
             return lhs.id > rhs.id
         }
-        DebugLogger.shared.info("WiFi", "目录加载完成，共 \(sorted.count) 项")
-        onItemsUpdated?(sorted)
-        return sorted
+    }
+
+    private func streamRemainingPages(
+        cdsControlURL: URL,
+        pageSize: Int,
+        initialStart: Int,
+        initialReturned: Int,
+        totalMatches: Int,
+        seedItems: [CameraPhotoItem],
+        seedIDs: Set<String>
+    ) async {
+        var collected = seedItems
+        var seenIDs = seedIDs
+        var childContainers: [LumixBrowseContainer] = []
+        var pagesSinceEmit = 0
+
+        // 1. Any newer tail beyond initialStart + initialReturned (if total grew)
+        var tailStart = initialStart + initialReturned
+        while tailStart < totalMatches && !Task.isCancelled {
+            guard let page = try? await commandActor.browseContentDirectory(
+                cdsControlURL: cdsControlURL,
+                objectID: "0",
+                startingIndex: tailStart,
+                requestedCount: pageSize
+            ), page.numberReturned > 0 else { break }
+            childContainers.append(contentsOf: page.containers)
+            for item in page.items where seenIDs.insert(item.id).inserted {
+                collected.append(item)
+            }
+            tailStart += page.numberReturned
+            pagesSinceEmit += 1
+        }
+
+        // 2. Older pages walking backwards from newest to oldest
+        var cursorEnd = initialStart
+        while cursorEnd > 0 && !Task.isCancelled {
+            let start = max(0, cursorEnd - pageSize)
+            let count = cursorEnd - start
+            guard let page = try? await commandActor.browseContentDirectory(
+                cdsControlURL: cdsControlURL,
+                objectID: "0",
+                startingIndex: start,
+                requestedCount: count
+            ) else { break }
+
+            childContainers.append(contentsOf: page.containers)
+            for item in page.items where seenIDs.insert(item.id).inserted {
+                collected.append(item)
+            }
+            cursorEnd = start
+            pagesSinceEmit += 1
+
+            // Batch UI updates every 2 pages (~100 items) to avoid churn while scrolling
+            if pagesSinceEmit >= 2 || cursorEnd == 0 {
+                pagesSinceEmit = 0
+                onItemsUpdated?(sortNewestFirst(collected))
+            }
+        }
+
+        // 3. Any nested containers discovered during background scan
+        for container in childContainers where !Task.isCancelled {
+            if let nested = try? await browseRecursive(cdsControlURL: cdsControlURL, objectID: container.id) {
+                for item in nested where seenIDs.insert(item.id).inserted {
+                    collected.append(item)
+                }
+            }
+        }
+
+        if !Task.isCancelled {
+            let finalSorted = sortNewestFirst(collected)
+            DebugLogger.shared.info("WiFi", "后台完整目录加载完毕，共 \(finalSorted.count) 项")
+            onItemsUpdated?(finalSorted)
+        }
     }
 
     private func browseRecursive(cdsControlURL: URL, objectID: String) async throws -> [CameraPhotoItem] {
@@ -220,6 +377,7 @@ public final class WiFiCameraSource: CameraPhotoSource, @unchecked Sendable {
         guard let ddd = currentDDD() else {
             throw CameraSourceError.notConnected
         }
+        cancelCatalogStream()
         let host = configuredHost
         let (camState, contentInfo) = try await commandActor.switchSDSlot(cameraHost: host, slot: slot)
 
@@ -244,17 +402,27 @@ public final class WiFiCameraSource: CameraPhotoSource, @unchecked Sendable {
     // MARK: - Media Fetch & Streaming Download
 
     public func loadThumbnailData(for item: CameraPhotoItem) async throws -> Data {
-        guard let url = item.thumbnailResource?.url ?? item.previewResource?.url ?? item.jpgResource?.url else {
-            throw CameraSourceError.resourceUnavailable(item.primaryFilename)
+        // Strictly use lightweight thumbnail (DT*.JPG ~5-15KB) or preview (DL*.JPG);
+        // NEVER download full-size original DO*.JPG / DO*.RW2 for grid cells!
+        if let url = item.thumbnailResource?.url ?? item.previewResource?.url {
+            return try await downloader.fetchSmallMediaData(url: url, highPriority: true)
         }
-        return try await downloader.fetchSmallMediaData(url: url, cacheKey: "wifi-tn-\(item.dedupKey)")
+        if let url = item.jpgResource?.url {
+            return try await downloader.fetchSmallMediaData(url: url, convertHeader: "SmallSize", highPriority: true)
+        }
+        throw CameraSourceError.resourceUnavailable(item.primaryFilename)
     }
 
     public func loadPreviewData(for item: CameraPhotoItem) async throws -> Data {
-        guard let url = item.previewResource?.url ?? item.jpgResource?.url ?? item.thumbnailResource?.url else {
-            throw CameraSourceError.resourceUnavailable(item.primaryFilename)
+        // Strictly use camera-generated screen preview (DL*.JPG ~80-120KB) or thumbnail (DT*.JPG);
+        // NEVER pull multi-megabyte full-size original DO*.JPG / DO*.RW2 during preview!
+        if let url = item.previewResource?.url ?? item.thumbnailResource?.url {
+            return try await downloader.fetchSmallMediaData(url: url, highPriority: true)
         }
-        return try await downloader.fetchSmallMediaData(url: url, cacheKey: "wifi-lrg-\(item.dedupKey)")
+        if let url = item.jpgResource?.url {
+            return try await downloader.fetchSmallMediaData(url: url, convertHeader: "MediumSize", highPriority: true)
+        }
+        throw CameraSourceError.resourceUnavailable(item.primaryFilename)
     }
 
     public func downloadOriginalFiles(

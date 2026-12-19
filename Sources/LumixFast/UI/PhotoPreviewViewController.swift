@@ -111,27 +111,46 @@ final class PhotoPreviewPageViewController: UIViewController, UIScrollViewDelega
         let thumbKey = "\(item.linkType.shortLabel)-tn-\(item.dedupKey)"
         let previewKey = "\(item.linkType.shortLabel)-lrg-\(item.dedupKey)"
 
-        if let cachedLarge = ImageThumbnailCache.shared.cachedImage(forKey: previewKey) {
+        // Instant RAM hits on MainActor
+        if let cachedLarge = ImageThumbnailCache.shared.memoryImage(forKey: previewKey) {
             imageView.image = cachedLarge
             return
         }
-        if let cachedThumb = ImageThumbnailCache.shared.cachedImage(forKey: thumbKey) {
+        if let cachedThumb = ImageThumbnailCache.shared.memoryImage(forKey: thumbKey) {
             imageView.image = cachedThumb
         }
 
         spinner.startAnimating()
         loadTask = Task { [weak self] in
             guard let self else { return }
+            if let diskLarge = await ImageThumbnailCache.shared.cachedImageAsync(forKey: previewKey) {
+                guard !Task.isCancelled else { return }
+                self.imageView.image = diskLarge
+                self.spinner.stopAnimating()
+                return
+            }
+            if self.imageView.image == nil,
+               let diskThumb = await ImageThumbnailCache.shared.cachedImageAsync(forKey: thumbKey),
+               !Task.isCancelled {
+                self.imageView.image = diskThumb
+            }
+
             do {
                 let data = try await self.source.loadPreviewData(for: self.item)
                 guard !Task.isCancelled else { return }
-                let img = ImageThumbnailCache.decodeImage(from: data, maxPixelSize: 2200)
+                let img = await Task.detached(priority: .userInitiated) {
+                    let decoded = ImageThumbnailCache.decodeImage(from: data, maxPixelSize: 1400)
+                    if let decoded {
+                        _ = ImageThumbnailCache.shared.store(data: data, image: decoded, forKey: previewKey)
+                    }
+                    return decoded
+                }.value
+                guard !Task.isCancelled else { return }
                 if let img {
-                    _ = ImageThumbnailCache.shared.store(data: data, image: img, forKey: previewKey)
                     self.imageView.image = img
                 }
             } catch {
-                DebugLogger.shared.warn("Preview", "加载高清预览失败 (\(self.item.primaryFilename)): \(error.localizedDescription)")
+                DebugLogger.shared.warn("Preview", "加载预览失败 (\(self.item.primaryFilename)): \(error.localizedDescription)")
             }
             self.spinner.stopAnimating()
         }

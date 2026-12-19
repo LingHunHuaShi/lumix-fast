@@ -163,7 +163,10 @@ public final class PhotoGridCell: UICollectionViewCell {
         unselectedRingView.isHidden = !(isSelectionMode && !isItemSelected)
 
         let cacheKey = thumbnailCacheKey(for: item)
-        if let cached = ImageThumbnailCache.shared.cachedImage(forKey: cacheKey) {
+        // Instant RAM-only check on MainActor (zero disk I/O while scrolling!)
+        if let cached = ImageThumbnailCache.shared.memoryImage(forKey: cacheKey) {
+            loadTask?.cancel()
+            loadTask = nil
             imageView.image = cached
             return
         }
@@ -174,21 +177,26 @@ public final class PhotoGridCell: UICollectionViewCell {
 
         let targetID = item.id
         loadTask = Task { [weak self] in
+            // 1. Check disk cache off MainActor
+            if let diskImage = await ImageThumbnailCache.shared.cachedImageAsync(forKey: cacheKey) {
+                guard !Task.isCancelled, let self, self.representedItemID == targetID else { return }
+                self.imageView.image = diskImage
+                return
+            }
+
+            // 2. Fetch lightweight thumbnail (DT*.JPG / EXIF thumb) & decode strictly off MainActor
             do {
                 let data = try await source.loadThumbnailData(for: item)
                 guard !Task.isCancelled else { return }
-                let image = ImageThumbnailCache.decodeImage(from: data, maxPixelSize: 360)
-                if let image {
-                    _ = ImageThumbnailCache.shared.store(data: data, image: image, forKey: cacheKey)
-                }
-                guard let self, self.representedItemID == targetID else { return }
-                UIView.transition(
-                    with: self.imageView,
-                    duration: 0.14,
-                    options: .transitionCrossDissolve
-                ) {
-                    self.imageView.image = image
-                }
+                let image = await Task.detached(priority: .userInitiated) {
+                    let decoded = ImageThumbnailCache.decodeImage(from: data, maxPixelSize: 360)
+                    if let decoded {
+                        _ = ImageThumbnailCache.shared.store(data: data, image: decoded, forKey: cacheKey)
+                    }
+                    return decoded
+                }.value
+                guard !Task.isCancelled, let self, self.representedItemID == targetID else { return }
+                self.imageView.image = image
             } catch {
                 // Keep placeholder quietly for scrolled-past cells
             }

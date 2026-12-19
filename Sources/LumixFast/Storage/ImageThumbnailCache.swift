@@ -27,6 +27,32 @@ public final class ImageThumbnailCache: @unchecked Sendable {
         trimDiskCacheAsync()
     }
 
+    /// Instant, zero-disk-I/O memory-only lookup safe to call on `@MainActor` during scrolling.
+    public func memoryImage(forKey key: String) -> UIImage? {
+        memoryCache.object(forKey: key as NSString)
+    }
+
+    /// Background-safe disk cache lookup (never blocks MainActor).
+    public func cachedImageAsync(forKey key: String) async -> UIImage? {
+        if let img = memoryCache.object(forKey: key as NSString) {
+            return img
+        }
+        return await Task.detached(priority: .userInitiated) { [weak self] () -> UIImage? in
+            guard let self else { return nil }
+            let fileURL = self.diskURL(forKey: key)
+            guard let data = try? Data(contentsOf: fileURL),
+                  let image = Self.decodeImage(from: data, maxPixelSize: nil) else {
+                return nil
+            }
+            self.diskQueue.async {
+                try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: fileURL.path)
+            }
+            let cost = self.estimatedMemoryCost(image)
+            self.memoryCache.setObject(image, forKey: key as NSString, cost: cost)
+            return image
+        }.value
+    }
+
     public func cachedImage(forKey key: String) -> UIImage? {
         if let img = memoryCache.object(forKey: key as NSString) {
             return img
@@ -108,7 +134,7 @@ public final class ImageThumbnailCache: @unchecked Sendable {
             return UIImage(data: data)
         }
         let thumbOptions: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailFromImageIfAbsent: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
             kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
             kCGImageSourceShouldCacheImmediately: true

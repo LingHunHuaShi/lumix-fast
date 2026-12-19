@@ -524,16 +524,17 @@ public final class MainGalleryViewController: UIViewController {
     }
 
     @objc private func didChangeSDSlot() {
-        guard activeLink == .wifi else { return }
+        guard activeLink == .wifi || activeLink == .usbPTP else { return }
         let slot: SDSlot = (sdSlotControl.selectedSegmentIndex == 0) ? .sd1 : .sd2
         sdSlotControl.isEnabled = false
+        let source = activeSource
 
         Task {
             defer { sdSlotControl.isEnabled = true }
             do {
-                try await wifiSource.switchSDSlot(slot)
+                try await source.switchSDSlot(slot)
                 selectedIDs.removeAll()
-                let items = try await wifiSource.refreshPhotoList()
+                let items = try await source.refreshPhotoList()
                 updateItems(items)
                 showToast("已切换到 \(slot.displayName)")
             } catch {
@@ -980,19 +981,31 @@ extension MainGalleryViewController: UICollectionViewDelegate, UICollectionViewD
 
     public func collectionView(_ collectionView: UICollectionView, prefetchItemsAt indexPaths: [IndexPath]) {
         let source = activeSource
-        for ip in indexPaths where ip.item < filteredItems.count {
+        // Limit prefetch window to avoid starving visible cells over Wi-Fi
+        for ip in indexPaths.prefix(9) where ip.item < filteredItems.count {
             let item = filteredItems[ip.item]
             let cacheKey = "\(item.linkType.shortLabel)-tn-\(item.dedupKey)"
-            if ImageThumbnailCache.shared.cachedImage(forKey: cacheKey) != nil { continue }
+            if ImageThumbnailCache.shared.memoryImage(forKey: cacheKey) != nil { continue }
             if prefetchTasks[item.id] != nil { continue }
 
-            let task = Task { [weak self] in
-                if let data = try? await source.loadThumbnailData(for: item),
-                   !Task.isCancelled,
-                   let img = ImageThumbnailCache.decodeImage(from: data, maxPixelSize: 360) {
-                    _ = ImageThumbnailCache.shared.store(data: data, image: img, forKey: cacheKey)
+            let task = Task(priority: .utility) { [weak self] in
+                if await ImageThumbnailCache.shared.cachedImageAsync(forKey: cacheKey) != nil {
+                    await MainActor.run { [weak self] in
+                        _ = self?.prefetchTasks.removeValue(forKey: item.id)
+                    }
+                    return
                 }
-                self?.prefetchTasks.removeValue(forKey: item.id)
+                if let data = try? await source.loadThumbnailData(for: item),
+                   !Task.isCancelled {
+                    await Task.detached(priority: .utility) {
+                        if let img = ImageThumbnailCache.decodeImage(from: data, maxPixelSize: 360) {
+                            _ = ImageThumbnailCache.shared.store(data: data, image: img, forKey: cacheKey)
+                        }
+                    }.value
+                }
+                await MainActor.run { [weak self] in
+                    _ = self?.prefetchTasks.removeValue(forKey: item.id)
+                }
             }
             prefetchTasks[item.id] = task
         }

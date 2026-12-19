@@ -19,7 +19,7 @@ public final class USBPTPCameraSource: NSObject, CameraPhotoSource, @unchecked S
     public var onItemsUpdated: (@Sendable ([CameraPhotoItem]) -> Void)?
 
     private let lock = NSLock()
-    private let thumbSemaphore = AsyncSemaphore(value: 3)
+    private let thumbSemaphore = AsyncSemaphore(value: 6)
 
     private var _state: CameraConnectionState = .disconnected(reason: "插上 USB-C 读卡器或 PC(Storage) 模式的 S5M2 后点击扫描")
     private var browser: ICDeviceBrowser?
@@ -233,23 +233,32 @@ public final class USBPTPCameraSource: NSObject, CameraPhotoSource, @unchecked S
     }
 
     public func loadPreviewData(for item: CameraPhotoItem) async throws -> Data {
-        if let jpgFile = icFile(for: item.jpgResource?.itemIdentifier),
-           jpgFile.fileSize > 0,
-           jpgFile.fileSize <= 16 * 1024 * 1024 {
-            do {
-                let tempDir = FileManager.default.temporaryDirectory
-                    .appendingPathComponent("LumixFastUSBPreview", isDirectory: true)
-                try? FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
-                let localURL = try await downloadICFile(jpgFile, into: tempDir, onBytesDelta: nil)
-                defer { try? FileManager.default.removeItem(at: localURL) }
-                if let downsampled = ImageThumbnailCache.extractThumbnailData(fromFileURL: localURL, maxPixelSize: 2048) {
-                    return downsampled
+        // NEVER transfer the full-size original JPG/RW2 over USB during preview!
+        // Request a fast screen-sized preview thumbnail (~1280px) directly via ImageCaptureCore.
+        try await thumbSemaphore.acquire(highPriority: true)
+        defer {
+            Task { await thumbSemaphore.release() }
+        }
+
+        guard let file = preferredICFile(for: item, preferJPG: true) else {
+            throw CameraSourceError.resourceUnavailable(item.primaryFilename)
+        }
+
+        let options: [ICCameraItemThumbnailOption: Any] = [
+            .imageSourceThumbnailMaxPixelSize: 1280,
+            .imageSourceShouldCache: false
+        ]
+        return try await withCheckedThrowingContinuation { continuation in
+            file.requestThumbnailData(options: options) { data, error in
+                if let data, !data.isEmpty {
+                    continuation.resume(returning: data)
+                } else {
+                    continuation.resume(
+                        throwing: error ?? CameraSourceError.resourceUnavailable(item.primaryFilename)
+                    )
                 }
-            } catch {
-                DebugLogger.shared.warn("USBAuto", "JPG 预览回退缩略图: \(error.localizedDescription)")
             }
         }
-        return try await loadThumbnailData(for: item)
     }
 
     public func downloadOriginalFiles(
