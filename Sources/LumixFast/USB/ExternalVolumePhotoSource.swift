@@ -1,0 +1,382 @@
+import Foundation
+import ImageIO
+
+/// USB External Storage `CameraPhotoSource` for:
+/// 1. Panasonic Lumix S5M2 connected in `PC(Storage)` USB mode over USB-C (10Gbps), or
+/// 2. Any USB-C UHS-II SD card reader plugged directly into iPhone 17 Pro Max.
+///
+/// Works with a security-scoped folder URL chosen via `UIDocumentPickerViewController`,
+/// scans `DCIM/` rapidly, pairs `Pxxxxxxx.JPG` + `Pxxxxxxx.RW2` into single items, extracts
+/// embedded EXIF thumbnails via `CGImageSourceCreateThumbnailAtIndex` without decoding full RAWs,
+/// and hands local file URLs directly to `PHPhotoLibrary` (streaming, minimal RAM footprint).
+public final class ExternalVolumePhotoSource: CameraPhotoSource, @unchecked Sendable {
+    public let linkType: CameraLinkType = .usbStorage
+
+    public var onStateChange: (@Sendable (CameraConnectionState) -> Void)?
+    public var onItemsUpdated: (@Sendable ([CameraPhotoItem]) -> Void)?
+
+    private let lock = NSLock()
+    private var _state: CameraConnectionState = .disconnected(reason: "请选择外置 SD 卡或相机存储目录")
+    private var _rootURL: URL?
+    private var _hasSecurityScope = false
+    private var _items: [CameraPhotoItem] = []
+
+    public var currentState: CameraConnectionState {
+        get async {
+            lock.lock()
+            defer { lock.unlock() }
+            return _state
+        }
+    }
+
+    public init() {}
+
+    deinit {
+        releaseCurrentScope()
+    }
+
+    /// Attaches a user-selected folder URL (from `UIDocumentPickerViewController` with `.folder` UTType)
+    /// and immediately scans photos.
+    public func attachFolder(url: URL) async throws -> [CameraPhotoItem] {
+        releaseCurrentScope()
+
+        let started = url.startAccessingSecurityScopedResource()
+        lock.lock()
+        _rootURL = url
+        _hasSecurityScope = started
+        lock.unlock()
+
+        DebugLogger.shared.info("USBStorage", "已挂载外置目录: \(url.lastPathComponent) (securityScope=\(started))")
+        updateState(.connecting(detail: "正在扫描 \(url.lastPathComponent)..."))
+
+        let scanned = try await refreshPhotoList()
+        let status = CameraDeviceStatus(
+            linkType: .usbStorage,
+            modelName: "USB 外置存储",
+            friendlyName: url.lastPathComponent,
+            firmwareVersion: nil,
+            batteryText: nil,
+            currentSlot: nil,
+            sd1Inserted: true,
+            sd2Inserted: false,
+            totalContentCount: scanned.count,
+            endpointDescription: url.path
+        )
+        updateState(.connected(status))
+        return scanned
+    }
+
+    public func connect() async throws {
+        guard currentRootURL() != nil else {
+            updateState(.disconnected(reason: "点击“选择 SD 卡目录”读取外置存储或 PC(Storage) 相机"))
+            throw CameraSourceError.notConnected
+        }
+        _ = try await refreshPhotoList()
+    }
+
+    public func disconnect() async {
+        releaseCurrentScope()
+        lock.lock()
+        _items = []
+        lock.unlock()
+        updateState(.disconnected(reason: "已卸载外置存储目录"))
+    }
+
+    public func switchSDSlot(_ slot: SDSlot) async throws {
+        throw CameraSourceError.unsupportedOperation("外置存储模式请通过“选择目录”切换另一张 SD 卡卷")
+    }
+
+    public func refreshPhotoList() async throws -> [CameraPhotoItem] {
+        guard let rootURL = currentRootURL() else {
+            throw CameraSourceError.notConnected
+        }
+
+        let items = try await Task.detached(priority: .userInitiated) {
+            try Self.scanFolder(rootURL: rootURL)
+        }.value
+
+        lock.lock()
+        _items = items
+        lock.unlock()
+
+        DebugLogger.shared.info("USBStorage", "外置目录扫描完成: 共 \(items.count) 项")
+        onItemsUpdated?(items)
+        return items
+    }
+
+    public func loadThumbnailData(for item: CameraPhotoItem) async throws -> Data {
+        let targetURL = item.jpgResource?.url ?? item.rawResource?.url
+        guard let targetURL else {
+            throw CameraSourceError.resourceUnavailable(item.primaryFilename)
+        }
+        return try await Task.detached(priority: .utility) {
+            if let thumbData = ImageThumbnailCache.extractThumbnailData(fromFileURL: targetURL, maxPixelSize: 360) {
+                return thumbData
+            }
+            throw CameraSourceError.resourceUnavailable(item.primaryFilename)
+        }.value
+    }
+
+    public func loadPreviewData(for item: CameraPhotoItem) async throws -> Data {
+        let targetURL = item.jpgResource?.url ?? item.rawResource?.url
+        guard let targetURL else {
+            throw CameraSourceError.resourceUnavailable(item.primaryFilename)
+        }
+        return try await Task.detached(priority: .userInitiated) {
+            if let previewData = ImageThumbnailCache.extractThumbnailData(fromFileURL: targetURL, maxPixelSize: 2048) {
+                return previewData
+            }
+            throw CameraSourceError.resourceUnavailable(item.primaryFilename)
+        }.value
+    }
+
+    public func downloadOriginalFiles(
+        for item: CameraPhotoItem,
+        preference: ImportFormatPreference,
+        onBytesProgress: (@Sendable (Int64) -> Void)?
+    ) async throws -> DownloadedPhotoFiles {
+        let wantJPG: Bool
+        let wantRAW: Bool
+        switch preference {
+        case .originalAll:
+            wantJPG = item.jpgResource != nil
+            wantRAW = item.rawResource != nil
+        case .jpgOnly:
+            wantJPG = item.jpgResource != nil
+            wantRAW = (item.jpgResource == nil && item.rawResource != nil)
+        case .rawOnly:
+            wantRAW = item.rawResource != nil
+            wantJPG = (item.rawResource == nil && item.jpgResource != nil)
+        }
+
+        // Stream-copy into local temp files on iOS so PHPhotoLibrary can move them cleanly
+        // even if the user unplugs the USB drive right after transfer finishes, while also
+        // giving real-time byte throughput metrics (MB/s)!
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("LumixFastUSBStage", isDirectory: true)
+        try? FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+
+        var jpgURL: URL?
+        var jpgName: String?
+        var rawURL: URL?
+        var rawName: String?
+        var videoURL: URL?
+        var videoName: String?
+
+        if wantJPG, let res = item.jpgResource, let src = res.url {
+            jpgURL = try await Self.streamCopyFile(from: src, into: tempDir, ext: "JPG", onBytesDelta: onBytesProgress)
+            jpgName = res.filename
+        }
+        if wantRAW, let res = item.rawResource, let src = res.url {
+            rawURL = try await Self.streamCopyFile(from: src, into: tempDir, ext: "RW2", onBytesDelta: onBytesProgress)
+            rawName = res.filename
+        }
+        if jpgURL == nil && rawURL == nil, let res = item.videoResource, let src = res.url {
+            let ext = (res.filename as NSString).pathExtension
+            videoURL = try await Self.streamCopyFile(
+                from: src,
+                into: tempDir,
+                ext: ext.isEmpty ? "MP4" : ext,
+                onBytesDelta: onBytesProgress
+            )
+            videoName = res.filename
+        }
+
+        guard jpgURL != nil || rawURL != nil || videoURL != nil else {
+            throw CameraSourceError.resourceUnavailable(item.primaryFilename)
+        }
+
+        return DownloadedPhotoFiles(
+            item: item,
+            jpgFileURL: jpgURL,
+            jpgOriginalFilename: jpgName,
+            rawFileURL: rawURL,
+            rawOriginalFilename: rawName,
+            videoFileURL: videoURL,
+            videoOriginalFilename: videoName,
+            areTemporaryFiles: true
+        )
+    }
+
+    // MARK: - Fast Streaming Copy (1 MB chunks -> constant ~1 MB RAM)
+
+    private static func streamCopyFile(
+        from sourceURL: URL,
+        into tempDir: URL,
+        ext: String,
+        onBytesDelta: (@Sendable (Int64) -> Void)?
+    ) async throws -> URL {
+        try await Task.detached(priority: .userInitiated) {
+            let destURL = tempDir.appendingPathComponent("\(UUID().uuidString).\(ext)")
+            let fm = FileManager.default
+            fm.createFile(atPath: destURL.path, contents: nil)
+
+            let input = try FileHandle(forReadingFrom: sourceURL)
+            defer { try? input.close() }
+            let output = try FileHandle(forWritingTo: destURL)
+            defer { try? output.close() }
+
+            let chunkSize = 1024 * 1024 // 1 MB buffer
+            while true {
+                try Task.checkCancellation()
+                let chunk = try input.read(upToCount: chunkSize) ?? Data()
+                if chunk.isEmpty { break }
+                try output.write(contentsOf: chunk)
+                onBytesDelta?(Int64(chunk.count))
+            }
+            return destURL
+        }.value
+    }
+
+    // MARK: - DCIM Scanner & RAW+JPG Pairing
+
+    private static func scanFolder(rootURL: URL) throws -> [CameraPhotoItem] {
+        let fm = FileManager.default
+        var scanRoot = rootURL
+        if let children = try? fm.contentsOfDirectory(at: rootURL, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) {
+            if let dcim = children.first(where: { $0.lastPathComponent.lowercased() == "dcim" }),
+               (try? dcim.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
+                scanRoot = dcim
+            }
+        }
+
+        let keys: Set<URLResourceKey> = [
+            .isRegularFileKey,
+            .fileSizeKey,
+            .creationDateKey,
+            .contentModificationDateKey
+        ]
+
+        guard let enumerator = fm.enumerator(
+            at: scanRoot,
+            includingPropertiesForKeys: Array(keys),
+            options: [.skipsHiddenFiles, .skipsPackageDescendants]
+        ) else {
+            return []
+        }
+
+        struct PendingGroup {
+            var stem: String
+            var folderKey: String
+            var date: Date?
+            var jpg: PhotoResource?
+            var raw: PhotoResource?
+            var video: PhotoResource?
+        }
+
+        var groups: [String: PendingGroup] = [:]
+
+        for case let fileURL as URL in enumerator {
+            guard let values = try? fileURL.resourceValues(forKeys: keys),
+                  values.isRegularFile == true else {
+                continue
+            }
+            let filename = fileURL.lastPathComponent
+            if filename.hasPrefix("._") { continue } // skip macOS AppleDouble files
+
+            let ext = fileURL.pathExtension.uppercased()
+            guard ext == "JPG" || ext == "JPEG" || ext == "RW2" || ext == "DNG" || ext == "MP4" || ext == "MOV" else {
+                continue
+            }
+
+            let stem = (filename as NSString).deletingPathExtension.uppercased()
+            let folderKey = fileURL.deletingLastPathComponent().lastPathComponent.uppercased()
+            let groupKey = "\(folderKey)/\(stem)"
+            let size = Int64(values.fileSize ?? 0)
+            let fileDate = values.creationDate ?? values.contentModificationDate
+
+            let resource = PhotoResource(
+                url: fileURL,
+                filename: filename,
+                fileSize: size,
+                mimeType: nil,
+                panasonicProfile: nil
+            )
+
+            var entry = groups[groupKey] ?? PendingGroup(stem: stem, folderKey: folderKey, date: fileDate)
+            if entry.date == nil { entry.date = fileDate }
+
+            switch ext {
+            case "JPG", "JPEG":
+                entry.jpg = resource
+            case "RW2", "DNG":
+                entry.raw = resource
+            case "MP4", "MOV":
+                entry.video = resource
+            default:
+                break
+            }
+            groups[groupKey] = entry
+        }
+
+        var results: [CameraPhotoItem] = []
+        results.reserveCapacity(groups.count)
+
+        for (key, group) in groups {
+            let format: PhotoMediaFormat
+            if group.jpg != nil && group.raw != nil {
+                format = .rawPlusJpg
+            } else if group.raw != nil {
+                format = .raw
+            } else if group.jpg != nil {
+                format = .jpg
+            } else if group.video != nil {
+                format = .video
+            } else {
+                continue
+            }
+
+            let primaryName = group.jpg?.filename ?? group.raw?.filename ?? group.video?.filename ?? group.stem
+            results.append(
+                CameraPhotoItem(
+                    id: "usbvol:\(key)",
+                    title: group.stem,
+                    primaryFilename: primaryName,
+                    captureDate: group.date,
+                    format: format,
+                    linkType: .usbStorage,
+                    jpgResource: group.jpg,
+                    rawResource: group.raw,
+                    thumbnailResource: group.jpg ?? group.raw,
+                    previewResource: group.jpg ?? group.raw,
+                    videoResource: group.video
+                )
+            )
+        }
+
+        results.sort { lhs, rhs in
+            if let ld = lhs.captureDate, let rd = rhs.captureDate, ld != rd {
+                return ld > rd
+            }
+            return lhs.primaryFilename > rhs.primaryFilename
+        }
+        return results
+    }
+
+    private func currentRootURL() -> URL? {
+        lock.lock()
+        defer { lock.unlock() }
+        return _rootURL
+    }
+
+    private func releaseCurrentScope() {
+        lock.lock()
+        let url = _rootURL
+        let hadScope = _hasSecurityScope
+        _rootURL = nil
+        _hasSecurityScope = false
+        lock.unlock()
+
+        if hadScope, let url {
+            url.stopAccessingSecurityScopedResource()
+        }
+    }
+
+    private func updateState(_ newState: CameraConnectionState) {
+        lock.lock()
+        _state = newState
+        let callback = onStateChange
+        lock.unlock()
+        callback?(newState)
+    }
+}

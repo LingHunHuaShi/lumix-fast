@@ -1,0 +1,370 @@
+import UIKit
+
+/// Single-photo zoomable page inside `PhotoPreviewPagerViewController`.
+@MainActor
+final class PhotoPreviewPageViewController: UIViewController, UIScrollViewDelegate {
+    let item: CameraPhotoItem
+    let pageIndex: Int
+    private let source: any CameraPhotoSource
+
+    private let scrollView: UIScrollView = {
+        let sv = UIScrollView()
+        sv.minimumZoomScale = 1.0
+        sv.maximumZoomScale = 4.5
+        sv.showsVerticalScrollIndicator = false
+        sv.showsHorizontalScrollIndicator = false
+        sv.backgroundColor = .black
+        sv.translatesAutoresizingMaskIntoConstraints = false
+        return sv
+    }()
+
+    private let imageView: UIImageView = {
+        let iv = UIImageView()
+        iv.contentMode = .scaleAspectFit
+        iv.translatesAutoresizingMaskIntoConstraints = false
+        return iv
+    }()
+
+    private let spinner: UIActivityIndicatorView = {
+        let ai = UIActivityIndicatorView(style: .large)
+        ai.color = .white
+        ai.hidesWhenStopped = true
+        ai.translatesAutoresizingMaskIntoConstraints = false
+        return ai
+    }()
+
+    nonisolated(unsafe) private var loadTask: Task<Void, Never>?
+
+    init(item: CameraPhotoItem, pageIndex: Int, source: any CameraPhotoSource) {
+        self.item = item
+        self.pageIndex = pageIndex
+        self.source = source
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    deinit {
+        loadTask?.cancel()
+    }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .black
+        scrollView.delegate = self
+
+        view.addSubview(scrollView)
+        scrollView.addSubview(imageView)
+        view.addSubview(spinner)
+
+        NSLayoutConstraint.activate([
+            scrollView.topAnchor.constraint(equalTo: view.topAnchor),
+            scrollView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            scrollView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            scrollView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+
+            imageView.widthAnchor.constraint(equalTo: scrollView.frameLayoutGuide.widthAnchor),
+            imageView.heightAnchor.constraint(equalTo: scrollView.frameLayoutGuide.heightAnchor),
+            imageView.topAnchor.constraint(equalTo: scrollView.contentLayoutGuide.topAnchor),
+            imageView.leadingAnchor.constraint(equalTo: scrollView.contentLayoutGuide.leadingAnchor),
+            imageView.trailingAnchor.constraint(equalTo: scrollView.contentLayoutGuide.trailingAnchor),
+            imageView.bottomAnchor.constraint(equalTo: scrollView.contentLayoutGuide.bottomAnchor),
+
+            spinner.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            spinner.centerYAnchor.constraint(equalTo: view.centerYAnchor)
+        ])
+
+        let doubleTap = UITapGestureRecognizer(target: self, action: #selector(handleDoubleTap(_:)))
+        doubleTap.numberOfTapsRequired = 2
+        scrollView.addGestureRecognizer(doubleTap)
+
+        loadPreviewImage()
+    }
+
+    func viewForZooming(in scrollView: UIScrollView) -> UIView? {
+        imageView
+    }
+
+    @objc private func handleDoubleTap(_ gesture: UITapGestureRecognizer) {
+        if scrollView.zoomScale > 1.05 {
+            scrollView.setZoomScale(1.0, animated: true)
+        } else {
+            let point = gesture.location(in: imageView)
+            let zoomSize = CGSize(
+                width: scrollView.bounds.width / 2.6,
+                height: scrollView.bounds.height / 2.6
+            )
+            let rect = CGRect(
+                x: point.x - zoomSize.width / 2,
+                y: point.y - zoomSize.height / 2,
+                width: zoomSize.width,
+                height: zoomSize.height
+            )
+            scrollView.zoom(to: rect, animated: true)
+        }
+    }
+
+    private func loadPreviewImage() {
+        let thumbKey = "\(item.linkType.shortLabel)-tn-\(item.dedupKey)"
+        let previewKey = "\(item.linkType.shortLabel)-lrg-\(item.dedupKey)"
+
+        if let cachedLarge = ImageThumbnailCache.shared.cachedImage(forKey: previewKey) {
+            imageView.image = cachedLarge
+            return
+        }
+        if let cachedThumb = ImageThumbnailCache.shared.cachedImage(forKey: thumbKey) {
+            imageView.image = cachedThumb
+        }
+
+        spinner.startAnimating()
+        loadTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let data = try await self.source.loadPreviewData(for: self.item)
+                guard !Task.isCancelled else { return }
+                let img = ImageThumbnailCache.decodeImage(from: data, maxPixelSize: 2200)
+                if let img {
+                    _ = ImageThumbnailCache.shared.store(data: data, image: img, forKey: previewKey)
+                    self.imageView.image = img
+                }
+            } catch {
+                DebugLogger.shared.warn("Preview", "加载高清预览失败 (\(self.item.primaryFilename)): \(error.localizedDescription)")
+            }
+            self.spinner.stopAnimating()
+        }
+    }
+}
+
+/// Full-screen UIKit pager preview with metadata pill, selection toggle, and 1-tap direct import.
+@MainActor
+public final class PhotoPreviewPagerViewController: UIViewController {
+    private let items: [CameraPhotoItem]
+    private var currentIndex: Int
+    private let source: any CameraPhotoSource
+    private let preference: ImportFormatPreference
+    private var isSelectedCallback: (String) -> Bool
+    private var onToggleSelection: (CameraPhotoItem) -> Void
+    private var onImportSingle: (CameraPhotoItem) async -> Bool
+
+    private let pageVC = UIPageViewController(transitionStyle: .scroll, navigationOrientation: .horizontal, options: [.interPageSpacing: 20])
+    private let metadataLabel: UILabel = {
+        let l = UILabel()
+        l.font = .monospacedSystemFont(ofSize: 12, weight: .medium)
+        l.textColor = .white
+        l.numberOfLines = 2
+        l.textAlignment = .center
+        l.translatesAutoresizingMaskIntoConstraints = false
+        return l
+    }()
+
+    private let bottomBar: UIVisualEffectView = {
+        let v = UIVisualEffectView(effect: UIBlurEffect(style: .systemUltraThinMaterialDark))
+        v.layer.cornerRadius = 16
+        v.clipsToBounds = true
+        v.translatesAutoresizingMaskIntoConstraints = false
+        return v
+    }()
+
+    private let selectButton: UIButton = {
+        var cfg = UIButton.Configuration.tinted()
+        cfg.baseForegroundColor = .white
+        cfg.baseBackgroundColor = .white
+        cfg.cornerStyle = .medium
+        let b = UIButton(configuration: cfg)
+        b.translatesAutoresizingMaskIntoConstraints = false
+        return b
+    }()
+
+    private let importButton: UIButton = {
+        var cfg = UIButton.Configuration.filled()
+        cfg.baseBackgroundColor = .systemBlue
+        cfg.baseForegroundColor = .white
+        cfg.cornerStyle = .medium
+        cfg.title = "导入这张"
+        cfg.image = UIImage(systemName: "arrow.down.circle.fill")
+        cfg.imagePadding = 6
+        let b = UIButton(configuration: cfg)
+        b.translatesAutoresizingMaskIntoConstraints = false
+        return b
+    }()
+
+    private static let dateFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        return f
+    }()
+
+    public init(
+        items: [CameraPhotoItem],
+        initialIndex: Int,
+        source: any CameraPhotoSource,
+        preference: ImportFormatPreference,
+        isSelected: @escaping (String) -> Bool,
+        onToggleSelection: @escaping (CameraPhotoItem) -> Void,
+        onImportSingle: @escaping (CameraPhotoItem) async -> Bool
+    ) {
+        self.items = items
+        self.currentIndex = max(0, min(initialIndex, items.count - 1))
+        self.source = source
+        self.preference = preference
+        self.isSelectedCallback = isSelected
+        self.onToggleSelection = onToggleSelection
+        self.onImportSingle = onImportSingle
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    @available(*, unavailable)
+    public required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    public override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .black
+        overrideUserInterfaceStyle = .dark
+
+        navigationItem.leftBarButtonItem = UIBarButtonItem(
+            barButtonSystemItem: .close,
+            target: self,
+            action: #selector(didTapClose)
+        )
+
+        addChild(pageVC)
+        view.addSubview(pageVC.view)
+        pageVC.view.translatesAutoresizingMaskIntoConstraints = false
+        pageVC.didMove(toParent: self)
+        pageVC.dataSource = self
+        pageVC.delegate = self
+
+        let initialPage = PhotoPreviewPageViewController(
+            item: items[currentIndex],
+            pageIndex: currentIndex,
+            source: source
+        )
+        pageVC.setViewControllers([initialPage], direction: .forward, animated: false)
+
+        view.addSubview(bottomBar)
+        let btnRow = UIStackView(arrangedSubviews: [selectButton, importButton])
+        btnRow.axis = .horizontal
+        btnRow.spacing = 10
+        btnRow.distribution = .fillEqually
+        btnRow.translatesAutoresizingMaskIntoConstraints = false
+
+        let containerStack = UIStackView(arrangedSubviews: [metadataLabel, btnRow])
+        containerStack.axis = .vertical
+        containerStack.spacing = 10
+        containerStack.translatesAutoresizingMaskIntoConstraints = false
+        bottomBar.contentView.addSubview(containerStack)
+
+        NSLayoutConstraint.activate([
+            pageVC.view.topAnchor.constraint(equalTo: view.topAnchor),
+            pageVC.view.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            pageVC.view.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            pageVC.view.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+
+            bottomBar.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 16),
+            bottomBar.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -16),
+            bottomBar.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -12),
+
+            containerStack.topAnchor.constraint(equalTo: bottomBar.contentView.topAnchor, constant: 12),
+            containerStack.leadingAnchor.constraint(equalTo: bottomBar.contentView.leadingAnchor, constant: 14),
+            containerStack.trailingAnchor.constraint(equalTo: bottomBar.contentView.trailingAnchor, constant: -14),
+            containerStack.bottomAnchor.constraint(equalTo: bottomBar.contentView.bottomAnchor, constant: -12),
+            btnRow.heightAnchor.constraint(equalToConstant: 40)
+        ])
+
+        selectButton.addTarget(self, action: #selector(didTapSelect), for: .touchUpInside)
+        importButton.addTarget(self, action: #selector(didTapImport), for: .touchUpInside)
+        refreshChrome()
+    }
+
+    @objc private func didTapClose() {
+        dismiss(animated: true)
+    }
+
+    @objc private func didTapSelect() {
+        let item = items[currentIndex]
+        onToggleSelection(item)
+        refreshChrome()
+    }
+
+    @objc private func didTapImport() {
+        let item = items[currentIndex]
+        importButton.isEnabled = false
+        var cfg = importButton.configuration
+        cfg?.title = "正在导入..."
+        importButton.configuration = cfg
+
+        Task { [weak self] in
+            guard let self else { return }
+            let ok = await self.onImportSingle(item)
+            self.importButton.isEnabled = true
+            var updated = self.importButton.configuration
+            updated?.title = ok ? "已导入 ✓" : "重试导入"
+            updated?.baseBackgroundColor = ok ? .systemGreen : .systemBlue
+            self.importButton.configuration = updated
+        }
+    }
+
+    private func refreshChrome() {
+        let item = items[currentIndex]
+        title = "\(currentIndex + 1) / \(items.count)"
+
+        var lines: [String] = []
+        let sizeStr = ByteCountFormatter.string(fromByteCount: item.totalBytes(for: preference), countStyle: .file)
+        lines.append("\(item.primaryFilename)  [\(item.format.badgeText)]  \(sizeStr)")
+        if let date = item.captureDate {
+            lines.append(Self.dateFormatter.string(from: date))
+        }
+        metadataLabel.text = lines.joined(separator: "\n")
+
+        let selected = isSelectedCallback(item.id)
+        var selCfg = selectButton.configuration
+        selCfg?.title = selected ? "已勾选" : "勾选"
+        selCfg?.image = UIImage(systemName: selected ? "checkmark.circle.fill" : "circle")
+        selCfg?.imagePadding = 6
+        selectButton.configuration = selCfg
+
+        var impCfg = importButton.configuration
+        impCfg?.title = "导入这张"
+        impCfg?.baseBackgroundColor = .systemBlue
+        importButton.configuration = impCfg
+    }
+}
+
+extension PhotoPreviewPagerViewController: UIPageViewControllerDataSource, UIPageViewControllerDelegate {
+    public func pageViewController(
+        _ pageViewController: UIPageViewController,
+        viewControllerBefore viewController: UIViewController
+    ) -> UIViewController? {
+        guard let page = viewController as? PhotoPreviewPageViewController,
+              page.pageIndex > 0 else { return nil }
+        let idx = page.pageIndex - 1
+        return PhotoPreviewPageViewController(item: items[idx], pageIndex: idx, source: source)
+    }
+
+    public func pageViewController(
+        _ pageViewController: UIPageViewController,
+        viewControllerAfter viewController: UIViewController
+    ) -> UIViewController? {
+        guard let page = viewController as? PhotoPreviewPageViewController,
+              page.pageIndex + 1 < items.count else { return nil }
+        let idx = page.pageIndex + 1
+        return PhotoPreviewPageViewController(item: items[idx], pageIndex: idx, source: source)
+    }
+
+    public func pageViewController(
+        _ pageViewController: UIPageViewController,
+        didFinishAnimating finished: Bool,
+        previousViewControllers: [UIViewController],
+        transitionCompleted completed: Bool
+    ) {
+        if completed, let page = pageViewController.viewControllers?.first as? PhotoPreviewPageViewController {
+            currentIndex = page.pageIndex
+            refreshChrome()
+        }
+    }
+}

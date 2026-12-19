@@ -1,0 +1,55 @@
+name: Build iOS Unsigned IPA (Sideloadly)
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-ios:
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Select Xcode 16
+        run: |
+          sudo xcode-select -s /Applications/Xcode_16.2.app/Contents/Developer 2>/dev/null || true
+          xcodebuild -version
+          swift --version
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build unsigned Release .app for iOS arm64
+        run: |
+          xcodebuild \
+            -project LumixFast.xcodeproj \
+            -scheme LumixFast \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            AD_HOC_CODE_SIGNING_ALLOWED=NO \
+            build
+
+      - name: Package unsigned IPA
+        run: |
+          APP_PATH="build/Build/Products/Release-iphoneos/LumixFast.app"
+          test -d "$APP_PATH"
+          mkdir -p dist/Payload
+          cp -R "$APP_PATH" dist/Payload/
+          (cd dist && zip -r -9 "../LumixFast-unsigned.ipa" Payload)
+          ls -lh LumixFast-unsigned.ipa
+
+      - name: Upload LumixFast-unsigned.ipa artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LumixFast-unsigned-ipa
+          path: LumixFast-unsigned.ipa
+          retention-days: 30

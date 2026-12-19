@@ -1,0 +1,12 @@
+/.build
+/xtool
+.bsp/
+*.xcodeproj
+*.xcworkspace
+DerivedData/
+build/
+dist/
+*.ipa
+.DS_Store
+.swiftpm/
+tools/probe_result.txt
