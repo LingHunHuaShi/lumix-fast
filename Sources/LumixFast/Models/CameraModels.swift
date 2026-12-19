@@ -88,7 +88,7 @@ public enum ImportFormatPreference: Int, Sendable, CaseIterable {
 
     public var title: String {
         switch self {
-        case .originalAll: return "原片 (含 RAW+J)"
+        case .originalAll: return "RAW + JPG"
         case .jpgOnly: return "仅 JPG"
         case .rawOnly: return "仅 RAW"
         }

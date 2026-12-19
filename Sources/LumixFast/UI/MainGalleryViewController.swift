@@ -694,11 +694,11 @@ public final class MainGalleryViewController: UIViewController {
         }
     }
 
-    private func importSingleItem(_ item: CameraPhotoItem) async -> Bool {
+    private func importSingleItem(_ item: CameraPhotoItem, preference: ImportFormatPreference) async -> Bool {
         do {
             let downloaded = try await activeSource.downloadOriginalFiles(
                 for: item,
-                preference: importPreference,
+                preference: preference,
                 onBytesProgress: nil
             )
             try await PhotoLibraryImporter.shared.importToPhotos(downloaded)
@@ -726,7 +726,7 @@ public final class MainGalleryViewController: UIViewController {
             statusDot.backgroundColor = .systemGreen
             btnCfg?.title = activeLink == .usbStorage ? "换目录" : "断开"
             btnCfg?.baseBackgroundColor = activeLink == .usbStorage ? .systemBlue : .systemGray2
-            if activeLink == .wifi, (status.sd1Inserted || status.sd2Inserted) {
+            if (activeLink == .wifi || activeLink == .usbPTP), (status.sd1Inserted || status.sd2Inserted) {
                 sdSlotControl.isHidden = !(status.sd1Inserted && status.sd2Inserted)
                 if let cur = status.currentSlot {
                     sdSlotControl.selectedSegmentIndex = (cur == .sd1) ? 0 : 1
@@ -968,9 +968,13 @@ extension MainGalleryViewController: UICollectionViewDelegate, UICollectionViewD
                     self.reconfigureItem(toggled.id)
                     self.refreshTransferBar()
                 },
-                onImportSingle: { [weak self] single in
+                onFormatPreferenceChanged: { [weak self] pref in
+                    self?.importPreference = pref
+                    self?.refreshTransferBar()
+                },
+                onImportSingle: { [weak self] single, pref in
                     guard let self else { return false }
-                    return await self.importSingleItem(single)
+                    return await self.importSingleItem(single, preference: pref)
                 }
             )
             let nav = UINavigationController(rootViewController: previewVC)
@@ -989,17 +993,11 @@ extension MainGalleryViewController: UICollectionViewDelegate, UICollectionViewD
             if prefetchTasks[item.id] != nil { continue }
 
             let task = Task(priority: .utility) { [weak self] in
-                if await ImageThumbnailCache.shared.cachedImageAsync(forKey: cacheKey) != nil {
-                    await MainActor.run { [weak self] in
-                        _ = self?.prefetchTasks.removeValue(forKey: item.id)
-                    }
-                    return
-                }
                 if let data = try? await source.loadThumbnailData(for: item),
                    !Task.isCancelled {
                     await Task.detached(priority: .utility) {
                         if let img = ImageThumbnailCache.decodeImage(from: data, maxPixelSize: 360) {
-                            _ = ImageThumbnailCache.shared.store(data: data, image: img, forKey: cacheKey)
+                            ImageThumbnailCache.shared.store(image: img, forKey: cacheKey)
                         }
                     }.value
                 }

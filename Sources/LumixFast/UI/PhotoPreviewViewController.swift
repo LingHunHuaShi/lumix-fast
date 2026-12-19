@@ -123,25 +123,13 @@ final class PhotoPreviewPageViewController: UIViewController, UIScrollViewDelega
         spinner.startAnimating()
         loadTask = Task { [weak self] in
             guard let self else { return }
-            if let diskLarge = await ImageThumbnailCache.shared.cachedImageAsync(forKey: previewKey) {
-                guard !Task.isCancelled else { return }
-                self.imageView.image = diskLarge
-                self.spinner.stopAnimating()
-                return
-            }
-            if self.imageView.image == nil,
-               let diskThumb = await ImageThumbnailCache.shared.cachedImageAsync(forKey: thumbKey),
-               !Task.isCancelled {
-                self.imageView.image = diskThumb
-            }
-
             do {
                 let data = try await self.source.loadPreviewData(for: self.item)
                 guard !Task.isCancelled else { return }
                 let img = await Task.detached(priority: .userInitiated) {
                     let decoded = ImageThumbnailCache.decodeImage(from: data, maxPixelSize: 1400)
                     if let decoded {
-                        _ = ImageThumbnailCache.shared.store(data: data, image: decoded, forKey: previewKey)
+                        ImageThumbnailCache.shared.store(image: decoded, forKey: previewKey)
                     }
                     return decoded
                 }.value
@@ -163,10 +151,11 @@ public final class PhotoPreviewPagerViewController: UIViewController {
     private let items: [CameraPhotoItem]
     private var currentIndex: Int
     private let source: any CameraPhotoSource
-    private let preference: ImportFormatPreference
+    private var preference: ImportFormatPreference
     private var isSelectedCallback: (String) -> Bool
     private var onToggleSelection: (CameraPhotoItem) -> Void
-    private var onImportSingle: (CameraPhotoItem) async -> Bool
+    private var onFormatPreferenceChanged: (ImportFormatPreference) -> Void
+    private var onImportSingle: (CameraPhotoItem, ImportFormatPreference) async -> Bool
 
     private let pageVC = UIPageViewController(transitionStyle: .scroll, navigationOrientation: .horizontal, options: [.interPageSpacing: 20])
     private let metadataLabel: UILabel = {
@@ -177,6 +166,13 @@ public final class PhotoPreviewPagerViewController: UIViewController {
         l.textAlignment = .center
         l.translatesAutoresizingMaskIntoConstraints = false
         return l
+    }()
+
+    private let formatControl: UISegmentedControl = {
+        let sc = UISegmentedControl(items: ImportFormatPreference.allCases.map(\.title))
+        sc.selectedSegmentIndex = 0
+        sc.translatesAutoresizingMaskIntoConstraints = false
+        return sc
     }()
 
     private let bottomBar: UIVisualEffectView = {
@@ -223,7 +219,8 @@ public final class PhotoPreviewPagerViewController: UIViewController {
         preference: ImportFormatPreference,
         isSelected: @escaping (String) -> Bool,
         onToggleSelection: @escaping (CameraPhotoItem) -> Void,
-        onImportSingle: @escaping (CameraPhotoItem) async -> Bool
+        onFormatPreferenceChanged: @escaping (ImportFormatPreference) -> Void,
+        onImportSingle: @escaping (CameraPhotoItem, ImportFormatPreference) async -> Bool
     ) {
         self.items = items
         self.currentIndex = max(0, min(initialIndex, items.count - 1))
@@ -231,6 +228,7 @@ public final class PhotoPreviewPagerViewController: UIViewController {
         self.preference = preference
         self.isSelectedCallback = isSelected
         self.onToggleSelection = onToggleSelection
+        self.onFormatPreferenceChanged = onFormatPreferenceChanged
         self.onImportSingle = onImportSingle
         super.init(nibName: nil, bundle: nil)
     }
@@ -272,7 +270,7 @@ public final class PhotoPreviewPagerViewController: UIViewController {
         btnRow.distribution = .fillEqually
         btnRow.translatesAutoresizingMaskIntoConstraints = false
 
-        let containerStack = UIStackView(arrangedSubviews: [metadataLabel, btnRow])
+        let containerStack = UIStackView(arrangedSubviews: [metadataLabel, formatControl, btnRow])
         containerStack.axis = .vertical
         containerStack.spacing = 10
         containerStack.translatesAutoresizingMaskIntoConstraints = false
@@ -295,9 +293,19 @@ public final class PhotoPreviewPagerViewController: UIViewController {
             btnRow.heightAnchor.constraint(equalToConstant: 40)
         ])
 
+        formatControl.selectedSegmentIndex = preference.rawValue
+        formatControl.addTarget(self, action: #selector(didChangeFormat), for: .valueChanged)
         selectButton.addTarget(self, action: #selector(didTapSelect), for: .touchUpInside)
         importButton.addTarget(self, action: #selector(didTapImport), for: .touchUpInside)
         refreshChrome()
+    }
+
+    @objc private func didChangeFormat() {
+        if let next = ImportFormatPreference(rawValue: formatControl.selectedSegmentIndex) {
+            preference = next
+            onFormatPreferenceChanged(next)
+            refreshChrome()
+        }
     }
 
     @objc private func didTapClose() {
@@ -317,9 +325,10 @@ public final class PhotoPreviewPagerViewController: UIViewController {
         cfg?.title = "正在导入..."
         importButton.configuration = cfg
 
+        let chosenPref = effectivePreference(for: item)
         Task { [weak self] in
             guard let self else { return }
-            let ok = await self.onImportSingle(item)
+            let ok = await self.onImportSingle(item, chosenPref)
             self.importButton.isEnabled = true
             var updated = self.importButton.configuration
             updated?.title = ok ? "已导入 ✓" : "重试导入"
@@ -328,12 +337,24 @@ public final class PhotoPreviewPagerViewController: UIViewController {
         }
     }
 
+    private func effectivePreference(for item: CameraPhotoItem) -> ImportFormatPreference {
+        if item.format == .rawPlusJpg {
+            return preference
+        }
+        return .originalAll
+    }
+
     private func refreshChrome() {
         let item = items[currentIndex]
         title = "\(currentIndex + 1) / \(items.count)"
 
+        let isPair = (item.format == .rawPlusJpg)
+        formatControl.isHidden = !isPair
+        formatControl.selectedSegmentIndex = preference.rawValue
+
+        let activePref = effectivePreference(for: item)
         var lines: [String] = []
-        let sizeStr = ByteCountFormatter.string(fromByteCount: item.totalBytes(for: preference), countStyle: .file)
+        let sizeStr = ByteCountFormatter.string(fromByteCount: item.totalBytes(for: activePref), countStyle: .file)
         lines.append("\(item.primaryFilename)  [\(item.format.badgeText)]  \(sizeStr)")
         if let date = item.captureDate {
             lines.append(Self.dateFormatter.string(from: date))
@@ -348,7 +369,11 @@ public final class PhotoPreviewPagerViewController: UIViewController {
         selectButton.configuration = selCfg
 
         var impCfg = importButton.configuration
-        impCfg?.title = "导入这张"
+        if isPair {
+            impCfg?.title = "导入 \(activePref.title)"
+        } else {
+            impCfg?.title = "导入 \(item.format.badgeText)"
+        }
         impCfg?.baseBackgroundColor = .systemBlue
         importButton.configuration = impCfg
     }

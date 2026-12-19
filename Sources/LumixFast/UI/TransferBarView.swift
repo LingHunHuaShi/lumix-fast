@@ -185,7 +185,7 @@ public final class TransferBarView: UIView {
         let sizeText = ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file)
         summaryLabel.text = "已选 \(count) 张 · 预计 \(sizeText)"
         var cfg = importButton.configuration
-        cfg?.title = "导入 \(count) 张到系统相册"
+        cfg?.title = "导入 \(count) 张（\(preference.title)）"
         importButton.configuration = cfg
         importButton.isEnabled = count > 0
     }
