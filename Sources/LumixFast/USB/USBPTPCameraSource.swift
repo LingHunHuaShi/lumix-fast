@@ -57,7 +57,7 @@ public final class USBPTPCameraSource: NSObject, CameraPhotoSource, @unchecked S
         let devBrowser = ICDeviceBrowser()
         devBrowser.delegate = self
         let combinedMask = ICDeviceTypeMask.camera.rawValue | ICDeviceLocationTypeMask.local.rawValue
-        devBrowser.browsedDeviceTypeMask = ICDeviceTypeMask(rawValue: combinedMask)
+        devBrowser.browsedDeviceTypeMask = ICDeviceTypeMask(rawValue: combinedMask) ?? .camera
 
         let existingAuth = devBrowser.contentsAuthorizationStatus
         DebugLogger.shared.info("USBAuto", "初始 contentsAuthorizationStatus = \(existingAuth.rawValue)")
@@ -130,7 +130,7 @@ public final class USBPTPCameraSource: NSObject, CameraPhotoSource, @unchecked S
         pendingCat?.resume(throwing: CameraSourceError.cancelled)
 
         if let dev {
-            dev.requestCloseSession()
+            try? await dev.requestCloseSession()
         }
         br?.stop()
         updateState(.disconnected(reason: "已断开 USB 自动连接"))
@@ -353,7 +353,7 @@ public final class USBPTPCameraSource: NSObject, CameraPhotoSource, @unchecked S
     }
 
     private func unregisterProgress(_ token: UUID) {
-        lock.withLock {
+        _ = lock.withLock {
             activeProgresses.removeValue(forKey: token)
         }
     }

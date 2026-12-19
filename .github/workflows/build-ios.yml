@@ -26,6 +26,7 @@ jobs:
 
       - name: Build unsigned Release .app for iOS arm64
         run: |
+          set -o pipefail
           xcodebuild \
             -project LumixFast.xcodeproj \
             -scheme LumixFast \
@@ -36,7 +37,15 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
             AD_HOC_CODE_SIGNING_ALLOWED=NO \
-            build
+            build 2>&1 | tee xcodebuild.log
+        continue-on-error: false
+
+      - name: Emit compiler errors as annotations on failure
+        if: failure()
+        run: |
+          grep -E ": error: " xcodebuild.log | head -n 30 | while IFS= read -r line; do
+            echo "::error::${line}"
+          done
 
       - name: Package unsigned IPA
         run: |
