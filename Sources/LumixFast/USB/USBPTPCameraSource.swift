@@ -1,5 +1,6 @@
 import Foundation
-import ImageCaptureCore
+@preconcurrency import ImageCaptureCore
+import UIKit
 
 /// Automatic USB-C `CameraPhotoSource` powered by Apple's `ImageCaptureCore`.
 /// Automatically discovers both:
@@ -20,9 +21,12 @@ public final class USBPTPCameraSource: NSObject, CameraPhotoSource, @unchecked S
     public var onLoadingProgress: (@Sendable (CatalogLoadingProgress) -> Void)?
 
     private let lock = NSLock()
-    private let thumbSemaphore = AsyncSemaphore(value: 4)
+    // Bound concurrent USB thumbnail reads so neither ImageCaptureCore XPC nor USB MSC thrashes,
+    // and pause list thumbnails immediately when full-screen preview or batch import is active!
+    private let thumbSemaphore = AsyncSemaphore(value: 3)
     private let previewSemaphore = AsyncSemaphore(value: 2)
     private let thumbPauseGate = AsyncPauseGate()
+    private var loggedThumbCount = 0
 
     private var _state: CameraConnectionState = .disconnected(reason: "插上 USB-C 读卡器或 PC(Storage) 模式的 S5M2 后点击扫描")
     private var browser: ICDeviceBrowser?
@@ -213,7 +217,7 @@ public final class USBPTPCameraSource: NSObject, CameraPhotoSource, @unchecked S
         Task { await thumbPauseGate.setPaused(active) }
     }
 
-    public func loadThumbnailData(for item: CameraPhotoItem, highPriority: Bool) async throws -> Data {
+    public func loadThumbnailImage(for item: CameraPhotoItem, highPriority: Bool) async throws -> UIImage {
         try await thumbPauseGate.waitIfPaused()
         try await thumbSemaphore.acquire(highPriority: highPriority)
         defer {
@@ -224,50 +228,166 @@ public final class USBPTPCameraSource: NSObject, CameraPhotoSource, @unchecked S
             throw CameraSourceError.resourceUnavailable(item.primaryFilename)
         }
 
-        // Tier 1 (List Grid): 240px hits embedded EXIF thumbnail directly without decoding full JPG/RAW
+        let t0 = Date()
+        let filename = file.name ?? item.primaryFilename
+
+        // Fast path (iOS 17+ Mass Storage — S5M2 PC(Storage) & SD readers):
+        // Request a direct kernel filesystem URL for the file (zero XPC image serialization!),
+        // then read ONLY the first 64 KB for the embedded 160x120 EXIF thumbnail (~2-5ms!).
+        if let fileURL = await requestDirectFileURL(for: file) {
+            let prio: TaskPriority = highPriority ? .userInitiated : .utility
+            let extracted: (image: UIImage, methodTag: String)? = await Task.detached(priority: prio) {
+                let scoped = fileURL.startAccessingSecurityScopedResource()
+                defer { if scoped { fileURL.stopAccessingSecurityScopedResource() } }
+                return ImageThumbnailCache.extractFastListThumbnail(
+                    fromFileURL: fileURL,
+                    maxPixelSize: ThumbnailTier.listMaxPixelSize
+                )
+            }.value
+
+            if let extracted {
+                logThumbPerf(filename: filename, image: extracted.image, bytes: nil, tag: "msc-\(extracted.methodTag)", since: t0)
+                return extracted.image
+            }
+        }
+
+        // Fallback (pure PTP cameras): pass `options: nil` so ImageCaptureCore returns native fast GetThumb (~10 KB)
+        // WITHOUT reading or downsampling the full 10-30 MB file!
+        let data = try await fetchICThumbnailData(for: file, options: nil, fallbackName: item.primaryFilename)
+        let img = await Task.detached(priority: highPriority ? .userInitiated : .utility) {
+            ImageThumbnailCache.decodeImage(from: data, maxPixelSize: ThumbnailTier.listMaxPixelSize)
+        }.value
+        guard let img else { throw CameraSourceError.resourceUnavailable(item.primaryFilename) }
+        logThumbPerf(filename: filename, image: img, bytes: data.count, tag: "ic-getthumb", since: t0)
+        return img
+    }
+
+    public func loadPreviewImage(for item: CameraPhotoItem) async throws -> UIImage {
+        try await previewSemaphore.acquire(highPriority: true)
+        defer {
+            Task { await previewSemaphore.release() }
+        }
+
+        let jpgFile = icFile(for: item.jpgResource?.itemIdentifier)
+        let rawFile = icFile(for: item.rawResource?.itemIdentifier)
+        let fallbackFile = preferredICFile(for: item, preferJPG: true)
+        guard fallbackFile != nil else {
+            throw CameraSourceError.resourceUnavailable(item.primaryFilename)
+        }
+
+        let t0 = Date()
+
+        // Fast path (iOS 17+ Mass Storage — S5M2 PC(Storage) & SD readers):
+        // 1) For RAW+JPG / RAW, grab `.RW2` direct URL and extract S5M2's embedded 1920x1280 JPEG preview (~20-40ms!)
+        // 2) For pure JPG (or if RW2 lacks large preview), hardware-downsample `.JPG` directly to 1440px in-process!
+        let rawURL = await (rawFile != nil ? requestDirectFileURL(for: rawFile!) : nil)
+        let jpgURL = await (jpgFile != nil ? requestDirectFileURL(for: jpgFile!) : nil)
+
+        if rawURL != nil || jpgURL != nil {
+            let extracted: (image: UIImage, methodTag: String)? = await Task.detached(priority: .userInitiated) {
+                let rawScoped = rawURL?.startAccessingSecurityScopedResource() ?? false
+                let jpgScoped = jpgURL?.startAccessingSecurityScopedResource() ?? false
+                defer {
+                    if rawScoped, let rawURL { rawURL.stopAccessingSecurityScopedResource() }
+                    if jpgScoped, let jpgURL { jpgURL.stopAccessingSecurityScopedResource() }
+                }
+                return ImageThumbnailCache.extractCrispPreview(
+                    rawURL: rawURL,
+                    jpgURL: jpgURL,
+                    maxPixelSize: ThumbnailTier.previewMaxPixelSize
+                )
+            }.value
+
+            if let extracted {
+                let ms = Int(Date().timeIntervalSince(t0) * 1000)
+                let w = extracted.image.cgImage?.width ?? Int(extracted.image.size.width)
+                let h = extracted.image.cgImage?.height ?? Int(extracted.image.size.height)
+                DebugLogger.shared.info("Perf", "USB自动 预览 \(item.primaryFilename): \(w)x\(h), \(ms) ms (msc-\(extracted.methodTag))")
+                return extracted.image
+            }
+        }
+
+        // Fallback (pure PTP): per Apple ICCameraItem.h, NEVER pass `.imageSourceShouldCache` alongside
+        // `.imageSourceThumbnailMaxPixelSize` because ShouldCache forces IC to IGNORE MaxPixelSize!
+        let targetFile = rawFile ?? fallbackFile!
         let options: [ICCameraItemThumbnailOption: Any] = [
-            .imageSourceThumbnailMaxPixelSize: ThumbnailTier.listMaxPixelSize,
-            .imageSourceShouldCache: false
+            .imageSourceThumbnailMaxPixelSize: ThumbnailTier.previewMaxPixelSize
         ]
-        return try await withCheckedThrowingContinuation { continuation in
+        let data = try await fetchICThumbnailData(for: targetFile, options: options, fallbackName: item.primaryFilename)
+        let img = await Task.detached(priority: .userInitiated) {
+            ImageThumbnailCache.decodeImage(from: data, maxPixelSize: ThumbnailTier.previewMaxPixelSize)
+        }.value
+        guard let img else { throw CameraSourceError.resourceUnavailable(item.primaryFilename) }
+        let ms = Int(Date().timeIntervalSince(t0) * 1000)
+        let w = img.cgImage?.width ?? Int(img.size.width)
+        let h = img.cgImage?.height ?? Int(img.size.height)
+        DebugLogger.shared.info("Perf", "USB自动 预览 \(targetFile.name ?? item.primaryFilename): \(w)x\(h), \(data.count / 1024) KB, \(ms) ms (ic-1440)")
+        return img
+    }
+
+    public func loadThumbnailData(for item: CameraPhotoItem, highPriority: Bool) async throws -> Data {
+        try await thumbPauseGate.waitIfPaused()
+        try await thumbSemaphore.acquire(highPriority: highPriority)
+        defer {
+            Task { await thumbSemaphore.release() }
+        }
+        guard let file = preferredICFile(for: item, preferJPG: true) else {
+            throw CameraSourceError.resourceUnavailable(item.primaryFilename)
+        }
+        return try await fetchICThumbnailData(for: file, options: nil, fallbackName: item.primaryFilename)
+    }
+
+    public func loadPreviewData(for item: CameraPhotoItem) async throws -> Data {
+        try await previewSemaphore.acquire(highPriority: true)
+        defer {
+            Task { await previewSemaphore.release() }
+        }
+        guard let file = preferredICFile(for: item, preferJPG: true) else {
+            throw CameraSourceError.resourceUnavailable(item.primaryFilename)
+        }
+        let options: [ICCameraItemThumbnailOption: Any] = [
+            .imageSourceThumbnailMaxPixelSize: ThumbnailTier.previewMaxPixelSize
+        ]
+        return try await fetchICThumbnailData(for: file, options: options, fallbackName: item.primaryFilename)
+    }
+
+    private func requestDirectFileURL(for file: ICCameraFile) async -> URL? {
+        await withCheckedContinuation { continuation in
+            file.requestSecurityScopedURL { url, _ in
+                continuation.resume(returning: url)
+            }
+        }
+    }
+
+    private func fetchICThumbnailData(
+        for file: ICCameraFile,
+        options: [ICCameraItemThumbnailOption: Any]?,
+        fallbackName: String
+    ) async throws -> Data {
+        try await withCheckedThrowingContinuation { continuation in
             file.requestThumbnailData(options: options) { data, error in
                 if let data, !data.isEmpty {
                     continuation.resume(returning: data)
                 } else {
                     continuation.resume(
-                        throwing: error ?? CameraSourceError.resourceUnavailable(item.primaryFilename)
+                        throwing: error ?? CameraSourceError.resourceUnavailable(fallbackName)
                     )
                 }
             }
         }
     }
 
-    public func loadPreviewData(for item: CameraPhotoItem) async throws -> Data {
-        // Tier 2 (Full-Screen Preview): dedicated preview lane with highest priority,
-        // 1440px screen-fit preview directly via ImageCaptureCore; NEVER transfers full original!
-        try await previewSemaphore.acquire(highPriority: true)
-        defer {
-            Task { await previewSemaphore.release() }
+    private func logThumbPerf(filename: String, image: UIImage, bytes: Int?, tag: String, since t0: Date) {
+        let n = lock.withLock { () -> Int in
+            loggedThumbCount += 1
+            return loggedThumbCount
         }
-
-        guard let file = preferredICFile(for: item, preferJPG: true) else {
-            throw CameraSourceError.resourceUnavailable(item.primaryFilename)
-        }
-
-        let options: [ICCameraItemThumbnailOption: Any] = [
-            .imageSourceThumbnailMaxPixelSize: ThumbnailTier.previewMaxPixelSize,
-            .imageSourceShouldCache: false
-        ]
-        return try await withCheckedThrowingContinuation { continuation in
-            file.requestThumbnailData(options: options) { data, error in
-                if let data, !data.isEmpty {
-                    continuation.resume(returning: data)
-                } else {
-                    continuation.resume(
-                        throwing: error ?? CameraSourceError.resourceUnavailable(item.primaryFilename)
-                    )
-                }
-            }
+        if n <= 5 || n % 25 == 0 {
+            let ms = Int(Date().timeIntervalSince(t0) * 1000)
+            let w = image.cgImage?.width ?? Int(image.size.width)
+            let h = image.cgImage?.height ?? Int(image.size.height)
+            let sizePart = bytes.map { ", \($0 / 1024) KB" } ?? ""
+            DebugLogger.shared.info("Perf", "USB自动 缩略图 #\(n) \(filename): \(w)x\(h)\(sizePart), \(ms) ms (\(tag))")
         }
     }
 

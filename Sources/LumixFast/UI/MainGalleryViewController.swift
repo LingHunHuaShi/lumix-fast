@@ -709,8 +709,9 @@ public final class MainGalleryViewController: UIViewController {
         let pref = importPreference
         let source = activeSource
 
-        Task {
-            let result = await transferCoordinator.importBatch(
+        Task { [weak self] in
+            guard let self else { return }
+            let result = await self.transferCoordinator.importBatch(
                 items: chosen,
                 from: source,
                 preference: pref,
@@ -730,13 +731,13 @@ public final class MainGalleryViewController: UIViewController {
             )
 
             UIApplication.shared.isIdleTimerDisabled = false
-            isTransferring = false
-            applyFilterAndReload()
-            refreshTransferBar()
+            self.isTransferring = false
+            self.applyFilterAndReload()
+            self.refreshTransferBar()
 
             let avgMBs = result.averageBytesPerSecond / (1024.0 * 1024.0)
             if result.cancelled {
-                showToast("已取消传输（已导入 \(result.succeeded) 张）")
+                self.showToast("已取消传输（已导入 \(result.succeeded) 张）")
             } else if result.failed == 0 {
                 notificationHaptic.notificationOccurred(.success)
                 showToast(String(format: "成功导入 %d 张 · 平均 %.1f MB/s", result.succeeded, avgMBs))

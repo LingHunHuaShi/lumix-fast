@@ -18,6 +18,12 @@ public final class ExternalVolumePhotoSource: CameraPhotoSource, @unchecked Send
     public var onLoadingProgress: (@Sendable (CatalogLoadingProgress) -> Void)?
 
     private let lock = NSLock()
+    // Bound concurrent USB Mass Storage random file opens to 3 so FAT32/exFAT SD card never thrashes,
+    // and pause list thumbnails immediately when full-screen preview or batch import is active!
+    private let thumbSemaphore = AsyncSemaphore(value: 3)
+    private let previewSemaphore = AsyncSemaphore(value: 2)
+    private let thumbPauseGate = AsyncPauseGate()
+    private var loggedThumbCount = 0
     private var _state: CameraConnectionState = .disconnected(reason: "请选择外置 SD 卡或相机存储目录")
     private var _rootURL: URL?
     private var _hasSecurityScope = false
@@ -125,39 +131,75 @@ public final class ExternalVolumePhotoSource: CameraPhotoSource, @unchecked Send
         return items
     }
 
+    public func setPreviewPriorityActive(_ active: Bool) {
+        Task { await thumbPauseGate.setPaused(active) }
+    }
+
     public func loadThumbnailImage(for item: CameraPhotoItem, highPriority: Bool) async throws -> UIImage {
+        try await thumbPauseGate.waitIfPaused()
+        try await thumbSemaphore.acquire(highPriority: highPriority)
+        defer {
+            Task { await thumbSemaphore.release() }
+        }
+
         let targetURL = item.jpgResource?.url ?? item.rawResource?.url
         guard let targetURL else {
             throw CameraSourceError.resourceUnavailable(item.primaryFilename)
         }
+        let t0 = Date()
         let prio: TaskPriority = highPriority ? .userInitiated : .utility
-        return try await Task.detached(priority: prio) {
-            // Direct CGImage -> UIImage fast path (zero JPEG re-encode, ~5-10ms over USB!)
-            if let img = ImageThumbnailCache.extractThumbnailImage(
+        let result: (image: UIImage, methodTag: String) = try await Task.detached(priority: prio) {
+            // Tier 1 (List Grid): read ONLY first 64 KB for JPG embedded EXIF thumbnail (~2-5ms over USB!)
+            if let extracted = ImageThumbnailCache.extractFastListThumbnail(
                 fromFileURL: targetURL,
                 maxPixelSize: ThumbnailTier.listMaxPixelSize
             ) {
-                return img
+                return extracted
             }
             throw CameraSourceError.resourceUnavailable(item.primaryFilename)
         }.value
+
+        let n = lock.withLock { () -> Int in
+            loggedThumbCount += 1
+            return loggedThumbCount
+        }
+        if n <= 5 || n % 25 == 0 {
+            let ms = Int(Date().timeIntervalSince(t0) * 1000)
+            let w = result.image.cgImage?.width ?? Int(result.image.size.width)
+            let h = result.image.cgImage?.height ?? Int(result.image.size.height)
+            DebugLogger.shared.info("Perf", "USB目录 缩略图 #\(n) \(targetURL.lastPathComponent): \(w)x\(h), \(ms) ms (\(result.methodTag))")
+        }
+        return result.image
     }
 
     public func loadPreviewImage(for item: CameraPhotoItem) async throws -> UIImage {
-        let targetURL = item.jpgResource?.url ?? item.rawResource?.url
-        guard let targetURL else {
+        try await previewSemaphore.acquire(highPriority: true)
+        defer {
+            Task { await previewSemaphore.release() }
+        }
+
+        let rawURL = item.rawResource?.url
+        let jpgURL = item.jpgResource?.url
+        guard rawURL != nil || jpgURL != nil else {
             throw CameraSourceError.resourceUnavailable(item.primaryFilename)
         }
-        return try await Task.detached(priority: .userInitiated) {
-            // Direct CGImage -> UIImage fast path (zero JPEG re-encode, ~15-30ms over USB!)
-            if let img = ImageThumbnailCache.extractThumbnailImage(
-                fromFileURL: targetURL,
+        let t0 = Date()
+        let result: (image: UIImage, methodTag: String) = try await Task.detached(priority: .userInitiated) {
+            if let extracted = ImageThumbnailCache.extractCrispPreview(
+                rawURL: rawURL,
+                jpgURL: jpgURL,
                 maxPixelSize: ThumbnailTier.previewMaxPixelSize
             ) {
-                return img
+                return extracted
             }
             throw CameraSourceError.resourceUnavailable(item.primaryFilename)
         }.value
+
+        let ms = Int(Date().timeIntervalSince(t0) * 1000)
+        let w = result.image.cgImage?.width ?? Int(result.image.size.width)
+        let h = result.image.cgImage?.height ?? Int(result.image.size.height)
+        DebugLogger.shared.info("Perf", "USB目录 预览 \(item.primaryFilename): \(w)x\(h), \(ms) ms (\(result.methodTag))")
+        return result.image
     }
 
     public func loadThumbnailData(for item: CameraPhotoItem, highPriority: Bool) async throws -> Data {

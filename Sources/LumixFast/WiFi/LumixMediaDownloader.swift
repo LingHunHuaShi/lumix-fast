@@ -125,6 +125,7 @@ public final class LumixMediaDownloader: NSObject, @unchecked Sendable {
     private let taskLock = NSLock()
     private var activeDownloads: [Int: ActiveDownload] = [:]
     private var activeThumbDataTasks: [UUID: URLSessionDataTask] = [:]
+    private var loggedThumbCount = 0
     private let tempRootDir: URL
 
     private final class ActiveDownload {
@@ -260,6 +261,15 @@ public final class LumixMediaDownloader: NSObject, @unchecked Sendable {
                     let ms = Int(Date().timeIntervalSince(startTime) * 1000)
                     let kb = data.count / 1024
                     DebugLogger.shared.info("Perf", "Wi-Fi 预览 \(url.lastPathComponent): \(kb) KB, \(ms) ms")
+                } else {
+                    let n = taskLock.withLock { () -> Int in
+                        loggedThumbCount += 1
+                        return loggedThumbCount
+                    }
+                    if n <= 5 || n % 25 == 0 {
+                        let ms = Int(Date().timeIntervalSince(startTime) * 1000)
+                        DebugLogger.shared.info("Perf", "Wi-Fi 缩略图 #\(n) \(url.lastPathComponent): \(data.count / 1024) KB, \(ms) ms")
+                    }
                 }
                 return data
             } catch {
