@@ -227,7 +227,31 @@ public final class MainGalleryViewController: UIViewController {
     // MARK: - Setup
 
     private func setupNavigationBar() {
+        rebuildSettingsMenu()
+        updateNavRightButtons()
+    }
+
+    private func rebuildSettingsMenu() {
+        let currentAlbum = PhotoLibraryImporter.shared.albumTarget
+        let albumActions = ImportAlbumTarget.allCases.map { target in
+            UIAction(
+                title: target.displayTitle,
+                state: (target == currentAlbum) ? .on : .off
+            ) { [weak self] _ in
+                PhotoLibraryImporter.shared.albumTarget = target
+                self?.rebuildSettingsMenu()
+                self?.showToast("导入目标相册：\(target.displayTitle)")
+            }
+        }
+        let albumMenu = UIMenu(
+            title: "导入目标相册",
+            subtitle: currentAlbum.displayTitle,
+            image: UIImage(systemName: "photo.on.rectangle.angled"),
+            children: albumActions
+        )
+
         let settingsMenu = UIMenu(title: "设置与工具", children: [
+            albumMenu,
             UIAction(title: "设置 Wi-Fi 相机 IP", image: UIImage(systemName: "network")) { [weak self] _ in
                 self?.presentIPSettingsAlert()
             },
@@ -237,9 +261,9 @@ public final class MainGalleryViewController: UIViewController {
             UIAction(title: "展开/折叠 Debug 日志", image: UIImage(systemName: "terminal")) { [weak self] _ in
                 self?.debugDrawer.toggleExpanded()
             },
-            UIAction(title: "清空缩略图缓存", image: UIImage(systemName: "trash")) { [weak self] _ in
+            UIAction(title: "清空内存缩略图缓存", image: UIImage(systemName: "trash")) { [weak self] _ in
                 ImageThumbnailCache.shared.clearAll()
-                self?.showToast("已清空缩略图缓存")
+                self?.showToast("已清空内存缩略图缓存")
             },
             UIAction(title: "重置已导入记录", image: UIImage(systemName: "arrow.counterclockwise"), attributes: .destructive) { [weak self] _ in
                 Task { [weak self] in
@@ -255,8 +279,6 @@ public final class MainGalleryViewController: UIViewController {
             image: UIImage(systemName: "ellipsis.circle"),
             menu: settingsMenu
         )
-
-        updateNavRightButtons()
     }
 
     private func updateNavRightButtons() {

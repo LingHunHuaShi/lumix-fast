@@ -6,6 +6,7 @@ final class PhotoPreviewPageViewController: UIViewController, UIScrollViewDelega
     let item: CameraPhotoItem
     let pageIndex: Int
     private let source: any CameraPhotoSource
+    var onSingleTap: (() -> Void)?
 
     private let scrollView: UIScrollView = {
         let sv = UIScrollView()
@@ -83,7 +84,16 @@ final class PhotoPreviewPageViewController: UIViewController, UIScrollViewDelega
         doubleTap.numberOfTapsRequired = 2
         scrollView.addGestureRecognizer(doubleTap)
 
+        let singleTap = UITapGestureRecognizer(target: self, action: #selector(handleSingleTap))
+        singleTap.numberOfTapsRequired = 1
+        singleTap.require(toFail: doubleTap)
+        scrollView.addGestureRecognizer(singleTap)
+
         loadPreviewImage()
+    }
+
+    @objc private func handleSingleTap() {
+        onSingleTap?()
     }
 
     func viewForZooming(in scrollView: UIScrollView) -> UIView? {
@@ -159,15 +169,49 @@ public final class PhotoPreviewPagerViewController: UIViewController {
     private var onImportSingle: (CameraPhotoItem, ImportFormatPreference) async -> Bool
     private var onDismiss: (() -> Void)?
     private var hasNotifiedDismiss = false
+    private var isPanelExpanded = false
     nonisolated(unsafe) private var neighborWarmTask: Task<Void, Never>?
 
     private let pageVC = UIPageViewController(transitionStyle: .scroll, navigationOrientation: .horizontal, options: [.interPageSpacing: 20])
+
+    /// Compact pill shown by default so the photo is never obscured.
+    private let collapsedPillButton: UIButton = {
+        var cfg = UIButton.Configuration.filled()
+        cfg.baseBackgroundColor = UIColor.black.withAlphaComponent(0.62)
+        cfg.baseForegroundColor = .white
+        cfg.cornerStyle = .capsule
+        cfg.contentInsets = NSDirectionalEdgeInsets(top: 8, leading: 14, bottom: 8, trailing: 14)
+        cfg.image = UIImage(systemName: "chevron.up")
+        cfg.imagePlacement = .trailing
+        cfg.imagePadding = 6
+        cfg.title = "信息与导入"
+        let b = UIButton(configuration: cfg)
+        b.layer.borderColor = UIColor.white.withAlphaComponent(0.22).cgColor
+        b.layer.borderWidth = 0.75
+        b.layer.cornerRadius = 18
+        b.clipsToBounds = true
+        b.translatesAutoresizingMaskIntoConstraints = false
+        return b
+    }()
+
+    private let collapsePanelButton: UIButton = {
+        var cfg = UIButton.Configuration.plain()
+        cfg.baseForegroundColor = UIColor.white.withAlphaComponent(0.82)
+        cfg.image = UIImage(systemName: "chevron.down.circle.fill")
+        cfg.title = "收起"
+        cfg.imagePadding = 4
+        cfg.buttonSize = .mini
+        let b = UIButton(configuration: cfg)
+        b.translatesAutoresizingMaskIntoConstraints = false
+        return b
+    }()
+
     private let metadataLabel: UILabel = {
         let l = UILabel()
         l.font = .monospacedSystemFont(ofSize: 12, weight: .medium)
         l.textColor = .white
         l.numberOfLines = 2
-        l.textAlignment = .center
+        l.textAlignment = .left
         l.translatesAutoresizingMaskIntoConstraints = false
         return l
     }()
@@ -262,31 +306,42 @@ public final class PhotoPreviewPagerViewController: UIViewController {
         pageVC.dataSource = self
         pageVC.delegate = self
 
-        let initialPage = PhotoPreviewPageViewController(
-            item: items[currentIndex],
-            pageIndex: currentIndex,
-            source: source
-        )
+        let initialPage = makePageViewController(at: currentIndex)
         pageVC.setViewControllers([initialPage], direction: .forward, animated: false)
 
         view.addSubview(bottomBar)
+        view.addSubview(collapsedPillButton)
+
+        let headerRow = UIStackView(arrangedSubviews: [metadataLabel, collapsePanelButton])
+        headerRow.axis = .horizontal
+        headerRow.alignment = .center
+        headerRow.spacing = 8
+
         let btnRow = UIStackView(arrangedSubviews: [selectButton, importButton])
         btnRow.axis = .horizontal
         btnRow.spacing = 10
         btnRow.distribution = .fillEqually
         btnRow.translatesAutoresizingMaskIntoConstraints = false
 
-        let containerStack = UIStackView(arrangedSubviews: [metadataLabel, formatControl, btnRow])
+        let containerStack = UIStackView(arrangedSubviews: [headerRow, formatControl, btnRow])
         containerStack.axis = .vertical
         containerStack.spacing = 10
         containerStack.translatesAutoresizingMaskIntoConstraints = false
         bottomBar.contentView.addSubview(containerStack)
+
+        // Default collapsed: hide full panel, show tiny unobtrusive pill
+        bottomBar.isHidden = true
+        bottomBar.alpha = 0
 
         NSLayoutConstraint.activate([
             pageVC.view.topAnchor.constraint(equalTo: view.topAnchor),
             pageVC.view.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             pageVC.view.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             pageVC.view.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+
+            collapsedPillButton.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            collapsedPillButton.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -12),
+            collapsedPillButton.heightAnchor.constraint(equalToConstant: 36),
 
             bottomBar.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 16),
             bottomBar.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -16),
@@ -299,11 +354,59 @@ public final class PhotoPreviewPagerViewController: UIViewController {
             btnRow.heightAnchor.constraint(equalToConstant: 40)
         ])
 
+        collapsedPillButton.addTarget(self, action: #selector(didTapExpandPanel), for: .touchUpInside)
+        collapsePanelButton.addTarget(self, action: #selector(didTapCollapsePanel), for: .touchUpInside)
         formatControl.selectedSegmentIndex = preference.rawValue
         formatControl.addTarget(self, action: #selector(didChangeFormat), for: .valueChanged)
         selectButton.addTarget(self, action: #selector(didTapSelect), for: .touchUpInside)
         importButton.addTarget(self, action: #selector(didTapImport), for: .touchUpInside)
         refreshChrome()
+    }
+
+    private func makePageViewController(at index: Int) -> PhotoPreviewPageViewController {
+        let page = PhotoPreviewPageViewController(item: items[index], pageIndex: index, source: source)
+        page.onSingleTap = { [weak self] in
+            guard let self else { return }
+            self.setPanelExpanded(!self.isPanelExpanded, animated: true)
+        }
+        return page
+    }
+
+    @objc private func didTapExpandPanel() {
+        setPanelExpanded(true, animated: true)
+    }
+
+    @objc private func didTapCollapsePanel() {
+        setPanelExpanded(false, animated: true)
+    }
+
+    private func setPanelExpanded(_ expanded: Bool, animated: Bool) {
+        guard isPanelExpanded != expanded else { return }
+        isPanelExpanded = expanded
+
+        if expanded {
+            bottomBar.isHidden = false
+            bottomBar.transform = CGAffineTransform(translationX: 0, y: 18)
+        } else {
+            collapsedPillButton.isHidden = false
+        }
+
+        let animations: () -> Void = {
+            self.bottomBar.alpha = expanded ? 1.0 : 0.0
+            self.bottomBar.transform = expanded ? .identity : CGAffineTransform(translationX: 0, y: 18)
+            self.collapsedPillButton.alpha = expanded ? 0.0 : 1.0
+        }
+        let completion: (Bool) -> Void = { _ in
+            self.bottomBar.isHidden = !expanded
+            self.collapsedPillButton.isHidden = expanded
+        }
+
+        if animated {
+            UIView.animate(withDuration: 0.22, delay: 0, options: [.curveEaseOut], animations: animations, completion: completion)
+        } else {
+            animations()
+            completion(true)
+        }
     }
 
     @objc private func didChangeFormat() {
@@ -407,6 +510,11 @@ public final class PhotoPreviewPagerViewController: UIViewController {
         metadataLabel.text = lines.joined(separator: "\n")
 
         let selected = isSelectedCallback(item.id)
+        var pillCfg = collapsedPillButton.configuration
+        let checkMark = selected ? "✓ " : ""
+        pillCfg?.title = "\(checkMark)\(item.format.badgeText) · \(sizeStr)"
+        collapsedPillButton.configuration = pillCfg
+
         var selCfg = selectButton.configuration
         selCfg?.title = selected ? "已勾选" : "勾选"
         selCfg?.image = UIImage(systemName: selected ? "checkmark.circle.fill" : "circle")
@@ -433,7 +541,7 @@ extension PhotoPreviewPagerViewController: UIPageViewControllerDataSource, UIPag
         guard let page = viewController as? PhotoPreviewPageViewController,
               page.pageIndex > 0 else { return nil }
         let idx = page.pageIndex - 1
-        return PhotoPreviewPageViewController(item: items[idx], pageIndex: idx, source: source)
+        return makePageViewController(at: idx)
     }
 
     public func pageViewController(
@@ -443,7 +551,7 @@ extension PhotoPreviewPagerViewController: UIPageViewControllerDataSource, UIPag
         guard let page = viewController as? PhotoPreviewPageViewController,
               page.pageIndex + 1 < items.count else { return nil }
         let idx = page.pageIndex + 1
-        return PhotoPreviewPageViewController(item: items[idx], pageIndex: idx, source: source)
+        return makePageViewController(at: idx)
     }
 
     public func pageViewController(

@@ -56,24 +56,7 @@ if ! swift sdk list 2>/dev/null | grep -qi darwin; then
     exit 1
 fi
 
-# USB / usbmuxd setup
-if [ "$USE_RELAY" -eq 1 ]; then
-    WIN_HOST="$(ip route list default | awk '{print $3}')"
-    export USBMUXD_SOCKET_ADDRESS="${WIN_HOST}:27015"
-    echo "[*] Relay mode enabled: USBMUXD_SOCKET_ADDRESS=${USBMUXD_SOCKET_ADDRESS}"
-else
-    if ! pgrep -x usbmuxd >/dev/null 2>&1; then
-        echo "[*] Starting usbmuxd..."
-        if command -v systemctl >/dev/null 2>&1 && systemctl is-system-running >/dev/null 2>&1; then
-            sudo systemctl start usbmuxd || sudo usbmuxd
-        else
-            sudo usbmuxd
-        fi
-        sleep 1
-    fi
-fi
-
-# Only check device when not doing build-only
+# Detect build-only mode (no USB / usbmuxd / sudo needed)
 IS_BUILD_ONLY=0
 for arg in "${EXTRA_ARGS[@]:-}"; do
     if [ "$arg" = "build" ]; then
@@ -82,6 +65,23 @@ for arg in "${EXTRA_ARGS[@]:-}"; do
 done
 
 if [ "$IS_BUILD_ONLY" -eq 0 ]; then
+    # USB / usbmuxd setup
+    if [ "$USE_RELAY" -eq 1 ]; then
+        WIN_HOST="$(ip route list default | awk '{print $3}')"
+        export USBMUXD_SOCKET_ADDRESS="${WIN_HOST}:27015"
+        echo "[*] Relay mode enabled: USBMUXD_SOCKET_ADDRESS=${USBMUXD_SOCKET_ADDRESS}"
+    else
+        if ! pgrep -x usbmuxd >/dev/null 2>&1; then
+            echo "[*] Starting usbmuxd..."
+            if command -v systemctl >/dev/null 2>&1 && systemctl is-system-running >/dev/null 2>&1; then
+                sudo systemctl start usbmuxd || sudo usbmuxd
+            else
+                sudo usbmuxd
+            fi
+            sleep 1
+        fi
+    fi
+
     echo "[*] Connected iOS devices:"
     if command -v idevice_id >/dev/null 2>&1; then
         DEVS="$(idevice_id -l || true)"

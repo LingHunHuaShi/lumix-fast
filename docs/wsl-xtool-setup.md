@@ -19,7 +19,8 @@
 | 磁盘空间 | `C:` ~97.5 GB 可用，`E:` ~164.5 GB 可用 | 建议为 `Xcode.xip` 解压预留 25–30 GB |
 | Apple USB 服务 | `Apple Mobile Device Service` 运行中（`127.0.0.1:27015`） | Windows 侧已自带 iPhone 驱动，备选方案 B 可直接端口转发 |
 | `usbipd-win` | ⏳ 待用户管理员权限安装（`winget` 可用，最新 `v5.3.0`） | 需 UAC 提权，运行 `.\scripts\windows-setup-usbipd.ps1` |
-| Xcode SDK | ⏳ 待用户下载 **Xcode 27.1+ `.xip`** 并执行 `xtool setup` | 需浏览器登录 Apple ID 下载，再交由 `xtool setup` 提取 `darwin` SDK |
+| Xcode SDK | **✅ 已安装 `Darwin Swift SDK` (`iPhoneOS27.3.sdk`)** | 提取自 `Xcode_27.3.xip`，位于 `/home/zou/.swiftpm/swift-sdks/darwin.artifactbundle`；已实测本地 24 秒编出 `arm64` `LumixFast.app` |
+| Apple ID 登录 | ⏳ 待用户交互执行 `xtool auth login` | 仅剩登录 Apple ID + 2FA 即可本地签名安装到 iPhone 17 Pro Max |
 
 ### 配套辅助脚本（位于 `scripts/`）
 
