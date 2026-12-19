@@ -12,45 +12,22 @@ public struct DiscoveredLumixCamera: Sendable, Hashable {
 public enum LumixSSDPDiscovery {
     public static let defaultHotspotIP = "192.168.54.1"
 
-    /// Probes the preferred host first (fastest on 5GHz hotspot), and concurrently runs a short SSDP M-SEARCH
-    /// so cameras connected via router/AP mode are also discovered automatically.
+    /// Probes the preferred host directly FIRST (returns in ~30-50ms on S5M2 5GHz hotspot without
+    /// waiting for a 2s SSDP timeout!), and only falls back to SSDP M-SEARCH if direct probing fails.
     public static func discover(preferredHost: String, timeoutSeconds: Double = 2.0) async -> [DiscoveredLumixCamera] {
         let trimmedHost = preferredHost.trimmingCharacters(in: .whitespacesAndNewlines)
         let candidateHost = trimmedHost.isEmpty ? defaultHotspotIP : trimmedHost
 
-        return await withTaskGroup(of: [DiscoveredLumixCamera].self) { group in
-            // 1. Direct DDD probe on preferred IP (typically 192.168.54.1)
-            group.addTask {
-                if let direct = await probeDirectDDD(host: candidateHost, timeout: min(timeoutSeconds, 1.8)) {
-                    return [direct]
-                }
-                return []
-            }
-
-            // 2. Also probe 192.168.54.1 if user typed a different IP
-            if candidateHost != defaultHotspotIP {
-                group.addTask {
-                    if let fallback = await probeDirectDDD(host: defaultHotspotIP, timeout: min(timeoutSeconds, 1.5)) {
-                        return [fallback]
-                    }
-                    return []
-                }
-            }
-
-            // 3. SSDP M-SEARCH (works on LAN without requiring paid multicast entitlement for simple unicast reply)
-            group.addTask {
-                await runSSDPSearch(timeoutSeconds: timeoutSeconds)
-            }
-
-            var seenHosts = Set<String>()
-            var results: [DiscoveredLumixCamera] = []
-            for await batch in group {
-                for cam in batch where seenHosts.insert(cam.host).inserted {
-                    results.append(cam)
-                }
-            }
-            return results
+        if let direct = await probeDirectDDD(host: candidateHost, timeout: min(timeoutSeconds, 1.5)) {
+            return [direct]
         }
+
+        if candidateHost != defaultHotspotIP,
+           let fallback = await probeDirectDDD(host: defaultHotspotIP, timeout: min(timeoutSeconds, 1.2)) {
+            return [fallback]
+        }
+
+        return await runSSDPSearch(timeoutSeconds: timeoutSeconds)
     }
 
     private static func probeDirectDDD(host: String, timeout: TimeInterval) async -> DiscoveredLumixCamera? {

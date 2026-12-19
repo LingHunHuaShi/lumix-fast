@@ -862,7 +862,7 @@ public final class MainGalleryViewController: UIViewController {
             emptyLoadingSpinner.startAnimating()
             emptyTitleLabel.text = catalogLoading.message ?? "正在拉取相机照片..."
             if let total = catalogLoading.totalCount, total > 0 {
-                emptySubtitleLabel.text = "共检测到 \(total) 张照片，正在优先加载最新 50 张，请稍候..."
+                emptySubtitleLabel.text = "共检测到 \(total) 张照片，正在优先加载首屏最新照片，请稍候..."
             } else {
                 emptySubtitleLabel.text = latestState.statusSummary
             }

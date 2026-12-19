@@ -4,6 +4,7 @@ import Foundation
 /// Enforces the Panasonic Lumix invariant: NEVER send two `/cam.cgi` requests concurrently.
 public actor LumixCommandActor {
     private let session: URLSession
+    private let cdsSession: URLSession
     private var sessionID: String?
     private var lastCameraHost: String?
 
@@ -15,7 +16,18 @@ public actor LumixCommandActor {
         config.waitsForConnectivity = false
         config.httpShouldUsePipelining = false
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.httpAdditionalHeaders = ["Connection": "close"]
         self.session = URLSession(configuration: config)
+
+        let cdsConfig = URLSessionConfiguration.ephemeral
+        cdsConfig.httpMaximumConnectionsPerHost = 2
+        cdsConfig.timeoutIntervalForRequest = 12
+        cdsConfig.timeoutIntervalForResource = 20
+        cdsConfig.waitsForConnectivity = false
+        cdsConfig.httpShouldUsePipelining = false
+        cdsConfig.requestCachePolicy = .reloadIgnoringLocalCacheData
+        cdsConfig.httpAdditionalHeaders = ["Connection": "close"]
+        self.cdsSession = URLSession(configuration: cdsConfig)
     }
 
     public func resetSession() {
@@ -321,9 +333,9 @@ public actor LumixCommandActor {
         return (state, info)
     }
 
-    // MARK: - Step 4: ContentDirectory SOAP Browse
+    // MARK: - Step 4: ContentDirectory SOAP Browse (runs on dedicated :60606 cdsSession, never blocks :80 cam.cgi!)
 
-    public func browseContentDirectory(
+    nonisolated public func browseContentDirectory(
         cdsControlURL: URL,
         objectID: String = "0",
         startingIndex: Int = 0,
@@ -353,13 +365,14 @@ public actor LumixCommandActor {
         request.setValue("Panasonic MIL DLNA CP UPnP/1.0", forHTTPHeaderField: "User-Agent")
         request.setValue("text/xml; charset=\"utf-8\"", forHTTPHeaderField: "Content-Type")
         request.setValue("\"\(soapAction)\"", forHTTPHeaderField: "SOAPACTION")
+        request.setValue("close", forHTTPHeaderField: "Connection")
         request.httpBody = Data(body.utf8)
 
         // CDS/DLNA on Lumix S-series frequently answers HTTP 500 UPnPError (701) for 1-3s right after
         // switching from rec -> play or switching SD slots. Retry before giving up!
         let maxAttempts = (startingIndex == 0) ? 5 : 2
         for attempt in 1...maxAttempts {
-            let (data, response) = try await session.data(for: request)
+            let (data, response) = try await cdsSession.data(for: request)
             if let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) {
                 return try LumixBrowseParser.parseSOAPResponse(data)
             }

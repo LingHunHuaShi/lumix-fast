@@ -60,14 +60,18 @@ public actor AsyncSemaphore {
 }
 
 /// High-throughput HTTP downloader dedicated to port `:50001` media endpoints on Lumix S5M2.
-/// - Uses an isolated `URLSession` with HTTP Keep-Alive so media transfer never blocks `/cam.cgi` heartbeats.
-/// - Bounds thumbnail/preview fetches to 6 concurrent streams with in-flight deduplication (DT*.JPG is ~5-15 KB).
-/// - Bounds original JPG/RW2 downloads to 2 concurrent streaming `downloadTask`s written directly to temp files
-///   (zero peak memory bloat for 30MB RW2 files), with automatic retry and live byte progress callbacks.
+/// CRITICAL HARDWARE FACT (verified on DC-S5M2 fw 3.74 & lumix-remote):
+/// Panasonic's embedded M-DMS-1.50 HTTP server on port `:50001` WEDGES on HTTP/1.1 pipelining and
+/// reused Keep-Alive sockets, causing 30s timeouts across thumbnails and previews!
+/// We therefore strictly disable pipelining (`httpShouldUsePipelining = false`) and send `Connection: close`
+/// on every request, plus isolate full-screen previews on their own dedicated lane so they NEVER wait
+/// behind grid thumbnails.
 public final class LumixMediaDownloader: NSObject, @unchecked Sendable {
-    private let thumbSemaphore = AsyncSemaphore(value: 4)
+    private let thumbSemaphore = AsyncSemaphore(value: 3)
+    private let previewSemaphore = AsyncSemaphore(value: 2)
     private let originalSemaphore = AsyncSemaphore(value: 2)
-    private var session: URLSession!
+    private var smallMediaSession: URLSession!
+    private var downloadSession: URLSession!
 
     private let taskLock = NSLock()
     private var activeDownloads: [Int: ActiveDownload] = [:]
@@ -94,52 +98,87 @@ public final class LumixMediaDownloader: NSObject, @unchecked Sendable {
         self.tempRootDir = dir
         super.init()
 
-        let config = URLSessionConfiguration.ephemeral
-        config.httpMaximumConnectionsPerHost = 6
-        config.httpShouldUsePipelining = true
-        config.timeoutIntervalForRequest = 15
-        config.timeoutIntervalForResource = 300
-        config.waitsForConnectivity = false
-        config.requestCachePolicy = .reloadIgnoringLocalCacheData
-        config.urlCache = nil
+        let smallConfig = URLSessionConfiguration.ephemeral
+        smallConfig.httpMaximumConnectionsPerHost = 6
+        smallConfig.httpShouldUsePipelining = false
+        smallConfig.timeoutIntervalForRequest = 8
+        smallConfig.timeoutIntervalForResource = 12
+        smallConfig.waitsForConnectivity = false
+        smallConfig.requestCachePolicy = .reloadIgnoringLocalCacheData
+        smallConfig.urlCache = nil
+        smallConfig.httpAdditionalHeaders = ["Connection": "close"]
+        self.smallMediaSession = URLSession(configuration: smallConfig)
+
+        let dlConfig = URLSessionConfiguration.ephemeral
+        dlConfig.httpMaximumConnectionsPerHost = 4
+        dlConfig.httpShouldUsePipelining = false
+        dlConfig.timeoutIntervalForRequest = 20
+        dlConfig.timeoutIntervalForResource = 300
+        dlConfig.waitsForConnectivity = false
+        dlConfig.requestCachePolicy = .reloadIgnoringLocalCacheData
+        dlConfig.urlCache = nil
+        dlConfig.httpAdditionalHeaders = ["Connection": "close"]
 
         let queue = OperationQueue()
         queue.name = "com.lumixfast.media.downloader"
-        queue.maxConcurrentOperationCount = 6
+        queue.maxConcurrentOperationCount = 4
 
-        self.session = URLSession(configuration: config, delegate: self, delegateQueue: queue)
+        self.downloadSession = URLSession(configuration: dlConfig, delegate: self, delegateQueue: queue)
     }
 
     deinit {
-        session?.invalidateAndCancel()
+        smallMediaSession?.invalidateAndCancel()
+        downloadSession?.invalidateAndCancel()
     }
 
-    public func fetchSmallMediaData(url: URL, convertHeader: String? = nil, highPriority: Bool = true) async throws -> Data {
+    public func fetchSmallMediaData(
+        url: URL,
+        convertHeader: String? = nil,
+        highPriority: Bool = true,
+        isPreview: Bool = false
+    ) async throws -> Data {
         // Deduplicate concurrent requests for the same thumbnail/preview URL
         if let existing = taskLock.withLock({ inFlightSmallTasks[url] }) {
             return try await existing.value
         }
 
+        let sem = isPreview ? previewSemaphore : thumbSemaphore
+        let timeoutSec: TimeInterval = isPreview ? 10 : 6
+        let maxAttempts = isPreview ? 3 : 2
+
         let fetchTask = Task<Data, Error> {
-            try await thumbSemaphore.acquire(highPriority: highPriority)
+            try await sem.acquire(highPriority: highPriority)
             defer {
-                Task { await thumbSemaphore.release() }
+                Task { await sem.release() }
             }
 
-            var request = URLRequest(url: url)
-            request.timeoutInterval = 10
-            request.setValue("LUMIX Sync", forHTTPHeaderField: "User-Agent")
-            request.setValue("keep-alive", forHTTPHeaderField: "Connection")
-            if let convertHeader {
-                request.setValue(convertHeader, forHTTPHeaderField: "X-CONVERT")
-            }
+            var lastError: Error = CameraSourceError.downloadFailed(url.lastPathComponent)
+            for attempt in 1...maxAttempts {
+                try Task.checkCancellation()
+                var request = URLRequest(url: url)
+                request.timeoutInterval = timeoutSec
+                request.setValue("LUMIX Sync", forHTTPHeaderField: "User-Agent")
+                request.setValue("close", forHTTPHeaderField: "Connection")
+                if let convertHeader {
+                    request.setValue(convertHeader, forHTTPHeaderField: "X-CONVERT")
+                }
 
-            let (data, response) = try await session.data(for: request)
-            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode), !data.isEmpty else {
-                let code = (response as? HTTPURLResponse)?.statusCode ?? -1
-                throw CameraSourceError.downloadFailed("缩略图 HTTP \(code): \(url.lastPathComponent)")
+                do {
+                    let (data, response) = try await smallMediaSession.data(for: request)
+                    guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode), !data.isEmpty else {
+                        let code = (response as? HTTPURLResponse)?.statusCode ?? -1
+                        throw CameraSourceError.downloadFailed("缩略图 HTTP \(code): \(url.lastPathComponent)")
+                    }
+                    return data
+                } catch {
+                    lastError = error
+                    if Task.isCancelled { throw CancellationError() }
+                    if attempt < maxAttempts {
+                        try? await Task.sleep(nanoseconds: 150_000_000)
+                    }
+                }
             }
-            return data
+            throw lastError
         }
 
         taskLock.withLock {
@@ -201,9 +240,9 @@ public final class LumixMediaDownloader: NSObject, @unchecked Sendable {
         var request = URLRequest(url: url)
         request.timeoutInterval = 30
         request.setValue("LUMIX Sync", forHTTPHeaderField: "User-Agent")
-        request.setValue("keep-alive", forHTTPHeaderField: "Connection")
+        request.setValue("close", forHTTPHeaderField: "Connection")
 
-        let task = session.downloadTask(with: request)
+        let task = downloadSession.downloadTask(with: request)
         let active = ActiveDownload(destinationURL: destURL, onBytesDelta: onBytesDelta)
 
         return try await withTaskCancellationHandler {

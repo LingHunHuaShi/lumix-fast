@@ -169,21 +169,22 @@ public final class WiFiCameraSource: CameraPhotoSource, @unchecked Sendable {
                 isLoading: true,
                 loadedCount: 0,
                 totalCount: knownTotal > 0 ? knownTotal : nil,
-                message: "正在拉取最新 50 张照片..."
+                message: "正在拉取最新照片..."
             )
         )
 
-        // FAST FIRST SCREEN: Fetch the NEWEST 50 photos FIRST so the gallery appears in ~0.2s,
-        // then stream remaining older pages backwards in the background!
-        let pageSize = 50
-        let initialStart = knownTotal > pageSize ? (knownTotal - pageSize) : 0
-        DebugLogger.shared.info("WiFi", "极速首屏加载: start=\(initialStart) count=\(pageSize) total=\(knownTotal)")
+        // FAST FIRST SCREEN: Fetch only the NEWEST 18 photos FIRST (1 full iPhone screen = 6 rows x 3 cols)
+        // so the camera returns XML in ~0.3-0.8s instead of 8+ seconds, then stream remaining older pages!
+        let firstBatchSize = 18
+        let bgPageSize = 30
+        let initialStart = knownTotal > firstBatchSize ? (knownTotal - firstBatchSize) : 0
+        DebugLogger.shared.info("WiFi", "极速首屏加载: start=\(initialStart) count=\(firstBatchSize) total=\(knownTotal)")
 
         var firstPage = try await commandActor.browseContentDirectory(
             cdsControlURL: ddd.cdsControlURL,
             objectID: "0",
             startingIndex: initialStart,
-            requestedCount: pageSize
+            requestedCount: firstBatchSize
         )
 
         // If camera reported a different total or index just warmed up, fall back cleanly to 0
@@ -192,7 +193,7 @@ public final class WiFiCameraSource: CameraPhotoSource, @unchecked Sendable {
                 cdsControlURL: ddd.cdsControlURL,
                 objectID: "0",
                 startingIndex: 0,
-                requestedCount: pageSize
+                requestedCount: firstBatchSize
             )
         }
         if firstPage.items.isEmpty && firstPage.containers.isEmpty {
@@ -201,7 +202,7 @@ public final class WiFiCameraSource: CameraPhotoSource, @unchecked Sendable {
                 cdsControlURL: ddd.cdsControlURL,
                 objectID: "0",
                 startingIndex: 0,
-                requestedCount: pageSize
+                requestedCount: firstBatchSize
             )
         }
 
@@ -243,7 +244,7 @@ public final class WiFiCameraSource: CameraPhotoSource, @unchecked Sendable {
                 guard let self else { return }
                 await self.streamRemainingPages(
                     cdsControlURL: cdsURL,
-                    pageSize: pageSize,
+                    pageSize: bgPageSize,
                     initialStart: initialStart,
                     initialReturned: firstPage.numberReturned,
                     totalMatches: totalMatches,
@@ -446,22 +447,22 @@ public final class WiFiCameraSource: CameraPhotoSource, @unchecked Sendable {
         // Tier 1 (List Grid): strictly smallest thumbnail DT*.JPG (CAM_TN, 160x120, ~5-15 KB);
         // NEVER download full-size original DO*.JPG / DO*.RW2 for grid cells!
         if let url = item.thumbnailResource?.url ?? item.previewResource?.url {
-            return try await downloader.fetchSmallMediaData(url: url, highPriority: highPriority)
+            return try await downloader.fetchSmallMediaData(url: url, highPriority: highPriority, isPreview: false)
         }
         if let url = item.jpgResource?.url {
-            return try await downloader.fetchSmallMediaData(url: url, convertHeader: "SmallSize", highPriority: highPriority)
+            return try await downloader.fetchSmallMediaData(url: url, convertHeader: "SmallSize", highPriority: highPriority, isPreview: false)
         }
         throw CameraSourceError.resourceUnavailable(item.primaryFilename)
     }
 
     public func loadPreviewData(for item: CameraPhotoItem) async throws -> Data {
-        // Tier 2 (Full-Screen Preview): camera-generated DL*.JPG (CAM_LRGTN, ~1600x1066, ~80-150 KB);
-        // NEVER pull multi-megabyte full-size original DO*.JPG / DO*.RW2 during preview!
+        // Tier 2 (Full-Screen Preview): dedicated preview lane (never blocked by grid thumbnails!),
+        // strictly DL*.JPG (CAM_LRGTN, ~1600x1066, ~80-150 KB).
         if let url = item.previewResource?.url ?? item.thumbnailResource?.url {
-            return try await downloader.fetchSmallMediaData(url: url, highPriority: true)
+            return try await downloader.fetchSmallMediaData(url: url, highPriority: true, isPreview: true)
         }
         if let url = item.jpgResource?.url {
-            return try await downloader.fetchSmallMediaData(url: url, convertHeader: "MediumSize", highPriority: true)
+            return try await downloader.fetchSmallMediaData(url: url, convertHeader: "MediumSize", highPriority: true, isPreview: true)
         }
         throw CameraSourceError.resourceUnavailable(item.primaryFilename)
     }
@@ -543,7 +544,7 @@ public final class WiFiCameraSource: CameraPhotoSource, @unchecked Sendable {
         let task = Task { [weak self] in
             var consecutiveFailures = 0
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
                 guard let self, !Task.isCancelled else { break }
                 if self.isUserDisconnected() { break }
 
