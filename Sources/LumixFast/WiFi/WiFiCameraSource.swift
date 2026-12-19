@@ -220,8 +220,9 @@ public final class WiFiCameraSource: CameraPhotoSource, @unchecked Sendable {
             let cdsURL = ddd.cdsControlURL
             let seedItems = collected
             let seedIDs = seenIDs
-            let streamTask = Task { [weak self] in
-                await self?.streamRemainingPages(
+            let streamTask = Task<Void, Never> { [weak self] in
+                guard let self else { return }
+                await self.streamRemainingPages(
                     cdsControlURL: cdsURL,
                     pageSize: pageSize,
                     initialStart: initialStart,
