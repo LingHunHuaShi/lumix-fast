@@ -91,19 +91,35 @@ public final class ExternalVolumePhotoSource: CameraPhotoSource, @unchecked Send
         }
 
         onLoadingProgress?(
-            CatalogLoadingProgress(isLoading: true, loadedCount: 0, totalCount: nil, message: "正在扫描外置存储目录...")
+            CatalogLoadingProgress(isLoading: true, loadedCount: 0, totalCount: nil, message: "正在从最新目录开始扫描...")
         )
         defer { onLoadingProgress?(.idle) }
 
+        let progressCb = onLoadingProgress
+        let itemsCb = onItemsUpdated
+
         let items = try await Task.detached(priority: .userInitiated) {
-            try Self.scanFolder(rootURL: rootURL)
+            try Self.scanFolderNewestFirst(
+                rootURL: rootURL,
+                onPartialReady: { partial in
+                    itemsCb?(partial)
+                    progressCb?(
+                        CatalogLoadingProgress(
+                            isLoading: true,
+                            loadedCount: partial.count,
+                            totalCount: nil,
+                            message: nil
+                        )
+                    )
+                }
+            )
         }.value
 
         lock.withLock {
             _items = items
         }
 
-        DebugLogger.shared.info("USBStorage", "外置目录扫描完成: 共 \(items.count) 项")
+        DebugLogger.shared.info("USBStorage", "外置目录扫描完成(新->旧): 共 \(items.count) 项")
         onItemsUpdated?(items)
         return items
     }
@@ -241,9 +257,21 @@ public final class ExternalVolumePhotoSource: CameraPhotoSource, @unchecked Send
         }.value
     }
 
-    // MARK: - DCIM Scanner & RAW+JPG Pairing
+    // MARK: - DCIM Scanner (Newest-Folder-First) & RAW+JPG Pairing
 
-    private static func scanFolder(rootURL: URL) throws -> [CameraPhotoItem] {
+    private struct PendingGroup {
+        var stem: String
+        var folderKey: String
+        var date: Date?
+        var jpg: PhotoResource?
+        var raw: PhotoResource?
+        var video: PhotoResource?
+    }
+
+    private static func scanFolderNewestFirst(
+        rootURL: URL,
+        onPartialReady: (@Sendable ([CameraPhotoItem]) -> Void)?
+    ) throws -> [CameraPhotoItem] {
         let fm = FileManager.default
         var scanRoot = rootURL
         if let children = try? fm.contentsOfDirectory(at: rootURL, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) {
@@ -253,6 +281,33 @@ public final class ExternalVolumePhotoSource: CameraPhotoSource, @unchecked Send
             }
         }
 
+        // Order top-level DCIM subdirectories DESCENDING (e.g. 102_PANA -> 101_PANA -> 100_PANA)
+        // so the newest camera folder is scanned and displayed FIRST!
+        let topEntries = (try? fm.contentsOfDirectory(
+            at: scanRoot,
+            includingPropertiesForKeys: [.isDirectoryKey, .contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        )) ?? []
+
+        var subdirs: [URL] = []
+        var rootFiles: [URL] = []
+        for entry in topEntries {
+            let isDir = (try? entry.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
+            if isDir {
+                subdirs.append(entry)
+            } else {
+                rootFiles.append(entry)
+            }
+        }
+        subdirs.sort { lhs, rhs in
+            let lName = lhs.lastPathComponent.uppercased()
+            let rName = rhs.lastPathComponent.uppercased()
+            if lName != rName { return lName > rName }
+            let ld = (try? lhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            let rd = (try? rhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            return ld > rd
+        }
+
         let keys: Set<URLResourceKey> = [
             .isRegularFileKey,
             .fileSizeKey,
@@ -260,36 +315,19 @@ public final class ExternalVolumePhotoSource: CameraPhotoSource, @unchecked Send
             .contentModificationDateKey
         ]
 
-        guard let enumerator = fm.enumerator(
-            at: scanRoot,
-            includingPropertiesForKeys: Array(keys),
-            options: [.skipsHiddenFiles, .skipsPackageDescendants]
-        ) else {
-            return []
-        }
-
-        struct PendingGroup {
-            var stem: String
-            var folderKey: String
-            var date: Date?
-            var jpg: PhotoResource?
-            var raw: PhotoResource?
-            var video: PhotoResource?
-        }
-
         var groups: [String: PendingGroup] = [:]
 
-        for case let fileURL as URL in enumerator {
+        func ingest(fileURL: URL) {
             guard let values = try? fileURL.resourceValues(forKeys: keys),
                   values.isRegularFile == true else {
-                continue
+                return
             }
             let filename = fileURL.lastPathComponent
-            if filename.hasPrefix("._") { continue } // skip macOS AppleDouble files
+            if filename.hasPrefix("._") { return }
 
             let ext = fileURL.pathExtension.uppercased()
             guard ext == "JPG" || ext == "JPEG" || ext == "RW2" || ext == "DNG" || ext == "MP4" || ext == "MOV" else {
-                continue
+                return
             }
 
             let stem = (filename as NSString).deletingPathExtension.uppercased()
@@ -322,6 +360,30 @@ public final class ExternalVolumePhotoSource: CameraPhotoSource, @unchecked Send
             groups[groupKey] = entry
         }
 
+        // Scan newest folders first, emitting immediately after each folder if multiple folders exist
+        for (idx, dir) in subdirs.enumerated() {
+            if let enumerator = fm.enumerator(
+                at: dir,
+                includingPropertiesForKeys: Array(keys),
+                options: [.skipsHiddenFiles, .skipsPackageDescendants]
+            ) {
+                for case let fileURL as URL in enumerator {
+                    ingest(fileURL: fileURL)
+                }
+            }
+            if subdirs.count > 1 && idx < subdirs.count - 1 && !groups.isEmpty {
+                onPartialReady?(buildSortedItems(from: groups))
+            }
+        }
+
+        for fileURL in rootFiles {
+            ingest(fileURL: fileURL)
+        }
+
+        return buildSortedItems(from: groups)
+    }
+
+    private static func buildSortedItems(from groups: [String: PendingGroup]) -> [CameraPhotoItem] {
         var results: [CameraPhotoItem] = []
         results.reserveCapacity(groups.count)
 
@@ -361,7 +423,10 @@ public final class ExternalVolumePhotoSource: CameraPhotoSource, @unchecked Send
             if let ld = lhs.captureDate, let rd = rhs.captureDate, ld != rd {
                 return ld > rd
             }
-            return lhs.primaryFilename > rhs.primaryFilename
+            if (lhs.captureDate != nil) != (rhs.captureDate != nil) {
+                return lhs.captureDate != nil
+            }
+            return lhs.id > rhs.id
         }
         return results
     }

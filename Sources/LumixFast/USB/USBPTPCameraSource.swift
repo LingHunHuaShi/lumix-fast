@@ -537,7 +537,10 @@ public final class USBPTPCameraSource: NSObject, CameraPhotoSource, @unchecked S
             if let ld = lhs.captureDate, let rd = rhs.captureDate, ld != rd {
                 return ld > rd
             }
-            return lhs.primaryFilename > rhs.primaryFilename
+            if (lhs.captureDate != nil) != (rhs.captureDate != nil) {
+                return lhs.captureDate != nil
+            }
+            return lhs.id > rhs.id
         }
 
         lock.withLock {
@@ -708,14 +711,14 @@ extension USBPTPCameraSource: ICDeviceBrowserDelegate, ICCameraDeviceDelegate {
 
     nonisolated public func cameraDevice(_ camera: ICCameraDevice, didAdd items: [ICCameraItem]) {
         let now = Date()
-        let shouldEmit = lock.withLock { () -> Bool in
+        let (isReady, fileCount, shouldUpdateProgress) = lock.withLock { () -> (Bool, Int, Bool) in
             // If primary device currently has 0 files and a secondary volume receives real files, auto-switch to it!
             if activeDevice !== camera {
                 let hasMedia = items.contains { $0 is ICCameraFile }
                 if hasMedia && filesByID.isEmpty {
                     activeDevice = camera
                 } else {
-                    return false
+                    return (isCatalogReady, filesByID.count, false)
                 }
             }
             var addedFiles = 0
@@ -725,18 +728,30 @@ extension USBPTPCameraSource: ICDeviceBrowserDelegate, ICCameraDeviceDelegate {
                     addedFiles += 1
                 }
             }
-            if addedFiles > 0 && now.timeIntervalSince(lastIncrementalEmit) >= 0.2 {
+            let emitProgress = addedFiles > 0 && now.timeIntervalSince(lastIncrementalEmit) >= 0.15
+            if emitProgress {
                 lastIncrementalEmit = now
-                return true
             }
-            return false
+            return (isCatalogReady, filesByID.count, emitProgress)
         }
 
-        if shouldEmit {
+        // CRITICAL: ImageCaptureCore enumerates DCIM/ oldest-to-newest (100_PANA -> 102_PANA).
+        // Do NOT render partial oldest items before enumeration finishes — show progress instead,
+        // then sort & display NEWEST photos at the top immediately on `deviceDidBecomeReady`!
+        if !isReady {
+            if shouldUpdateProgress {
+                onLoadingProgress?(
+                    CatalogLoadingProgress(
+                        isLoading: true,
+                        loadedCount: fileCount,
+                        totalCount: nil,
+                        message: "正在索引 USB 照片目录 (\(fileCount) 个文件)..."
+                    )
+                )
+            }
+        } else if shouldUpdateProgress {
+            // New photo shot/added after initial catalog is ready -> refresh immediately newest-first
             let built = rebuildPhotoItems()
-            onLoadingProgress?(
-                CatalogLoadingProgress(isLoading: true, loadedCount: built.count, totalCount: nil, message: nil)
-            )
             onItemsUpdated?(built)
         }
     }

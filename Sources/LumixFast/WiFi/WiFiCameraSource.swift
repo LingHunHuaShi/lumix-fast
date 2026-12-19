@@ -184,27 +184,34 @@ public final class WiFiCameraSource: CameraPhotoSource, @unchecked Sendable {
         // so the camera returns XML in ~0.3-0.8s instead of 8+ seconds, then stream remaining older pages!
         let firstBatchSize = 18
         let bgPageSize = 30
-        let initialStart = knownTotal > firstBatchSize ? (knownTotal - firstBatchSize) : 0
-        DebugLogger.shared.info("WiFi", "极速首屏加载: start=\(initialStart) count=\(firstBatchSize) total=\(knownTotal)")
+        var actualStart = knownTotal > firstBatchSize ? (knownTotal - firstBatchSize) : 0
+        DebugLogger.shared.info("WiFi", "极速首屏加载(新->旧): start=\(actualStart) count=\(firstBatchSize) total=\(knownTotal)")
 
         var firstPage = try await commandActor.browseContentDirectory(
             cdsControlURL: ddd.cdsControlURL,
             objectID: "0",
-            startingIndex: initialStart,
+            startingIndex: actualStart,
             requestedCount: firstBatchSize
         )
 
-        // If camera reported a different total or index just warmed up, fall back cleanly to 0
-        if firstPage.items.isEmpty && firstPage.containers.isEmpty && initialStart > 0 {
+        // If get_content_info count exceeded CDS TotalMatches (e.g. burst groups), jump to TRUE newest tail!
+        if firstPage.items.isEmpty && firstPage.containers.isEmpty && actualStart > 0 {
+            if firstPage.totalMatches > 0 {
+                actualStart = max(0, firstPage.totalMatches - firstBatchSize)
+            } else {
+                actualStart = 0
+            }
+            DebugLogger.shared.info("WiFi", "校正最新页起点: start=\(actualStart) totalMatches=\(firstPage.totalMatches)")
             firstPage = try await commandActor.browseContentDirectory(
                 cdsControlURL: ddd.cdsControlURL,
                 objectID: "0",
-                startingIndex: 0,
+                startingIndex: actualStart,
                 requestedCount: firstBatchSize
             )
         }
         if firstPage.items.isEmpty && firstPage.containers.isEmpty {
             try await Task.sleep(nanoseconds: 600_000_000)
+            actualStart = 0
             firstPage = try await commandActor.browseContentDirectory(
                 cdsControlURL: ddd.cdsControlURL,
                 objectID: "0",
@@ -233,8 +240,8 @@ public final class WiFiCameraSource: CameraPhotoSource, @unchecked Sendable {
         onItemsUpdated?(initialSorted)
 
         // Stream remaining pages backwards in background if there are older photos
-        let hasEarlierPages = (initialStart > 0)
-        let hasLaterPages = (initialStart + firstPage.numberReturned < totalMatches && firstPage.numberReturned > 0)
+        let hasEarlierPages = (actualStart > 0)
+        let hasLaterPages = (actualStart + firstPage.numberReturned < totalMatches && firstPage.numberReturned > 0)
         if hasEarlierPages || hasLaterPages {
             onLoadingProgress?(
                 CatalogLoadingProgress(
@@ -247,12 +254,13 @@ public final class WiFiCameraSource: CameraPhotoSource, @unchecked Sendable {
             let cdsURL = ddd.cdsControlURL
             let seedItems = collected
             let seedIDs = seenIDs
+            let resolvedStart = actualStart
             let streamTask = Task<Void, Never> { [weak self] in
                 guard let self else { return }
                 await self.streamRemainingPages(
                     cdsControlURL: cdsURL,
                     pageSize: bgPageSize,
-                    initialStart: initialStart,
+                    initialStart: resolvedStart,
                     initialReturned: firstPage.numberReturned,
                     totalMatches: totalMatches,
                     seedItems: seedItems,
@@ -282,6 +290,9 @@ public final class WiFiCameraSource: CameraPhotoSource, @unchecked Sendable {
         items.sorted { lhs, rhs in
             if let ld = lhs.captureDate, let rd = rhs.captureDate, ld != rd {
                 return ld > rd
+            }
+            if (lhs.captureDate != nil) != (rhs.captureDate != nil) {
+                return lhs.captureDate != nil
             }
             return lhs.id > rhs.id
         }
