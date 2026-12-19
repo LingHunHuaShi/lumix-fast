@@ -231,15 +231,28 @@ public final class WiFiCameraSource: CameraPhotoSource, @unchecked Sendable {
                 requestedCount: firstBatchSize
             )
         }
+        // Self-healing guard: if CDS still returned empty despite knownTotal > 0 (e.g. camera exited playmode),
+        // re-send `playmode` once and retry fetching the newest tail!
         if firstPage.items.isEmpty && firstPage.containers.isEmpty {
-            try await Task.sleep(nanoseconds: 600_000_000)
-            actualStart = 0
+            _ = try? await commandActor.sendPlayMode(cameraHost: configuredHost)
+            try await Task.sleep(nanoseconds: 500_000_000)
+            let retryStart = knownTotal > firstBatchSize ? (knownTotal - firstBatchSize) : 0
+            actualStart = retryStart
             firstPage = try await commandActor.browseContentDirectory(
                 cdsControlURL: ddd.cdsControlURL,
                 objectID: "0",
-                startingIndex: 0,
+                startingIndex: retryStart,
                 requestedCount: firstBatchSize
             )
+            if firstPage.items.isEmpty && firstPage.containers.isEmpty && retryStart > 0 {
+                actualStart = 0
+                firstPage = try await commandActor.browseContentDirectory(
+                    cdsControlURL: ddd.cdsControlURL,
+                    objectID: "0",
+                    startingIndex: 0,
+                    requestedCount: firstBatchSize
+                )
+            }
         }
 
         var collected = firstPage.items

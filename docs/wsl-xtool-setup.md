@@ -14,7 +14,7 @@
 | WSL2 | WSL `3.0.5.0`，内核 `6.18.58.1-1`，默认版本 `2` | WSL2 底座已就绪 |
 | WSL2 发行版 | **`Ubuntu-24.04` (Ubuntu 24.04.5 LTS) 已自动安装并设为默认** | 已预配置 `/etc/wsl.conf` (`systemd=true`)，首次启动按提示创建 Linux 用户即可 |
 | Linux Swift | **✅ 已安装 `Swift 6.4.4 (swift-6.4.4-RELEASE)`** | 系统级安装在 `/opt/swift/6.4.4`（所有用户全局可用） |
-| `xtool` | **✅ 已安装 `xtool 1.25.1`（FUSE-free 解压版）** | 系统级安装在 `/opt/xtool` → `/usr/local/bin/xtool`（已验证非 root 用户可执行） |
+| `xtool` | **✅ 已安装增强版 `xtool 1.25.1`（含 Mac Anisette 多节点容灾 + `XTL_ANISETTE_URL` + Apple GSA 503 重试）** | 基于官方 `v1.25.1` + 审查后的上游 PR #535 本地编译于 `/opt/xtool-patched/bin/xtool` → `/usr/local/bin/xtool`（原版保留在 `/opt/xtool`）；已实测 `xtool ds anisette` 成功签发 Mac Anisette 头 |
 | USB 通信工具 | **✅ 已安装 `usbmuxd 1.1.1`、`idevice_id`、`ideviceinfo`、`rsync`** | 位于 `/usr/sbin/usbmuxd`、`/usr/bin/idevice_id` |
 | 磁盘空间 | `C:` ~97.5 GB 可用，`E:` ~164.5 GB 可用 | 建议为 `Xcode.xip` 解压预留 25–30 GB |
 | Apple USB 服务 | `Apple Mobile Device Service` 运行中（`127.0.0.1:27015`） | Windows 侧已自带 iPhone 驱动，备选方案 B 可直接端口转发 |
@@ -268,6 +268,30 @@ xtool devices
 
 ---
 
-### 问题 E：不想本地下载 `Xcode.xip` 时的云端备选方案
+### 问题 E：`xtool auth login` 报 `GET https://mac-ani.jkcoxson.com/v3/client_info failed: HTTP 502` 或 `GsService2` 503
+
+- **原因**：
+  1. 官方已发布的 `xtool v1.25.1` AppImage 把默认 Anisette 服务器硬编码为 `https://mac-ani.jkcoxson.com`（无 CLI 参数或环境变量覆盖），当该节点宕机返回 `HTTP 502` 时无法登录。
+  2. Apple Developer Services / GrandSlam 仅接受 **Mac Anisette v3** 节点（`<MacBookPro...> <Mac OS X;...>`），自建 Android/Windows ADI 版 `anisette-v3-server` 会被 Apple 以 `-29003` 环境不匹配拒绝。
+- **本机已彻底修复**：
+  - 本机 `/usr/local/bin/xtool` 已基于官方 `v1.25.1` + 逐行审查后的上游 PR #535 本地编译安装（`/opt/xtool-patched/bin/xtool`，原版备份在 `/opt/xtool`），具备：
+    1. **多 Mac Anisette v3 节点自动故障转移**（优先顺序：`https://ani3.stikstore.app` → `https://new.ani.sidestore.io` → `https://ani.sidestore.io` → `https://ani.846969.xyz` → `https://mac-ani.jkcoxson.com`）；
+    2. **支持 `XTL_ANISETTE_URL` 环境变量**固定指定单个 HTTPS Mac Anisette v3 服务器；
+    3. **Apple `GsService2` 瞬时 `502/503/504` 自动退避重试** + `Content-Type: text/xml` 与 `<Mac OS X;` 客户端标识规范化。
+- **日常验证与手动指定节点**：
+  ```bash
+  # 验证 Anisette 签发是否正常（无需登录）
+  xtool ds anisette
+
+  # 直接登录（自动优先走健康的 Mac Anisette 节点）
+  xtool auth login
+
+  # 如需手动固定某个 Mac Anisette v3 节点（例如 ani3.stikstore.app 或 new.ani.sidestore.io）：
+  XTL_ANISETTE_URL=https://ani3.stikstore.app xtool auth login
+  ```
+
+---
+
+### 问题 F：不想本地下载 `Xcode.xip` 时的云端备选方案
 
 如果暂时不方便下载十几 GB 的 `Xcode.xip`，可以直接推送代码到 GitHub，通过本仓库的 `.github/workflows/build-ios.yml`（GitHub Actions macOS Runner）自动编译产出未签名 `.ipa`，在 Windows 上用 **Sideloadly** 或 **AltStore** 安装到 iPhone 17 Pro Max。

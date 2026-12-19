@@ -217,23 +217,12 @@ public actor LumixCommandActor {
         var currentState = initialState
         let wasInRecMode = (initialState.camMode?.lowercased() != "play")
 
-        // Only send `playmode` when camera is NOT already in playback mode (saves 200ms+ on reconnect)
-        if wasInRecMode {
-            for attempt in 1...5 {
-                let playData = try await sendCamCGIData(host: cameraHost, query: "mode=camcmd&value=playmode", timeout: 10)
-                let playReply = LumixCamXMLParser.parseDictionary(data: playData)
-                let res = playReply["result"] ?? "?"
-                DebugLogger.shared.info("WiFi", "playmode #\(attempt) -> \(res)")
-                if res.lowercased() == "ok" {
-                    break
-                }
-                if res.lowercased() == "err_busy" && attempt < 5 {
-                    try await Task.sleep(nanoseconds: 1_000_000_000)
-                    continue
-                }
-                break
-            }
+        // CRITICAL (verified on real S5M2 fw 3.74): MUST ALWAYS send `playmode` on every new X-SESSION_ID,
+        // EVEN when `getstate` already reports `mode=play`! Otherwise `:60606/Server0/CDS_control` rejects
+        // every SOAP Browse with HTTP 500 UPnPError. When already in play mode this takes only ~8ms.
+        try await sendPlayMode(cameraHost: cameraHost)
 
+        if wasInRecMode {
             // CRITICAL (verified on S5M2 fw 3.74): When switching from rec -> play, `playmode -> ok` returns
             // immediately while the camera is still mounting the playback DB (takes ~1.5-3.5s).
             // Poll `getstate` until `cammode == play` before querying `get_content_info` or CDS Browse!
@@ -291,6 +280,23 @@ public actor LumixCommandActor {
         }
 
         return (currentState, contentInfo)
+    }
+
+    public func sendPlayMode(cameraHost: String) async throws {
+        for attempt in 1...5 {
+            let playData = try await sendCamCGIData(host: cameraHost, query: "mode=camcmd&value=playmode", timeout: 10)
+            let playReply = LumixCamXMLParser.parseDictionary(data: playData)
+            let res = playReply["result"] ?? "?"
+            DebugLogger.shared.info("WiFi", "playmode #\(attempt) -> \(res)")
+            if res.lowercased() == "ok" {
+                break
+            }
+            if res.lowercased() == "err_busy" && attempt < 5 {
+                try await Task.sleep(nanoseconds: 1_000_000_000)
+                continue
+            }
+            break
+        }
     }
 
     public func getState(cameraHost: String) async throws -> LumixStateInfo {
@@ -374,26 +380,35 @@ public actor LumixCommandActor {
 
         // CDS/DLNA on Lumix S-series frequently answers HTTP 500 UPnPError (701) for 1-3s right after
         // switching from rec -> play or switching SD slots. Retry before giving up!
-        let maxAttempts = (startingIndex == 0) ? 5 : 2
+        let maxAttempts = (startingIndex == 0) ? 5 : 4
         for attempt in 1...maxAttempts {
             let (data, response) = try await cdsSession.data(for: request)
             if let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) {
                 return try LumixBrowseParser.parseSOAPResponse(data)
             }
             let code = (response as? HTTPURLResponse)?.statusCode ?? -1
-            let snippet = String(data: data.prefix(240), encoding: .utf8) ?? ""
-            if code == 500 && snippet.contains("UPnPError") {
+            let fullBody = String(data: data.prefix(1024), encoding: .utf8) ?? ""
+            if code == 500 && fullBody.contains("UPnPError") {
+                let errCode = Self.extractXMLTag("errorCode", from: fullBody) ?? "?"
                 if attempt < maxAttempts {
-                    DebugLogger.shared.warn("WiFi", "SOAP Browse 返回 UPnPError (相机索引预热中)，第 \(attempt)/\(maxAttempts) 次重试...")
-                    try await Task.sleep(nanoseconds: 650_000_000)
+                    DebugLogger.shared.warn("WiFi", "SOAP Browse 返回 UPnPError(\(errCode))，第 \(attempt)/\(maxAttempts) 次重试...")
+                    try await Task.sleep(nanoseconds: 500_000_000)
                     continue
                 }
-                DebugLogger.shared.warn("WiFi", "SOAP Browse 多次重试后仍返回 UPnPError，按空列表处理")
+                DebugLogger.shared.warn("WiFi", "SOAP Browse 多次重试后仍返回 UPnPError(\(errCode))，按空列表处理")
                 return LumixBrowsePage(numberReturned: 0, totalMatches: 0, containers: [], items: [])
             }
-            throw CameraSourceError.protocolError("SOAP Browse HTTP \(code): \(snippet)")
+            throw CameraSourceError.protocolError("SOAP Browse HTTP \(code): \(fullBody.prefix(240))")
         }
         return LumixBrowsePage(numberReturned: 0, totalMatches: 0, containers: [], items: [])
+    }
+
+    nonisolated private static func extractXMLTag(_ tag: String, from xml: String) -> String? {
+        guard let startRange = xml.range(of: "<\(tag)>"),
+              let endRange = xml.range(of: "</\(tag)>", range: startRange.upperBound..<xml.endIndex) else {
+            return nil
+        }
+        return String(xml[startRange.upperBound..<endRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     // MARK: - Low-level /cam.cgi Helper
