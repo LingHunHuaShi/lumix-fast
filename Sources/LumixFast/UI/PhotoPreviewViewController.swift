@@ -7,6 +7,8 @@ final class PhotoPreviewPageViewController: UIViewController, UIScrollViewDelega
     let pageIndex: Int
     private let source: any CameraPhotoSource
     var onSingleTap: (() -> Void)?
+    var onPrimaryImageLoaded: (() -> Void)?
+    private(set) var isPrimaryImageLoaded = false
 
     private let scrollView: UIScrollView = {
         let sv = UIScrollView()
@@ -126,6 +128,8 @@ final class PhotoPreviewPageViewController: UIViewController, UIScrollViewDelega
         // Instant RAM hits on MainActor (0ms)
         if let cachedLarge = ImageThumbnailCache.shared.memoryImage(forKey: previewKey) {
             imageView.image = cachedLarge
+            isPrimaryImageLoaded = true
+            onPrimaryImageLoaded?()
             return
         }
         if let cachedThumb = ImageThumbnailCache.shared.memoryImage(forKey: thumbKey) {
@@ -147,6 +151,8 @@ final class PhotoPreviewPageViewController: UIViewController, UIScrollViewDelega
                 guard !Task.isCancelled else { return }
                 ImageThumbnailCache.shared.store(image: img, forKey: previewKey)
                 self.imageView.image = img
+                self.isPrimaryImageLoaded = true
+                self.onPrimaryImageLoaded?()
             } catch {
                 DebugLogger.shared.warn("Preview", "加载预览失败 (\(self.item.primaryFilename)): \(error.localizedDescription)")
             }
@@ -369,6 +375,10 @@ public final class PhotoPreviewPagerViewController: UIViewController {
             guard let self else { return }
             self.setPanelExpanded(!self.isPanelExpanded, animated: true)
         }
+        page.onPrimaryImageLoaded = { [weak self] in
+            guard let self, self.currentIndex == index else { return }
+            self.prewarmAdjacentPreviews()
+        }
         return page
     }
 
@@ -442,8 +452,8 @@ public final class PhotoPreviewPagerViewController: UIViewController {
 
         let src = source
         neighborWarmTask = Task(priority: .utility) {
-            // Brief 180ms delay so the currently viewed photo always finishes first
-            try? await Task.sleep(nanoseconds: 180_000_000)
+            // Only runs AFTER the active photo has already finished rendering on screen!
+            try? await Task.sleep(nanoseconds: 120_000_000)
             for neighbor in targets {
                 if Task.isCancelled { break }
                 let previewKey = "\(neighbor.linkType.shortLabel)-lrg-\(neighbor.dedupKey)"
@@ -529,7 +539,6 @@ public final class PhotoPreviewPagerViewController: UIViewController {
         }
         impCfg?.baseBackgroundColor = .systemBlue
         importButton.configuration = impCfg
-        prewarmAdjacentPreviews()
     }
 }
 
@@ -561,8 +570,13 @@ extension PhotoPreviewPagerViewController: UIPageViewControllerDataSource, UIPag
         transitionCompleted completed: Bool
     ) {
         if completed, let page = pageViewController.viewControllers?.first as? PhotoPreviewPageViewController {
+            neighborWarmTask?.cancel()
+            neighborWarmTask = nil
             currentIndex = page.pageIndex
             refreshChrome()
+            if page.isPrimaryImageLoaded {
+                prewarmAdjacentPreviews()
+            }
         }
     }
 }

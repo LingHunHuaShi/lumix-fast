@@ -200,10 +200,11 @@ public final class WiFiCameraSource: CameraPhotoSource, @unchecked Sendable {
             )
         )
 
-        // FAST FIRST SCREEN: Fetch only the NEWEST 18 photos FIRST (1 full iPhone screen = 6 rows x 3 cols)
-        // so the camera returns XML in ~0.3-0.8s instead of 8+ seconds, then stream remaining older pages!
-        let firstBatchSize = 18
-        let bgPageSize = 30
+        // FAST FIRST SCREEN: Fetch only the NEWEST 16 photos FIRST (4 rows x 4 cols on iPhone Pro Max)
+        // so the camera returns XML in ~2.5s, then yield 100% of the camera to finish ALL 16 thumbnails
+        // BEFORE background paging starts! (S5M2 SOAP Browse holds a ~175ms/item global SD lock.)
+        let firstBatchSize = 16
+        let bgPageSize = 15
         var actualStart = knownTotal > firstBatchSize ? (knownTotal - firstBatchSize) : 0
         DebugLogger.shared.info("WiFi", "极速首屏加载(新->旧): start=\(actualStart) count=\(firstBatchSize) total=\(knownTotal)")
 
@@ -347,13 +348,19 @@ public final class WiFiCameraSource: CameraPhotoSource, @unchecked Sendable {
         var childContainers: [LumixBrowseContainer] = []
         var pagesSinceEmit = 0
 
-        // Give the first screen's visible DT*.JPG thumbnails a 400ms head start on the camera's SD bus
-        // before starting background SOAP pagination so visible thumbnails pop in immediately!
-        try? await Task.sleep(nanoseconds: 400_000_000)
+        // Give UIKit MainActor a beat to dequeue visible cells and enqueue their DT*.JPG requests,
+        // then WAIT until ALL visible thumbnails finish loading so S5M2's global SOAP Browse lock
+        // NEVER freezes first-screen thumbnail rendering!
+        try? await Task.sleep(nanoseconds: 450_000_000)
 
         // 1. Any newer tail beyond initialStart + initialReturned (if total grew)
         var tailStart = initialStart + initialReturned
         while tailStart < totalMatches && !Task.isCancelled {
+            try? await catalogPauseGate.waitIfPaused()
+            await downloader.waitUntilSmallMediaIdle(quietMillis: 450)
+            try? await catalogPauseGate.waitIfPaused()
+            if Task.isCancelled { break }
+
             guard let page = try? await commandActor.browseContentDirectory(
                 cdsControlURL: cdsControlURL,
                 objectID: "0",
@@ -368,10 +375,12 @@ public final class WiFiCameraSource: CameraPhotoSource, @unchecked Sendable {
             pagesSinceEmit += 1
         }
 
-        // 2. Older pages walking backwards from newest to oldest
+        // 2. Older pages walking backwards from newest to oldest — strictly yielding to thumbnails & previews!
         var cursorEnd = initialStart
         while cursorEnd > 0 && !Task.isCancelled {
-            // Yield 100% of camera bandwidth whenever full-screen preview is open
+            // Yield 100% of camera bandwidth whenever preview/import OR visible thumbnails are active!
+            try? await catalogPauseGate.waitIfPaused()
+            await downloader.waitUntilSmallMediaIdle(quietMillis: 450)
             try? await catalogPauseGate.waitIfPaused()
             if Task.isCancelled { break }
 
@@ -400,20 +409,23 @@ public final class WiFiCameraSource: CameraPhotoSource, @unchecked Sendable {
                 )
             )
 
-            // Emit progressively so older pages appear smoothly while keeping top 50 interactive
-            if pagesSinceEmit >= 2 || cursorEnd == 0 {
+            // Emit each small page promptly so scrolling stays smooth without waiting multiple pages
+            if pagesSinceEmit >= 1 || cursorEnd == 0 {
                 pagesSinceEmit = 0
                 onItemsUpdated?(sortNewestFirst(collected))
             }
 
-            // Brief 120ms breather so camera's single SD controller never starves :50001 thumbnails
+            // Brief pause so newly visible cells (if user is scrolling) register their thumbnail requests
+            // before the next `waitUntilSmallMediaIdle` check
             if cursorEnd > 0 {
-                try? await Task.sleep(nanoseconds: 120_000_000)
+                try? await Task.sleep(nanoseconds: 250_000_000)
             }
         }
 
         // 3. Any nested containers discovered during background scan
         for container in childContainers where !Task.isCancelled {
+            try? await catalogPauseGate.waitIfPaused()
+            await downloader.waitUntilSmallMediaIdle(quietMillis: 450)
             if let nested = try? await browseRecursive(cdsControlURL: cdsControlURL, objectID: container.id) {
                 for item in nested where seenIDs.insert(item.id).inserted {
                     collected.append(item)

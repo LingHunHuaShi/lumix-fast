@@ -115,7 +115,7 @@ public actor AsyncPauseGate {
 /// grid thumbnails whenever full-screen preview is active so the camera gives 100% bandwidth to preview.
 public final class LumixMediaDownloader: NSObject, @unchecked Sendable {
     private let thumbSemaphore = AsyncSemaphore(value: 3)
-    private let previewSemaphore = AsyncSemaphore(value: 2)
+    private let previewSemaphore = AsyncSemaphore(value: 1)
     private let originalSemaphore = AsyncSemaphore(value: 2)
     private let thumbPauseGate = AsyncPauseGate()
     private var thumbSession: URLSession!
@@ -125,6 +125,8 @@ public final class LumixMediaDownloader: NSObject, @unchecked Sendable {
     private let taskLock = NSLock()
     private var activeDownloads: [Int: ActiveDownload] = [:]
     private var activeThumbDataTasks: [UUID: URLSessionDataTask] = [:]
+    private var activeSmallMediaCount = 0
+    private var lastSmallMediaFinishedAt = Date.distantPast
     private var loggedThumbCount = 0
     private let tempRootDir: URL
 
@@ -211,6 +213,22 @@ public final class LumixMediaDownloader: NSObject, @unchecked Sendable {
         }
     }
 
+    /// Waits until ALL queued/in-flight thumbnails and previews have finished AND stayed quiet for `quietMillis`.
+    /// CRITICAL for Panasonic S5M2: `:60606` SOAP Browse holds a global SD/DMS lock for ~175ms/item (2.5-5s/page),
+    /// freezing `:50001` thumbnail delivery completely. Background catalog paging MUST yield whenever thumbnails are active!
+    public func waitUntilSmallMediaIdle(quietMillis: UInt64 = 450) async {
+        let quietSec = Double(quietMillis) / 1000.0
+        while !Task.isCancelled {
+            let (active, sinceLast) = taskLock.withLock { () -> (Int, TimeInterval) in
+                (activeSmallMediaCount, Date().timeIntervalSince(lastSmallMediaFinishedAt))
+            }
+            if active == 0 && sinceLast >= quietSec {
+                return
+            }
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+    }
+
     /// Structured, cancellation-propagating fetch for lightweight thumbnails (`DT*.JPG`) and previews (`DL*.JPG`).
     /// When a cell scrolls off-screen or preview mode activates, `Task` cancellation immediately cancels
     /// both the `AsyncSemaphore` waiter AND the underlying `URLSessionDataTask` socket!
@@ -223,6 +241,16 @@ public final class LumixMediaDownloader: NSObject, @unchecked Sendable {
         try Task.checkCancellation()
         if !isPreview {
             try await thumbPauseGate.waitIfPaused()
+        }
+
+        taskLock.withLock {
+            activeSmallMediaCount += 1
+        }
+        defer {
+            taskLock.withLock {
+                activeSmallMediaCount = max(0, activeSmallMediaCount - 1)
+                lastSmallMediaFinishedAt = Date()
+            }
         }
 
         let sem = isPreview ? previewSemaphore : thumbSemaphore
