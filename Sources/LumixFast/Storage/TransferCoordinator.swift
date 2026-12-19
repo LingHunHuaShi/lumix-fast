@@ -55,6 +55,10 @@ public actor TransferCoordinator {
                 "开始批量导入 \(items.count) 项，预计 \(ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file))，链路=\(source.linkType.rawValue)"
             )
 
+            // Pause background thumbnails & catalog pagination so 100% of camera Wi-Fi/USB goes to fast transfer!
+            source.setPreviewPriorityActive(true)
+            defer { source.setPreviewPriorityActive(false) }
+
             // 2 concurrent item workers match Wi-Fi 5GHz :50001 optimal pipeline & USB streaming throughput
             let concurrency = 2
             var succeeded = 0

@@ -5,6 +5,14 @@ public struct DiscoveredLumixCamera: Sendable, Hashable {
     public let host: String
     public let dddURL: URL
     public let source: String
+    public let prefetchedDDDData: Data?
+
+    public init(host: String, dddURL: URL, source: String, prefetchedDDDData: Data? = nil) {
+        self.host = host
+        self.dddURL = dddURL
+        self.source = source
+        self.prefetchedDDDData = prefetchedDDDData
+    }
 }
 
 /// Discovers Lumix cameras over Wi-Fi using both direct hotspot probing (`192.168.54.1` or user-configured IP)
@@ -41,6 +49,7 @@ public enum LumixSSDPDiscovery {
 
         var request = URLRequest(url: url)
         request.setValue("LUMIX Sync", forHTTPHeaderField: "User-Agent")
+        request.setValue("close", forHTTPHeaderField: "Connection")
 
         do {
             let (data, response) = try await session.data(for: request)
@@ -50,7 +59,7 @@ public enum LumixSSDPDiscovery {
                 return nil
             }
             DebugLogger.shared.info("Discovery", "直连探测到相机 DDD: \(url.absoluteString)")
-            return DiscoveredLumixCamera(host: host, dddURL: url, source: "direct")
+            return DiscoveredLumixCamera(host: host, dddURL: url, source: "direct", prefetchedDDDData: data)
         } catch {
             return nil
         }

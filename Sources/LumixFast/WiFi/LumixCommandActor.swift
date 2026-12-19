@@ -136,6 +136,9 @@ public actor LumixCommandActor {
                 }
                 DebugLogger.shared.info("WiFi", "加密握手返回 ok（无 SessionID 字段）")
                 return ""
+            } else if reply.hasPrefix("ok_under_research_no_msg") {
+                // Camera auto-approves trusted UUID within ~150-250ms; poll rapidly instead of wasting 1s!
+                try await Task.sleep(nanoseconds: 250_000_000)
             } else if reply.hasPrefix("ok_under_research") {
                 if !notifiedApproval {
                     notifiedApproval = true
@@ -177,6 +180,9 @@ public actor LumixCommandActor {
                     return parts[4]
                 }
                 return ""
+            } else if reply.hasPrefix("ok_under_research_no_msg") {
+                // Camera auto-approves trusted UUID within ~150-250ms; poll rapidly instead of wasting 1s!
+                try await Task.sleep(nanoseconds: 250_000_000)
             } else if reply.hasPrefix("ok_under_research") {
                 if !notifiedApproval {
                     notifiedApproval = true
@@ -211,26 +217,26 @@ public actor LumixCommandActor {
         var currentState = initialState
         let wasInRecMode = (initialState.camMode?.lowercased() != "play")
 
-        // Send playmode (retry up to 5x on err_busy, matching LUMIX Sync)
-        for attempt in 1...5 {
-            let playData = try await sendCamCGIData(host: cameraHost, query: "mode=camcmd&value=playmode", timeout: 10)
-            let playReply = LumixCamXMLParser.parseDictionary(data: playData)
-            let res = playReply["result"] ?? "?"
-            DebugLogger.shared.info("WiFi", "playmode #\(attempt) -> \(res)")
-            if res.lowercased() == "ok" {
+        // Only send `playmode` when camera is NOT already in playback mode (saves 200ms+ on reconnect)
+        if wasInRecMode {
+            for attempt in 1...5 {
+                let playData = try await sendCamCGIData(host: cameraHost, query: "mode=camcmd&value=playmode", timeout: 10)
+                let playReply = LumixCamXMLParser.parseDictionary(data: playData)
+                let res = playReply["result"] ?? "?"
+                DebugLogger.shared.info("WiFi", "playmode #\(attempt) -> \(res)")
+                if res.lowercased() == "ok" {
+                    break
+                }
+                if res.lowercased() == "err_busy" && attempt < 5 {
+                    try await Task.sleep(nanoseconds: 1_000_000_000)
+                    continue
+                }
                 break
             }
-            if res.lowercased() == "err_busy" && attempt < 5 {
-                try await Task.sleep(nanoseconds: 1_000_000_000)
-                continue
-            }
-            break
-        }
 
-        // CRITICAL (verified on S5M2 fw 3.74): When switching from rec -> play, `playmode -> ok` returns
-        // immediately while the camera is still mounting the playback DB (takes ~1.5-3.5s).
-        // Poll `getstate` until `cammode == play` before querying `get_content_info` or CDS Browse!
-        if wasInRecMode {
+            // CRITICAL (verified on S5M2 fw 3.74): When switching from rec -> play, `playmode -> ok` returns
+            // immediately while the camera is still mounting the playback DB (takes ~1.5-3.5s).
+            // Poll `getstate` until `cammode == play` before querying `get_content_info` or CDS Browse!
             for poll in 1...18 {
                 try await Task.sleep(nanoseconds: 250_000_000)
                 if let st = try? await getState(cameraHost: cameraHost) {
@@ -244,8 +250,6 @@ public actor LumixCommandActor {
             }
             // Brief settle for CDS/DLNA index
             try await Task.sleep(nanoseconds: 300_000_000)
-        } else {
-            try await Task.sleep(nanoseconds: 150_000_000)
         }
 
         var contentInfo = try await getContentInfo(cameraHost: cameraHost)

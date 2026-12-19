@@ -118,13 +118,13 @@ public final class LumixMediaDownloader: NSObject, @unchecked Sendable {
     private let previewSemaphore = AsyncSemaphore(value: 2)
     private let originalSemaphore = AsyncSemaphore(value: 2)
     private let thumbPauseGate = AsyncPauseGate()
-    private var smallMediaSession: URLSession!
+    private var thumbSession: URLSession!
+    private var previewSession: URLSession!
     private var downloadSession: URLSession!
 
     private let taskLock = NSLock()
     private var activeDownloads: [Int: ActiveDownload] = [:]
-    private var inFlightThumbTasks: [URL: Task<Data, Error>] = [:]
-    private var inFlightPreviewTasks: [URL: Task<Data, Error>] = [:]
+    private var activeThumbDataTasks: [UUID: URLSessionDataTask] = [:]
     private let tempRootDir: URL
 
     private final class ActiveDownload {
@@ -147,16 +147,29 @@ public final class LumixMediaDownloader: NSObject, @unchecked Sendable {
         self.tempRootDir = dir
         super.init()
 
-        let smallConfig = URLSessionConfiguration.ephemeral
-        smallConfig.httpMaximumConnectionsPerHost = 6
-        smallConfig.httpShouldUsePipelining = false
-        smallConfig.timeoutIntervalForRequest = 8
-        smallConfig.timeoutIntervalForResource = 12
-        smallConfig.waitsForConnectivity = false
-        smallConfig.requestCachePolicy = .reloadIgnoringLocalCacheData
-        smallConfig.urlCache = nil
-        smallConfig.httpAdditionalHeaders = ["Connection": "close"]
-        self.smallMediaSession = URLSession(configuration: smallConfig)
+        let thumbConfig = URLSessionConfiguration.ephemeral
+        thumbConfig.httpMaximumConnectionsPerHost = 4
+        thumbConfig.httpShouldUsePipelining = false
+        thumbConfig.timeoutIntervalForRequest = 6
+        thumbConfig.timeoutIntervalForResource = 10
+        thumbConfig.waitsForConnectivity = false
+        thumbConfig.requestCachePolicy = .reloadIgnoringLocalCacheData
+        thumbConfig.urlCache = nil
+        thumbConfig.httpAdditionalHeaders = ["Connection": "close"]
+        self.thumbSession = URLSession(configuration: thumbConfig)
+
+        // Completely isolated URLSession for full-screen previews so they NEVER share a connection
+        // pool with cancelled or in-flight grid thumbnails.
+        let previewConfig = URLSessionConfiguration.ephemeral
+        previewConfig.httpMaximumConnectionsPerHost = 2
+        previewConfig.httpShouldUsePipelining = false
+        previewConfig.timeoutIntervalForRequest = 10
+        previewConfig.timeoutIntervalForResource = 15
+        previewConfig.waitsForConnectivity = false
+        previewConfig.requestCachePolicy = .reloadIgnoringLocalCacheData
+        previewConfig.urlCache = nil
+        previewConfig.httpAdditionalHeaders = ["Connection": "close"]
+        self.previewSession = URLSession(configuration: previewConfig)
 
         let dlConfig = URLSessionConfiguration.ephemeral
         dlConfig.httpMaximumConnectionsPerHost = 4
@@ -176,18 +189,19 @@ public final class LumixMediaDownloader: NSObject, @unchecked Sendable {
     }
 
     deinit {
-        smallMediaSession?.invalidateAndCancel()
+        thumbSession?.invalidateAndCancel()
+        previewSession?.invalidateAndCancel()
         downloadSession?.invalidateAndCancel()
     }
 
-    /// Pauses and cancels background grid thumbnail fetches when full-screen preview is open,
-    /// giving 100% of the S5M2 camera's SD/Wi-Fi capacity exclusively to preview images.
+    /// Pauses and immediately cancels ALL in-flight grid thumbnail sockets when full-screen preview
+    /// or batch import is active, giving 100% of the S5M2 camera's SD/Wi-Fi capacity exclusively to it.
     public func setPreviewPriorityActive(_ active: Bool) {
         Task { await thumbPauseGate.setPaused(active) }
         if active {
-            let tasksToCancel = taskLock.withLock { () -> [Task<Data, Error>] in
-                let list = Array(inFlightThumbTasks.values)
-                inFlightThumbTasks.removeAll()
+            let tasksToCancel = taskLock.withLock { () -> [URLSessionDataTask] in
+                let list = Array(activeThumbDataTasks.values)
+                activeThumbDataTasks.removeAll()
                 return list
             }
             for t in tasksToCancel {
@@ -196,79 +210,143 @@ public final class LumixMediaDownloader: NSObject, @unchecked Sendable {
         }
     }
 
+    /// Structured, cancellation-propagating fetch for lightweight thumbnails (`DT*.JPG`) and previews (`DL*.JPG`).
+    /// When a cell scrolls off-screen or preview mode activates, `Task` cancellation immediately cancels
+    /// both the `AsyncSemaphore` waiter AND the underlying `URLSessionDataTask` socket!
     public func fetchSmallMediaData(
         url: URL,
         convertHeader: String? = nil,
         highPriority: Bool = true,
         isPreview: Bool = false
     ) async throws -> Data {
-        // Deduplicate concurrent requests for the same URL
-        if let existing = taskLock.withLock({ isPreview ? inFlightPreviewTasks[url] : inFlightThumbTasks[url] }) {
-            return try await existing.value
+        try Task.checkCancellation()
+        if !isPreview {
+            try await thumbPauseGate.waitIfPaused()
         }
 
         let sem = isPreview ? previewSemaphore : thumbSemaphore
+        let targetSession = isPreview ? previewSession! : thumbSession!
         let timeoutSec: TimeInterval = isPreview ? 10 : 6
         let maxAttempts = isPreview ? 3 : 2
 
-        let fetchTask = Task<Data, Error>(priority: isPreview ? .userInitiated : (highPriority ? .medium : .utility)) {
+        try await sem.acquire(highPriority: isPreview || highPriority)
+        defer {
+            Task { await sem.release() }
+        }
+
+        let startTime = Date()
+        var lastError: Error = CameraSourceError.downloadFailed(url.lastPathComponent)
+        for attempt in 1...maxAttempts {
+            try Task.checkCancellation()
             if !isPreview {
                 try await thumbPauseGate.waitIfPaused()
             }
-            try await sem.acquire(highPriority: isPreview || highPriority)
-            defer {
-                Task { await sem.release() }
+            var request = URLRequest(url: url)
+            request.timeoutInterval = timeoutSec
+            request.setValue("LUMIX Sync", forHTTPHeaderField: "User-Agent")
+            request.setValue("close", forHTTPHeaderField: "Connection")
+            if let convertHeader {
+                request.setValue(convertHeader, forHTTPHeaderField: "X-CONVERT")
             }
 
-            var lastError: Error = CameraSourceError.downloadFailed(url.lastPathComponent)
-            for attempt in 1...maxAttempts {
-                try Task.checkCancellation()
-                if !isPreview {
-                    try await thumbPauseGate.waitIfPaused()
-                }
-                var request = URLRequest(url: url)
-                request.timeoutInterval = timeoutSec
-                request.setValue("LUMIX Sync", forHTTPHeaderField: "User-Agent")
-                request.setValue("close", forHTTPHeaderField: "Connection")
-                if let convertHeader {
-                    request.setValue(convertHeader, forHTTPHeaderField: "X-CONVERT")
-                }
-
-                do {
-                    let (data, response) = try await smallMediaSession.data(for: request)
-                    guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode), !data.isEmpty else {
-                        let code = (response as? HTTPURLResponse)?.statusCode ?? -1
-                        throw CameraSourceError.downloadFailed("缩略图 HTTP \(code): \(url.lastPathComponent)")
-                    }
-                    return data
-                } catch {
-                    lastError = error
-                    if Task.isCancelled { throw CancellationError() }
-                    if attempt < maxAttempts {
-                        try? await Task.sleep(nanoseconds: 150_000_000)
-                    }
-                }
-            }
-            throw lastError
-        }
-
-        taskLock.withLock {
-            if isPreview {
-                inFlightPreviewTasks[url] = fetchTask
-            } else {
-                inFlightThumbTasks[url] = fetchTask
-            }
-        }
-        defer {
-            _ = taskLock.withLock {
+            do {
+                let data = try await executeCancelableDataRequest(
+                    request,
+                    on: targetSession,
+                    trackAsThumb: !isPreview,
+                    priority: isPreview ? URLSessionTask.highPriority : URLSessionTask.defaultPriority
+                )
                 if isPreview {
-                    inFlightPreviewTasks.removeValue(forKey: url)
-                } else {
-                    inFlightThumbTasks.removeValue(forKey: url)
+                    let ms = Int(Date().timeIntervalSince(startTime) * 1000)
+                    let kb = data.count / 1024
+                    DebugLogger.shared.info("Perf", "Wi-Fi 预览 \(url.lastPathComponent): \(kb) KB, \(ms) ms")
+                }
+                return data
+            } catch {
+                lastError = error
+                if Task.isCancelled { throw CancellationError() }
+                if attempt < maxAttempts {
+                    try? await Task.sleep(nanoseconds: 120_000_000)
                 }
             }
         }
-        return try await fetchTask.value
+        throw lastError
+    }
+
+    private func executeCancelableDataRequest(
+        _ request: URLRequest,
+        on targetSession: URLSession,
+        trackAsThumb: Bool,
+        priority: Float
+    ) async throws -> Data {
+        let token = UUID()
+        final class TaskBox: @unchecked Sendable {
+            private let boxLock = NSLock()
+            private var dataTask: URLSessionDataTask?
+            private var cancelled = false
+
+            func setAndStart(_ dt: URLSessionDataTask) -> Bool {
+                let shouldCancel = boxLock.withLock { () -> Bool in
+                    dataTask = dt
+                    return cancelled
+                }
+                if shouldCancel {
+                    dt.cancel()
+                    return false
+                }
+                dt.resume()
+                return true
+            }
+
+            func cancel() {
+                let dt = boxLock.withLock { () -> URLSessionDataTask? in
+                    cancelled = true
+                    return dataTask
+                }
+                dt?.cancel()
+            }
+        }
+        let box = TaskBox()
+
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let dt = targetSession.dataTask(with: request) { [weak self] data, response, error in
+                    if trackAsThumb {
+                        _ = self?.taskLock.withLock {
+                            self?.activeThumbDataTasks.removeValue(forKey: token)
+                        }
+                    }
+                    if let error {
+                        continuation.resume(throwing: error)
+                        return
+                    }
+                    guard let http = response as? HTTPURLResponse,
+                          (200..<300).contains(http.statusCode),
+                          let data, !data.isEmpty else {
+                        let code = (response as? HTTPURLResponse)?.statusCode ?? -1
+                        continuation.resume(
+                            throwing: CameraSourceError.downloadFailed("缩略图 HTTP \(code): \(request.url?.lastPathComponent ?? "")")
+                        )
+                        return
+                    }
+                    continuation.resume(returning: data)
+                }
+                dt.priority = priority
+                if trackAsThumb {
+                    taskLock.withLock {
+                        activeThumbDataTasks[token] = dt
+                    }
+                }
+                _ = box.setAndStart(dt)
+            }
+        } onCancel: { [weak self] in
+            if trackAsThumb {
+                _ = self?.taskLock.withLock {
+                    self?.activeThumbDataTasks.removeValue(forKey: token)
+                }
+            }
+            box.cancel()
+        }
     }
 
     /// Streams an original file from `:50001` directly to disk with retry (up to 3 attempts).

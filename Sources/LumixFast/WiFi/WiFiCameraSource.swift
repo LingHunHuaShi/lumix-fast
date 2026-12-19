@@ -20,6 +20,7 @@ public final class WiFiCameraSource: CameraPhotoSource, @unchecked Sendable {
     private var _cameraHost: String
     private var _dddInfo: LumixDDDInfo?
     private var _latestDeviceStatus: CameraDeviceStatus?
+    private var _lastContentInfoFetchedAt: Date = .distantPast
     private var _heartbeatTask: Task<Void, Never>?
     private var _catalogStreamTask: Task<Void, Never>?
     private var _isUserDisconnected = false
@@ -67,10 +68,12 @@ public final class WiFiCameraSource: CameraPhotoSource, @unchecked Sendable {
         let discovered = await LumixSSDPDiscovery.discover(preferredHost: preferredHost, timeoutSeconds: 2.0)
         let targetHost: String
         let targetDDDURL: URL
+        let prefetchedDDDData: Data?
 
         if let first = discovered.first {
             targetHost = first.host
             targetDDDURL = first.dddURL
+            prefetchedDDDData = first.prefetchedDDDData
         } else {
             // Even if discovery timed out, attempt one direct DDD request to get an explicit network error
             targetHost = preferredHost
@@ -80,11 +83,21 @@ public final class WiFiCameraSource: CameraPhotoSource, @unchecked Sendable {
                 throw err
             }
             targetDDDURL = directURL
+            prefetchedDDDData = nil
         }
 
         do {
-            updateState(.connecting(detail: "读取相机信息 (\(targetHost))..."))
-            let ddd = try await commandActor.fetchDDD(dddURL: targetDDDURL, cameraHost: targetHost)
+            let ddd: LumixDDDInfo
+            if let prefetchedDDDData {
+                ddd = LumixDDDParser.parse(data: prefetchedDDDData, cameraHost: targetHost)
+                DebugLogger.shared.info(
+                    "WiFi",
+                    "DDD(复用直连缓存): model=\(ddd.modelNumber) friendly=\(ddd.friendlyName) fw=\(ddd.firmwareVersion ?? "?") cap=\(ddd.camCapability ?? "none") cds=\(ddd.cdsControlURL.absoluteString)"
+                )
+            } else {
+                updateState(.connecting(detail: "读取相机信息 (\(targetHost))..."))
+                ddd = try await commandActor.fetchDDD(dddURL: targetDDDURL, cameraHost: targetHost)
+            }
 
             updateState(.connecting(detail: "正在与 \(ddd.friendlyName) 加密握手..."))
             let clientUUID = LumixCrypto.persistentClientUUID()
@@ -123,6 +136,7 @@ public final class WiFiCameraSource: CameraPhotoSource, @unchecked Sendable {
                 _cameraHost = targetHost
                 _dddInfo = ddd
                 _latestDeviceStatus = deviceStatus
+                _lastContentInfoFetchedAt = Date()
             }
 
             updateState(.connected(deviceStatus))
@@ -163,12 +177,18 @@ public final class WiFiCameraSource: CameraPhotoSource, @unchecked Sendable {
 
         cancelCatalogStream()
         let host = configuredHost
+        let (cachedTotal, cachedAge) = stateLock.withLock {
+            (_latestDeviceStatus?.totalContentCount ?? 0, Date().timeIntervalSince(_lastContentInfoFetchedAt))
+        }
         let knownTotal: Int
-        if let info = try? await commandActor.getContentInfo(cameraHost: host), info.totalContentNumber > 0 {
+        if cachedTotal > 0 && cachedAge < 2.5 {
+            knownTotal = cachedTotal
+        } else if let info = try? await commandActor.getContentInfo(cameraHost: host), info.totalContentNumber > 0 {
             knownTotal = info.totalContentNumber
+            stateLock.withLock { _lastContentInfoFetchedAt = Date() }
             DebugLogger.shared.info("WiFi", "刷新卡槽媒体数: result=\(info.result) total=\(knownTotal)")
         } else {
-            knownTotal = stateLock.withLock { _latestDeviceStatus?.totalContentCount ?? 0 }
+            knownTotal = cachedTotal
         }
 
         onLoadingProgress?(
@@ -187,12 +207,14 @@ public final class WiFiCameraSource: CameraPhotoSource, @unchecked Sendable {
         var actualStart = knownTotal > firstBatchSize ? (knownTotal - firstBatchSize) : 0
         DebugLogger.shared.info("WiFi", "极速首屏加载(新->旧): start=\(actualStart) count=\(firstBatchSize) total=\(knownTotal)")
 
+        let browseT0 = Date()
         var firstPage = try await commandActor.browseContentDirectory(
             cdsControlURL: ddd.cdsControlURL,
             objectID: "0",
             startingIndex: actualStart,
             requestedCount: firstBatchSize
         )
+        DebugLogger.shared.info("Perf", "首屏 SOAP Browse(\(firstBatchSize)项) 耗时: \(Int(Date().timeIntervalSince(browseT0) * 1000)) ms")
 
         // If get_content_info count exceeded CDS TotalMatches (e.g. burst groups), jump to TRUE newest tail!
         if firstPage.items.isEmpty && firstPage.containers.isEmpty && actualStart > 0 {
@@ -459,6 +481,7 @@ public final class WiFiCameraSource: CameraPhotoSource, @unchecked Sendable {
         )
         stateLock.withLock {
             _latestDeviceStatus = updatedStatus
+            _lastContentInfoFetchedAt = Date()
         }
         updateState(.connected(updatedStatus))
     }
