@@ -35,9 +35,7 @@ public final class USBPTPCameraSource: NSObject, CameraPhotoSource, @unchecked S
 
     public var currentState: CameraConnectionState {
         get async {
-            lock.lock()
-            defer { lock.unlock() }
-            return _state
+            lock.withLock { _state }
         }
     }
 
@@ -64,10 +62,10 @@ public final class USBPTPCameraSource: NSObject, CameraPhotoSource, @unchecked S
         let existingAuth = devBrowser.contentsAuthorizationStatus
         DebugLogger.shared.info("USBAuto", "初始 contentsAuthorizationStatus = \(existingAuth.rawValue)")
 
-        lock.lock()
-        browser = devBrowser
-        isCatalogReady = false
-        lock.unlock()
+        lock.withLock {
+            browser = devBrowser
+            isCatalogReady = false
+        }
 
         let finalAuth: ICAuthorizationStatus
         if existingAuth == .authorized {
@@ -84,9 +82,9 @@ public final class USBPTPCameraSource: NSObject, CameraPhotoSource, @unchecked S
         }
 
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            lock.lock()
-            connectContinuation = continuation
-            lock.unlock()
+            lock.withLock {
+                connectContinuation = continuation
+            }
 
             DispatchQueue.main.async { [weak self] in
                 self?.startBrowserOnMain()
@@ -95,10 +93,11 @@ public final class USBPTPCameraSource: NSObject, CameraPhotoSource, @unchecked S
             // Timeout guard (10s) — guides user to External Volume picker if iOS 18 IC discovery lags
             DispatchQueue.global().asyncAfter(deadline: .now() + 10.0) { [weak self] in
                 guard let self else { return }
-                self.lock.lock()
-                let pending = self.connectContinuation
-                self.connectContinuation = nil
-                self.lock.unlock()
+                let pending = self.lock.withLock { () -> CheckedContinuation<Void, Error>? in
+                    let p = self.connectContinuation
+                    self.connectContinuation = nil
+                    return p
+                }
                 if let pending {
                     let msg = "未自动发现 USB 相机/读卡器。请确认 S5M2 已设 PC(Storage)+关闭 USB 供电，或切到右侧“USB 选目录”直读"
                     self.updateState(.disconnected(reason: msg))
@@ -109,21 +108,22 @@ public final class USBPTPCameraSource: NSObject, CameraPhotoSource, @unchecked S
     }
 
     public func disconnect() async {
-        lock.lock()
-        let dev = activeDevice
-        let br = browser
-        let progresses = Array(activeProgresses.values)
-        activeDevice = nil
-        browser = nil
-        activeProgresses.removeAll()
-        filesByID.removeAll()
-        currentItems.removeAll()
-        isCatalogReady = false
-        let pendingConn = connectContinuation
-        connectContinuation = nil
-        let pendingCat = catalogReadyContinuation
-        catalogReadyContinuation = nil
-        lock.unlock()
+        let (dev, br, progresses, pendingConn, pendingCat) = lock.withLock {
+            let d = activeDevice
+            let b = browser
+            let ps = Array(activeProgresses.values)
+            activeDevice = nil
+            browser = nil
+            activeProgresses.removeAll()
+            filesByID.removeAll()
+            currentItems.removeAll()
+            isCatalogReady = false
+            let pc = connectContinuation
+            connectContinuation = nil
+            let pcat = catalogReadyContinuation
+            catalogReadyContinuation = nil
+            return (d, b, ps, pc, pcat)
+        }
 
         for p in progresses { p.cancel() }
         pendingConn?.resume(throwing: CameraSourceError.cancelled)
@@ -141,11 +141,9 @@ public final class USBPTPCameraSource: NSObject, CameraPhotoSource, @unchecked S
     }
 
     public func refreshPhotoList() async throws -> [CameraPhotoItem] {
-        lock.lock()
-        let ready = isCatalogReady
-        let existing = currentItems
-        let hasDevice = (activeDevice != nil)
-        lock.unlock()
+        let (ready, existing, hasDevice) = lock.withLock {
+            (isCatalogReady, currentItems, activeDevice != nil)
+        }
 
         guard hasDevice else {
             throw CameraSourceError.notConnected
@@ -158,23 +156,25 @@ public final class USBPTPCameraSource: NSObject, CameraPhotoSource, @unchecked S
         }
 
         return try await withCheckedThrowingContinuation { continuation in
-            lock.lock()
-            if isCatalogReady {
-                let items = currentItems
-                lock.unlock()
+            let alreadyReadyItems: [CameraPhotoItem]? = lock.withLock {
+                if isCatalogReady {
+                    return currentItems
+                }
+                catalogReadyContinuation = continuation
+                return nil
+            }
+            if let items = alreadyReadyItems {
                 continuation.resume(returning: items)
                 return
             }
-            catalogReadyContinuation = continuation
-            lock.unlock()
 
             DispatchQueue.global().asyncAfter(deadline: .now() + 8.0) { [weak self] in
                 guard let self else { return }
-                self.lock.lock()
-                let pending = self.catalogReadyContinuation
-                self.catalogReadyContinuation = nil
-                let fallback = self.currentItems
-                self.lock.unlock()
+                let (pending, fallback) = self.lock.withLock { () -> (CheckedContinuation<[CameraPhotoItem], Error>?, [CameraPhotoItem]) in
+                    let p = self.catalogReadyContinuation
+                    self.catalogReadyContinuation = nil
+                    return (p, self.currentItems)
+                }
                 pending?.resume(returning: fallback.isEmpty ? existing : fallback)
             }
         }
@@ -347,36 +347,32 @@ public final class USBPTPCameraSource: NSObject, CameraPhotoSource, @unchecked S
     }
 
     private func registerProgress(_ progress: Progress, token: UUID) {
-        lock.lock()
-        activeProgresses[token] = progress
-        lock.unlock()
+        lock.withLock {
+            activeProgresses[token] = progress
+        }
     }
 
     private func unregisterProgress(_ token: UUID) {
-        lock.lock()
-        activeProgresses.removeValue(forKey: token)
-        lock.unlock()
+        lock.withLock {
+            activeProgresses.removeValue(forKey: token)
+        }
     }
 
     private func cancelProgress(_ token: UUID) {
-        lock.lock()
-        let p = activeProgresses.removeValue(forKey: token)
-        lock.unlock()
+        let p = lock.withLock {
+            activeProgresses.removeValue(forKey: token)
+        }
         p?.cancel()
     }
 
     private func startBrowserOnMain() {
-        lock.lock()
-        let br = browser
-        lock.unlock()
+        let br = lock.withLock { browser }
         br?.start()
     }
 
     private func requestContentsAuth() async -> ICAuthorizationStatus {
         await withCheckedContinuation { continuation in
-            lock.lock()
-            let br = browser
-            lock.unlock()
+            let br = lock.withLock { browser }
             guard let br else {
                 continuation.resume(returning: .notDetermined)
                 return
@@ -406,10 +402,9 @@ public final class USBPTPCameraSource: NSObject, CameraPhotoSource, @unchecked S
 
     @discardableResult
     private func rebuildPhotoItems() -> [CameraPhotoItem] {
-        lock.lock()
-        let allFiles = Array(filesByID.values)
-        let dev = activeDevice
-        lock.unlock()
+        let (allFiles, dev) = lock.withLock {
+            (Array(filesByID.values), activeDevice)
+        }
 
         struct PendingGroup {
             var stem: String
@@ -500,9 +495,9 @@ public final class USBPTPCameraSource: NSObject, CameraPhotoSource, @unchecked S
             return lhs.primaryFilename > rhs.primaryFilename
         }
 
-        lock.lock()
-        currentItems = results
-        lock.unlock()
+        lock.withLock {
+            currentItems = results
+        }
 
         if let dev {
             let status = CameraDeviceStatus(
@@ -529,9 +524,7 @@ public final class USBPTPCameraSource: NSObject, CameraPhotoSource, @unchecked S
 
     private func icFile(for identifier: String?) -> ICCameraFile? {
         guard let identifier else { return nil }
-        lock.lock()
-        defer { lock.unlock() }
-        return filesByID[identifier]
+        return lock.withLock { filesByID[identifier] }
     }
 
     private func preferredICFile(for item: CameraPhotoItem, preferJPG: Bool) -> ICCameraFile? {
@@ -542,10 +535,10 @@ public final class USBPTPCameraSource: NSObject, CameraPhotoSource, @unchecked S
     }
 
     private func updateState(_ newState: CameraConnectionState) {
-        lock.lock()
-        _state = newState
-        let callback = onStateChange
-        lock.unlock()
+        let callback = lock.withLock { () -> (@Sendable (CameraConnectionState) -> Void)? in
+            _state = newState
+            return onStateChange
+        }
         callback?(newState)
     }
 }
@@ -557,12 +550,13 @@ extension USBPTPCameraSource: ICDeviceBrowserDelegate, ICCameraDeviceDelegate {
         guard let camera = device as? ICCameraDevice else { return }
         DebugLogger.shared.info("USBAuto", "自动发现 USB 设备: \(camera.name ?? "Unknown")")
 
-        lock.lock()
-        let alreadyHave = (activeDevice != nil)
-        if !alreadyHave {
-            activeDevice = camera
+        let alreadyHave = lock.withLock { () -> Bool in
+            let had = (activeDevice != nil)
+            if !had {
+                activeDevice = camera
+            }
+            return had
         }
-        lock.unlock()
 
         guard !alreadyHave else { return }
         camera.delegate = self
@@ -583,17 +577,18 @@ extension USBPTPCameraSource: ICDeviceBrowserDelegate, ICCameraDeviceDelegate {
     }
 
     private func handleDeviceRemoval(_ device: ICDevice) {
-        lock.lock()
-        let isCurrent = (activeDevice === device)
-        let progresses = isCurrent ? Array(activeProgresses.values) : []
-        if isCurrent {
-            activeDevice = nil
-            activeProgresses.removeAll()
-            filesByID.removeAll()
-            currentItems.removeAll()
-            isCatalogReady = false
+        let (isCurrent, progresses) = lock.withLock { () -> (Bool, [Progress]) in
+            let current = (activeDevice === device)
+            let ps = current ? Array(activeProgresses.values) : []
+            if current {
+                activeDevice = nil
+                activeProgresses.removeAll()
+                filesByID.removeAll()
+                currentItems.removeAll()
+                isCatalogReady = false
+            }
+            return (current, ps)
         }
-        lock.unlock()
 
         if isCurrent {
             for p in progresses { p.cancel() }
@@ -607,10 +602,11 @@ extension USBPTPCameraSource: ICDeviceBrowserDelegate, ICCameraDeviceDelegate {
         if let error {
             DebugLogger.shared.error("USBAuto", "打开 USB 会话失败: \(error.localizedDescription)")
             updateState(.error(error.localizedDescription))
-            lock.lock()
-            let pending = connectContinuation
-            connectContinuation = nil
-            lock.unlock()
+            let pending = lock.withLock { () -> CheckedContinuation<Void, Error>? in
+                let p = connectContinuation
+                connectContinuation = nil
+                return p
+            }
             pending?.resume(throwing: error)
             return
         }
@@ -632,10 +628,11 @@ extension USBPTPCameraSource: ICDeviceBrowserDelegate, ICCameraDeviceDelegate {
         )
         updateState(.connected(status))
 
-        lock.lock()
-        let pending = connectContinuation
-        connectContinuation = nil
-        lock.unlock()
+        let pending = lock.withLock { () -> CheckedContinuation<Void, Error>? in
+            let p = connectContinuation
+            connectContinuation = nil
+            return p
+        }
         pending?.resume()
     }
 
@@ -645,22 +642,21 @@ extension USBPTPCameraSource: ICDeviceBrowserDelegate, ICCameraDeviceDelegate {
     }
 
     nonisolated public func cameraDevice(_ camera: ICCameraDevice, didAdd items: [ICCameraItem]) {
-        var addedFiles = 0
         let now = Date()
-        var shouldEmit = false
-
-        lock.lock()
-        for item in items {
-            if let file = item as? ICCameraFile {
-                indexFileLocked(file)
-                addedFiles += 1
+        let shouldEmit = lock.withLock { () -> Bool in
+            var addedFiles = 0
+            for item in items {
+                if let file = item as? ICCameraFile {
+                    indexFileLocked(file)
+                    addedFiles += 1
+                }
             }
+            if addedFiles > 0 && now.timeIntervalSince(lastIncrementalEmit) >= 0.2 {
+                lastIncrementalEmit = now
+                return true
+            }
+            return false
         }
-        if addedFiles > 0 && now.timeIntervalSince(lastIncrementalEmit) >= 0.2 {
-            lastIncrementalEmit = now
-            shouldEmit = true
-        }
-        lock.unlock()
 
         if shouldEmit {
             let built = rebuildPhotoItems()
@@ -669,16 +665,16 @@ extension USBPTPCameraSource: ICDeviceBrowserDelegate, ICCameraDeviceDelegate {
     }
 
     nonisolated public func cameraDevice(_ camera: ICCameraDevice, didRemove items: [ICCameraItem]) {
-        lock.lock()
-        for item in items {
-            if let file = item as? ICCameraFile {
-                filesByID.removeValue(forKey: fileKey(for: file))
-                if let raw = file.pairedRawImage {
-                    filesByID.removeValue(forKey: fileKey(for: raw))
+        lock.withLock {
+            for item in items {
+                if let file = item as? ICCameraFile {
+                    filesByID.removeValue(forKey: fileKey(for: file))
+                    if let raw = file.pairedRawImage {
+                        filesByID.removeValue(forKey: fileKey(for: raw))
+                    }
                 }
             }
         }
-        lock.unlock()
         let built = rebuildPhotoItems()
         onItemsUpdated?(built)
     }
@@ -686,22 +682,23 @@ extension USBPTPCameraSource: ICDeviceBrowserDelegate, ICCameraDeviceDelegate {
     nonisolated public func deviceDidBecomeReady(withCompleteContentCatalog camera: ICCameraDevice) {
         DebugLogger.shared.info("USBAuto", "USB 媒体目录扫描完成 (\(camera.name ?? ""))")
         if let media = camera.mediaFiles {
-            lock.lock()
-            for item in media {
-                if let file = item as? ICCameraFile {
-                    indexFileLocked(file)
+            lock.withLock {
+                for item in media {
+                    if let file = item as? ICCameraFile {
+                        indexFileLocked(file)
+                    }
                 }
             }
-            lock.unlock()
         }
 
         let built = rebuildPhotoItems()
 
-        lock.lock()
-        isCatalogReady = true
-        let pending = catalogReadyContinuation
-        catalogReadyContinuation = nil
-        lock.unlock()
+        let pending = lock.withLock { () -> CheckedContinuation<[CameraPhotoItem], Error>? in
+            isCatalogReady = true
+            let p = catalogReadyContinuation
+            catalogReadyContinuation = nil
+            return p
+        }
 
         onItemsUpdated?(built)
         pending?.resume(returning: built)
@@ -735,9 +732,9 @@ private final class ProgressDeltaReporter: @unchecked Sendable {
             let estimated = Int64(Double(expectedTotalBytes) * min(1.0, max(0.0, fraction)))
             self.reportAbsolute(estimated)
         }
-        lock.lock()
-        observation = obs
-        lock.unlock()
+        lock.withLock {
+            observation = obs
+        }
     }
 
     func reportFinalIfNeeded(expectedTotalBytes: Int64) {
@@ -745,21 +742,22 @@ private final class ProgressDeltaReporter: @unchecked Sendable {
     }
 
     func invalidate() {
-        lock.lock()
-        let obs = observation
-        observation = nil
-        lock.unlock()
+        let obs = lock.withLock { () -> NSKeyValueObservation? in
+            let current = observation
+            observation = nil
+            return current
+        }
         obs?.invalidate()
     }
 
     private func reportAbsolute(_ totalSoFar: Int64) {
-        lock.lock()
-        let delta = max(0, totalSoFar - reportedBytes)
-        if delta > 0 {
-            reportedBytes = totalSoFar
+        let (delta, cb) = lock.withLock { () -> (Int64, (@Sendable (Int64) -> Void)?) in
+            let d = max(0, totalSoFar - reportedBytes)
+            if d > 0 {
+                reportedBytes = totalSoFar
+            }
+            return (d, onBytesDelta)
         }
-        let cb = onBytesDelta
-        lock.unlock()
         if delta > 0 {
             cb?(delta)
         }

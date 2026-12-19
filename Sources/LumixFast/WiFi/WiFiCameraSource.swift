@@ -23,25 +23,21 @@ public final class WiFiCameraSource: CameraPhotoSource, @unchecked Sendable {
 
     public var configuredHost: String {
         get {
-            stateLock.lock()
-            defer { stateLock.unlock() }
-            return _cameraHost
+            stateLock.withLock { _cameraHost }
         }
         set {
             let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
             let value = trimmed.isEmpty ? LumixSSDPDiscovery.defaultHotspotIP : trimmed
-            stateLock.lock()
-            _cameraHost = value
-            stateLock.unlock()
+            stateLock.withLock {
+                _cameraHost = value
+            }
             UserDefaults.standard.set(value, forKey: Self.hostDefaultsKey)
         }
     }
 
     public var currentState: CameraConnectionState {
         get async {
-            stateLock.lock()
-            defer { stateLock.unlock() }
-            return _state
+            stateLock.withLock { _state }
         }
     }
 
@@ -119,11 +115,11 @@ public final class WiFiCameraSource: CameraPhotoSource, @unchecked Sendable {
                 endpointDescription: targetHost
             )
 
-            stateLock.lock()
-            _cameraHost = targetHost
-            _dddInfo = ddd
-            _latestDeviceStatus = deviceStatus
-            stateLock.unlock()
+            stateLock.withLock {
+                _cameraHost = targetHost
+                _dddInfo = ddd
+                _latestDeviceStatus = deviceStatus
+            }
 
             updateState(.connected(deviceStatus))
             startHeartbeatLoop()
@@ -138,10 +134,10 @@ public final class WiFiCameraSource: CameraPhotoSource, @unchecked Sendable {
         setUserDisconnected(true)
         stopHeartbeat()
         await commandActor.resetSession()
-        stateLock.lock()
-        _dddInfo = nil
-        _latestDeviceStatus = nil
-        stateLock.unlock()
+        stateLock.withLock {
+            _dddInfo = nil
+            _latestDeviceStatus = nil
+        }
         updateState(.disconnected(reason: "已断开 Wi-Fi 连接"))
         DebugLogger.shared.info("WiFi", "已主动断开连接")
     }
@@ -229,9 +225,9 @@ public final class WiFiCameraSource: CameraPhotoSource, @unchecked Sendable {
             totalContentCount: contentInfo.totalContentNumber,
             endpointDescription: host
         )
-        stateLock.lock()
-        _latestDeviceStatus = updatedStatus
-        stateLock.unlock()
+        stateLock.withLock {
+            _latestDeviceStatus = updatedStatus
+        }
         updateState(.connected(updatedStatus))
     }
 
@@ -347,9 +343,9 @@ public final class WiFiCameraSource: CameraPhotoSource, @unchecked Sendable {
                 }
             }
         }
-        stateLock.lock()
-        _heartbeatTask = task
-        stateLock.unlock()
+        stateLock.withLock {
+            _heartbeatTask = task
+        }
     }
 
     private func attemptAutoReconnect() async {
@@ -371,63 +367,58 @@ public final class WiFiCameraSource: CameraPhotoSource, @unchecked Sendable {
     }
 
     private func refreshStatusFromHeartbeat(_ camState: LumixStateInfo) {
-        stateLock.lock()
-        guard let prev = _latestDeviceStatus else {
-            stateLock.unlock()
-            return
+        let updatedIfChanged: CameraDeviceStatus? = stateLock.withLock {
+            guard let prev = _latestDeviceStatus else { return nil }
+            let updated = CameraDeviceStatus(
+                linkType: .wifi,
+                modelName: prev.modelName,
+                friendlyName: prev.friendlyName,
+                firmwareVersion: prev.firmwareVersion,
+                batteryText: camState.displayBattery ?? prev.batteryText,
+                currentSlot: camState.currentSD ?? prev.currentSlot,
+                sd1Inserted: camState.sd1Inserted,
+                sd2Inserted: camState.sd2Inserted,
+                totalContentCount: prev.totalContentCount,
+                endpointDescription: prev.endpointDescription
+            )
+            let changed = (updated != prev)
+            _latestDeviceStatus = updated
+            return changed ? updated : nil
         }
-        let updated = CameraDeviceStatus(
-            linkType: .wifi,
-            modelName: prev.modelName,
-            friendlyName: prev.friendlyName,
-            firmwareVersion: prev.firmwareVersion,
-            batteryText: camState.displayBattery ?? prev.batteryText,
-            currentSlot: camState.currentSD ?? prev.currentSlot,
-            sd1Inserted: camState.sd1Inserted,
-            sd2Inserted: camState.sd2Inserted,
-            totalContentCount: prev.totalContentCount,
-            endpointDescription: prev.endpointDescription
-        )
-        let changed = (updated != prev)
-        _latestDeviceStatus = updated
-        stateLock.unlock()
 
-        if changed {
+        if let updated = updatedIfChanged {
             updateState(.connected(updated))
         }
     }
 
     private func stopHeartbeat() {
-        stateLock.lock()
-        let task = _heartbeatTask
-        _heartbeatTask = nil
-        stateLock.unlock()
+        let task = stateLock.withLock { () -> Task<Void, Never>? in
+            let t = _heartbeatTask
+            _heartbeatTask = nil
+            return t
+        }
         task?.cancel()
     }
 
     private func currentDDD() -> LumixDDDInfo? {
-        stateLock.lock()
-        defer { stateLock.unlock() }
-        return _dddInfo
+        stateLock.withLock { _dddInfo }
     }
 
     private func setUserDisconnected(_ flag: Bool) {
-        stateLock.lock()
-        _isUserDisconnected = flag
-        stateLock.unlock()
+        stateLock.withLock {
+            _isUserDisconnected = flag
+        }
     }
 
     private func isUserDisconnected() -> Bool {
-        stateLock.lock()
-        defer { stateLock.unlock() }
-        return _isUserDisconnected
+        stateLock.withLock { _isUserDisconnected }
     }
 
     private func updateState(_ newState: CameraConnectionState) {
-        stateLock.lock()
-        _state = newState
-        let callback = onStateChange
-        stateLock.unlock()
+        let callback = stateLock.withLock { () -> (@Sendable (CameraConnectionState) -> Void)? in
+            _state = newState
+            return onStateChange
+        }
         callback?(newState)
     }
 }

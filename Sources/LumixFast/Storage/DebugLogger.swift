@@ -48,12 +48,12 @@ public final class DebugLogger: @unchecked Sendable {
 
     public func log(_ level: DebugLogLevel, category: String, _ message: String) {
         let entry = DebugLogEntry(level: level, category: category, message: message)
-        lock.lock()
-        entries.append(entry)
-        if entries.count > maxEntries {
-            entries.removeFirst(entries.count - maxEntries)
+        lock.withLock {
+            entries.append(entry)
+            if entries.count > maxEntries {
+                entries.removeFirst(entries.count - maxEntries)
+            }
         }
-        lock.unlock()
 
         switch level {
         case .debug:
@@ -88,15 +88,13 @@ public final class DebugLogger: @unchecked Sendable {
     }
 
     public func allEntries() -> [DebugLogEntry] {
-        lock.lock()
-        defer { lock.unlock() }
-        return entries
+        lock.withLock { entries }
     }
 
     public func clear() {
-        lock.lock()
-        entries.removeAll()
-        lock.unlock()
+        lock.withLock {
+            entries.removeAll()
+        }
         DispatchQueue.main.async {
             NotificationCenter.default.post(name: Self.didAppendNotification, object: nil)
         }
@@ -104,22 +102,22 @@ public final class DebugLogger: @unchecked Sendable {
 
     public func exportText(minLevel: DebugLogLevel? = nil) -> String {
         let snapshot = allEntries()
-        lock.lock()
-        let f = timeFormatter
-        let lines = snapshot.compactMap { entry -> String? in
-            if let minLevel, !matches(entry.level, minLevel: minLevel) {
-                return nil
+        return lock.withLock {
+            let f = timeFormatter
+            let lines = snapshot.compactMap { entry -> String? in
+                if let minLevel, !matches(entry.level, minLevel: minLevel) {
+                    return nil
+                }
+                return entry.formattedLine(using: f)
             }
-            return entry.formattedLine(using: f)
+            return lines.joined(separator: "\n")
         }
-        lock.unlock()
-        return lines.joined(separator: "\n")
     }
 
     public func formatEntry(_ entry: DebugLogEntry) -> String {
-        lock.lock()
-        defer { lock.unlock() }
-        return entry.formattedLine(using: timeFormatter)
+        lock.withLock {
+            entry.formattedLine(using: timeFormatter)
+        }
     }
 
     private func matches(_ level: DebugLogLevel, minLevel: DebugLogLevel) -> Bool {

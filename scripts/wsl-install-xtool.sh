@@ -77,21 +77,24 @@ elif [ "${SWIFT_INSTALL_MODE}" = "system" ]; then
     fi
     SWIFT_TARBALL="swift-${SWIFT_FULL_VERSION}-RELEASE-${UBUNTU_TAG}.tar.gz"
     SWIFT_URL="https://download.swift.org/swift-${SWIFT_FULL_VERSION}-release/${UBUNTU_DIR}/swift-${SWIFT_FULL_VERSION}-RELEASE/${SWIFT_TARBALL}"
-    TMP_SWIFT="$(mktemp -d)"
-    trap 'rm -rf "${TMP_SWIFT}"' EXIT
-    echo "Downloading ${SWIFT_URL} (~1 GB)..."
-    curl -fL "${SWIFT_URL}" -o "${TMP_SWIFT}/${SWIFT_TARBALL}"
+    SWIFT_CACHE="/tmp/${SWIFT_TARBALL}"
+    echo "Downloading ${SWIFT_URL} (~1 GB, resumable)..."
+    curl -fL --retry 5 --retry-delay 3 -C - "${SWIFT_URL}" -o "${SWIFT_CACHE}"
+    echo "Extracting Swift ${SWIFT_FULL_VERSION} to /opt/swift/${SWIFT_FULL_VERSION}..."
+    ${SUDO} rm -rf "/opt/swift/${SWIFT_FULL_VERSION}"
     ${SUDO} mkdir -p "/opt/swift/${SWIFT_FULL_VERSION}"
-    ${SUDO} tar -xzf "${TMP_SWIFT}/${SWIFT_TARBALL}" --strip-components=1 -C "/opt/swift/${SWIFT_FULL_VERSION}"
+    ${SUDO} tar -xzf "${SWIFT_CACHE}" --strip-components=1 -C "/opt/swift/${SWIFT_FULL_VERSION}"
     ${SUDO} ln -sfn "/opt/swift/${SWIFT_FULL_VERSION}" /opt/swift/current
-    rm -rf "${TMP_SWIFT}"
-    trap - EXIT
+    rm -f "${SWIFT_CACHE}"
 
     ${SUDO} tee /etc/profile.d/swift.sh >/dev/null <<'EOF'
 export PATH="/opt/swift/current/usr/bin:${PATH}"
 EOF
     if ! grep -q '/opt/swift/current/usr/bin' /etc/bash.bashrc 2>/dev/null; then
         echo 'export PATH="/opt/swift/current/usr/bin:${PATH}"' | ${SUDO} tee -a /etc/bash.bashrc >/dev/null
+    fi
+    if [ -f /etc/environment ] && ! grep -q '/opt/swift/current/usr/bin' /etc/environment 2>/dev/null; then
+        ${SUDO} sed -i 's|^PATH="\(.*\)"|PATH="/opt/swift/current/usr/bin:\1"|' /etc/environment || true
     fi
     export PATH="/opt/swift/current/usr/bin:${PATH}"
 else
@@ -130,7 +133,7 @@ TMP_XTOOL="$(mktemp -d)"
 trap 'rm -rf "${TMP_XTOOL}"' EXIT
 XTOOL_URL="https://github.com/xtool-org/xtool/releases/latest/download/xtool-${ARCH}.AppImage"
 echo "Downloading ${XTOOL_URL}..."
-curl -fL "${XTOOL_URL}" -o "${TMP_XTOOL}/xtool.AppImage"
+curl -fL --retry 5 --retry-delay 3 "${XTOOL_URL}" -o "${TMP_XTOOL}/xtool.AppImage"
 chmod +x "${TMP_XTOOL}/xtool.AppImage"
 
 echo "Extracting xtool AppImage (FUSE-free mode for WSL2 reliability)..."
@@ -138,6 +141,7 @@ echo "Extracting xtool AppImage (FUSE-free mode for WSL2 reliability)..."
 
 ${SUDO} rm -rf /opt/xtool
 ${SUDO} mv "${TMP_XTOOL}/squashfs-root" /opt/xtool
+${SUDO} chmod -R a+rX /opt/xtool
 ${SUDO} ln -sf /opt/xtool/AppRun /usr/local/bin/xtool
 rm -rf "${TMP_XTOOL}"
 trap - EXIT

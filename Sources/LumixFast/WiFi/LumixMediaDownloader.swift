@@ -159,9 +159,9 @@ public final class LumixMediaDownloader: NSObject, @unchecked Sendable {
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 active.continuation = continuation
-                taskLock.lock()
-                activeDownloads[task.taskIdentifier] = active
-                taskLock.unlock()
+                taskLock.withLock {
+                    activeDownloads[task.taskIdentifier] = active
+                }
                 task.resume()
             }
         } onCancel: {
@@ -187,10 +187,7 @@ extension LumixMediaDownloader: URLSessionDownloadDelegate {
         totalBytesWritten: Int64,
         totalBytesExpectedToWrite: Int64
     ) {
-        taskLock.lock()
-        let active = activeDownloads[downloadTask.taskIdentifier]
-        taskLock.unlock()
-        guard let active else { return }
+        guard let active = taskLock.withLock({ activeDownloads[downloadTask.taskIdentifier] }) else { return }
 
         let delta = max(0, totalBytesWritten - active.lastWrittenBytes)
         active.lastWrittenBytes = totalBytesWritten
@@ -204,10 +201,7 @@ extension LumixMediaDownloader: URLSessionDownloadDelegate {
         downloadTask: URLSessionDownloadTask,
         didFinishDownloadingTo location: URL
     ) {
-        taskLock.lock()
-        let active = activeDownloads[downloadTask.taskIdentifier]
-        taskLock.unlock()
-        guard let active else { return }
+        guard let active = taskLock.withLock({ activeDownloads[downloadTask.taskIdentifier] }) else { return }
 
         if let http = downloadTask.response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
             finishTask(id: downloadTask.taskIdentifier, result: .failure(
@@ -234,10 +228,7 @@ extension LumixMediaDownloader: URLSessionDownloadDelegate {
         task: URLSessionTask,
         didCompleteWithError error: Error?
     ) {
-        taskLock.lock()
-        let active = activeDownloads[task.taskIdentifier]
-        taskLock.unlock()
-        guard let active else { return }
+        guard let active = taskLock.withLock({ activeDownloads[task.taskIdentifier] }) else { return }
 
         if active.movedSuccessfully {
             return
@@ -258,9 +249,9 @@ extension LumixMediaDownloader: URLSessionDownloadDelegate {
     }
 
     private func finishTask(id: Int, result: Result<URL, Error>) {
-        taskLock.lock()
-        let active = activeDownloads.removeValue(forKey: id)
-        taskLock.unlock()
+        let active = taskLock.withLock {
+            activeDownloads.removeValue(forKey: id)
+        }
 
         guard let continuation = active?.continuation else { return }
         active?.continuation = nil

@@ -23,9 +23,7 @@ public final class ExternalVolumePhotoSource: CameraPhotoSource, @unchecked Send
 
     public var currentState: CameraConnectionState {
         get async {
-            lock.lock()
-            defer { lock.unlock() }
-            return _state
+            lock.withLock { _state }
         }
     }
 
@@ -41,10 +39,10 @@ public final class ExternalVolumePhotoSource: CameraPhotoSource, @unchecked Send
         releaseCurrentScope()
 
         let started = url.startAccessingSecurityScopedResource()
-        lock.lock()
-        _rootURL = url
-        _hasSecurityScope = started
-        lock.unlock()
+        lock.withLock {
+            _rootURL = url
+            _hasSecurityScope = started
+        }
 
         DebugLogger.shared.info("USBStorage", "已挂载外置目录: \(url.lastPathComponent) (securityScope=\(started))")
         updateState(.connecting(detail: "正在扫描 \(url.lastPathComponent)..."))
@@ -76,9 +74,9 @@ public final class ExternalVolumePhotoSource: CameraPhotoSource, @unchecked Send
 
     public func disconnect() async {
         releaseCurrentScope()
-        lock.lock()
-        _items = []
-        lock.unlock()
+        lock.withLock {
+            _items = []
+        }
         updateState(.disconnected(reason: "已卸载外置存储目录"))
     }
 
@@ -95,9 +93,9 @@ public final class ExternalVolumePhotoSource: CameraPhotoSource, @unchecked Send
             try Self.scanFolder(rootURL: rootURL)
         }.value
 
-        lock.lock()
-        _items = items
-        lock.unlock()
+        lock.withLock {
+            _items = items
+        }
 
         DebugLogger.shared.info("USBStorage", "外置目录扫描完成: 共 \(items.count) 项")
         onItemsUpdated?(items)
@@ -354,18 +352,17 @@ public final class ExternalVolumePhotoSource: CameraPhotoSource, @unchecked Send
     }
 
     private func currentRootURL() -> URL? {
-        lock.lock()
-        defer { lock.unlock() }
-        return _rootURL
+        lock.withLock { _rootURL }
     }
 
     private func releaseCurrentScope() {
-        lock.lock()
-        let url = _rootURL
-        let hadScope = _hasSecurityScope
-        _rootURL = nil
-        _hasSecurityScope = false
-        lock.unlock()
+        let (url, hadScope): (URL?, Bool) = lock.withLock {
+            let u = _rootURL
+            let s = _hasSecurityScope
+            _rootURL = nil
+            _hasSecurityScope = false
+            return (u, s)
+        }
 
         if hadScope, let url {
             url.stopAccessingSecurityScopedResource()
@@ -373,10 +370,10 @@ public final class ExternalVolumePhotoSource: CameraPhotoSource, @unchecked Send
     }
 
     private func updateState(_ newState: CameraConnectionState) {
-        lock.lock()
-        _state = newState
-        let callback = onStateChange
-        lock.unlock()
+        let callback = lock.withLock { () -> (@Sendable (CameraConnectionState) -> Void)? in
+            _state = newState
+            return onStateChange
+        }
         callback?(newState)
     }
 }

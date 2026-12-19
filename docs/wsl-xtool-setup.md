@@ -13,12 +13,13 @@
 | 操作系统 | Windows 11 Build 26300 (`AMD64` / `x86_64`) | 支持 WSL2 与 `usbipd-win` x64 |
 | WSL2 | WSL `3.0.5.0`，内核 `6.18.58.1-1`，默认版本 `2` | WSL2 底座已就绪 |
 | WSL2 发行版 | **`Ubuntu-24.04` (Ubuntu 24.04.5 LTS) 已自动安装并设为默认** | 已预配置 `/etc/wsl.conf` (`systemd=true`)，首次启动按提示创建 Linux 用户即可 |
-| 磁盘空间 | `C:` ~97.5 GB 可用，`E:` ~164.5 GB 可用 | 建议为 Ubuntu + Swift + `Xcode.xip` 解压预留 25–30 GB |
+| Linux Swift | **✅ 已安装 `Swift 6.4.4 (swift-6.4.4-RELEASE)`** | 系统级安装在 `/opt/swift/6.4.4`（所有用户全局可用） |
+| `xtool` | **✅ 已安装 `xtool 1.25.1`（FUSE-free 解压版）** | 系统级安装在 `/opt/xtool` → `/usr/local/bin/xtool`（已验证非 root 用户可执行） |
+| USB 通信工具 | **✅ 已安装 `usbmuxd 1.1.1`、`idevice_id`、`ideviceinfo`、`rsync`** | 位于 `/usr/sbin/usbmuxd`、`/usr/bin/idevice_id` |
+| 磁盘空间 | `C:` ~97.5 GB 可用，`E:` ~164.5 GB 可用 | 建议为 `Xcode.xip` 解压预留 25–30 GB |
 | Apple USB 服务 | `Apple Mobile Device Service` 运行中（`127.0.0.1:27015`） | Windows 侧已自带 iPhone 驱动，备选方案 B 可直接端口转发 |
-| `winget` | 已安装 | 可直接安装 `dorssel.usbipd-win`（最新 `v5.3.0`） |
-| `xtool` | `xtool-org/xtool` 最新版（当前 `v1.25.1`） | 跨平台无 Xcode iOS 构建/签名/装机工具 |
-| Linux Swift | **Swift 6.4**（通过 `swiftly` 管理） | `xtool` v1.25.1 在 Linux 下要求 Swift 6.4+ |
-| Xcode SDK | **Xcode 27.1 `.xip`**（或最新正式版 `.xip`） | 需人工登录 Apple 开发者官网下载，由 `xtool setup` 提取 iOS SDK |
+| `usbipd-win` | ⏳ 待用户管理员权限安装（`winget` 可用，最新 `v5.3.0`） | 需 UAC 提权，运行 `.\scripts\windows-setup-usbipd.ps1` |
+| Xcode SDK | ⏳ 待用户下载 **Xcode 27.1+ `.xip`** 并执行 `xtool setup` | 需浏览器登录 Apple ID 下载，再交由 `xtool setup` 提取 `darwin` SDK |
 
 ### 配套辅助脚本（位于 `scripts/`）
 
