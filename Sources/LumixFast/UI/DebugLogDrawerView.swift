@@ -121,7 +121,7 @@ public final class DebugLogDrawerView: UIView {
         textView.isHidden = !expanded
         updateHeaderTitle()
 
-        let changes = {
+        let changes: () -> Void = {
             self.superview?.layoutIfNeeded()
         }
         if animated {
