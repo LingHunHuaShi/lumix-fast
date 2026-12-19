@@ -339,24 +339,61 @@ public struct TransferProgressSnapshot: Sendable {
     }
 }
 
+/// Two-tier thumbnail & preview resolution policy:
+/// - Tier 1 (`listMaxPixelSize = 240`): Smallest crisp size strictly for the 3-column gallery grid.
+///   On Wi-Fi this maps to S5M2's native `DT*.JPG` (`CAM_TN`, 160x120, ~5-15 KB).
+///   On USB this hits the embedded EXIF thumbnail directly without decoding full multi-megapixel files.
+/// - Tier 2 (`previewMaxPixelSize = 1440`): Larger screen-fit preview strictly for full-screen preview.
+///   On Wi-Fi this maps to S5M2's native `DL*.JPG` (`CAM_LRGTN`, ~1600x1066, ~80-150 KB).
+///   Full-resolution originals (`DO*.JPG` / `DO*.RW2`) are ONLY fetched when the user taps Import.
+public enum ThumbnailTier {
+    public static let listMaxPixelSize: Int = 240
+    public static let previewMaxPixelSize: Int = 1440
+}
+
+/// Non-blocking catalog loading status reported by a `CameraPhotoSource` while fetching the initial
+/// batch or streaming remaining older pages in the background.
+public struct CatalogLoadingProgress: Sendable, Equatable {
+    public let isLoading: Bool
+    public let loadedCount: Int
+    public let totalCount: Int?
+    public let message: String?
+
+    public init(isLoading: Bool, loadedCount: Int = 0, totalCount: Int? = nil, message: String? = nil) {
+        self.isLoading = isLoading
+        self.loadedCount = loadedCount
+        self.totalCount = totalCount
+        self.message = message
+    }
+
+    public static let idle = CatalogLoadingProgress(isLoading: false, loadedCount: 0, totalCount: nil, message: nil)
+}
+
 /// Unified abstraction over Wi-Fi 5GHz, USB PTP (ImageCaptureCore), and USB External Storage.
 public protocol CameraPhotoSource: AnyObject, Sendable {
     var linkType: CameraLinkType { get }
     var currentState: CameraConnectionState { get async }
     var onStateChange: (@Sendable (CameraConnectionState) -> Void)? { get set }
     var onItemsUpdated: (@Sendable ([CameraPhotoItem]) -> Void)? { get set }
+    var onLoadingProgress: (@Sendable (CatalogLoadingProgress) -> Void)? { get set }
 
     func connect() async throws
     func disconnect() async
     func refreshPhotoList() async throws -> [CameraPhotoItem]
     func switchSDSlot(_ slot: SDSlot) async throws
-    func loadThumbnailData(for item: CameraPhotoItem) async throws -> Data
+    func loadThumbnailData(for item: CameraPhotoItem, highPriority: Bool) async throws -> Data
     func loadPreviewData(for item: CameraPhotoItem) async throws -> Data
     func downloadOriginalFiles(
         for item: CameraPhotoItem,
         preference: ImportFormatPreference,
         onBytesProgress: (@Sendable (Int64) -> Void)?
     ) async throws -> DownloadedPhotoFiles
+}
+
+public extension CameraPhotoSource {
+    func loadThumbnailData(for item: CameraPhotoItem) async throws -> Data {
+        try await loadThumbnailData(for: item, highPriority: true)
+    }
 }
 
 public enum CameraSourceError: LocalizedError, Sendable {

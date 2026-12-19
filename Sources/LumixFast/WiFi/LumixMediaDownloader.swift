@@ -65,7 +65,7 @@ public actor AsyncSemaphore {
 /// - Bounds original JPG/RW2 downloads to 2 concurrent streaming `downloadTask`s written directly to temp files
 ///   (zero peak memory bloat for 30MB RW2 files), with automatic retry and live byte progress callbacks.
 public final class LumixMediaDownloader: NSObject, @unchecked Sendable {
-    private let thumbSemaphore = AsyncSemaphore(value: 6)
+    private let thumbSemaphore = AsyncSemaphore(value: 4)
     private let originalSemaphore = AsyncSemaphore(value: 2)
     private var session: URLSession!
 
@@ -95,7 +95,7 @@ public final class LumixMediaDownloader: NSObject, @unchecked Sendable {
         super.init()
 
         let config = URLSessionConfiguration.ephemeral
-        config.httpMaximumConnectionsPerHost = 8
+        config.httpMaximumConnectionsPerHost = 6
         config.httpShouldUsePipelining = true
         config.timeoutIntervalForRequest = 15
         config.timeoutIntervalForResource = 300
@@ -105,7 +105,7 @@ public final class LumixMediaDownloader: NSObject, @unchecked Sendable {
 
         let queue = OperationQueue()
         queue.name = "com.lumixfast.media.downloader"
-        queue.maxConcurrentOperationCount = 8
+        queue.maxConcurrentOperationCount = 6
 
         self.session = URLSession(configuration: config, delegate: self, delegateQueue: queue)
     }

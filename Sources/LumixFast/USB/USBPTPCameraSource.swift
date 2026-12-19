@@ -17,9 +17,10 @@ public final class USBPTPCameraSource: NSObject, CameraPhotoSource, @unchecked S
 
     public var onStateChange: (@Sendable (CameraConnectionState) -> Void)?
     public var onItemsUpdated: (@Sendable ([CameraPhotoItem]) -> Void)?
+    public var onLoadingProgress: (@Sendable (CatalogLoadingProgress) -> Void)?
 
     private let lock = NSLock()
-    private let thumbSemaphore = AsyncSemaphore(value: 6)
+    private let thumbSemaphore = AsyncSemaphore(value: 4)
 
     private var _state: CameraConnectionState = .disconnected(reason: "插上 USB-C 读卡器或 PC(Storage) 模式的 S5M2 后点击扫描")
     private var browser: ICDeviceBrowser?
@@ -135,6 +136,7 @@ public final class USBPTPCameraSource: NSObject, CameraPhotoSource, @unchecked S
             try? await dev.requestCloseSession()
         }
         br?.stop()
+        onLoadingProgress?(.idle)
         updateState(.disconnected(reason: "已断开 USB 自动连接"))
     }
 
@@ -205,8 +207,8 @@ public final class USBPTPCameraSource: NSObject, CameraPhotoSource, @unchecked S
         }
     }
 
-    public func loadThumbnailData(for item: CameraPhotoItem) async throws -> Data {
-        try await thumbSemaphore.acquire()
+    public func loadThumbnailData(for item: CameraPhotoItem, highPriority: Bool) async throws -> Data {
+        try await thumbSemaphore.acquire(highPriority: highPriority)
         defer {
             Task { await thumbSemaphore.release() }
         }
@@ -215,8 +217,9 @@ public final class USBPTPCameraSource: NSObject, CameraPhotoSource, @unchecked S
             throw CameraSourceError.resourceUnavailable(item.primaryFilename)
         }
 
+        // Tier 1 (List Grid): 240px hits embedded EXIF thumbnail directly without decoding full JPG/RAW
         let options: [ICCameraItemThumbnailOption: Any] = [
-            .imageSourceThumbnailMaxPixelSize: 400,
+            .imageSourceThumbnailMaxPixelSize: ThumbnailTier.listMaxPixelSize,
             .imageSourceShouldCache: false
         ]
         return try await withCheckedThrowingContinuation { continuation in
@@ -233,8 +236,8 @@ public final class USBPTPCameraSource: NSObject, CameraPhotoSource, @unchecked S
     }
 
     public func loadPreviewData(for item: CameraPhotoItem) async throws -> Data {
-        // NEVER transfer the full-size original JPG/RW2 over USB during preview!
-        // Request a fast screen-sized preview thumbnail (~1280px) directly via ImageCaptureCore.
+        // Tier 2 (Full-Screen Preview): 1440px screen-fit preview directly via ImageCaptureCore;
+        // NEVER transfer full-size original JPG/RW2 over USB during preview!
         try await thumbSemaphore.acquire(highPriority: true)
         defer {
             Task { await thumbSemaphore.release() }
@@ -245,7 +248,7 @@ public final class USBPTPCameraSource: NSObject, CameraPhotoSource, @unchecked S
         }
 
         let options: [ICCameraItemThumbnailOption: Any] = [
-            .imageSourceThumbnailMaxPixelSize: 1280,
+            .imageSourceThumbnailMaxPixelSize: ThumbnailTier.previewMaxPixelSize,
             .imageSourceShouldCache: false
         ]
         return try await withCheckedThrowingContinuation { continuation in
@@ -724,6 +727,9 @@ extension USBPTPCameraSource: ICDeviceBrowserDelegate, ICCameraDeviceDelegate {
 
         if shouldEmit {
             let built = rebuildPhotoItems()
+            onLoadingProgress?(
+                CatalogLoadingProgress(isLoading: true, loadedCount: built.count, totalCount: nil, message: nil)
+            )
             onItemsUpdated?(built)
         }
     }
@@ -778,6 +784,7 @@ extension USBPTPCameraSource: ICDeviceBrowserDelegate, ICCameraDeviceDelegate {
 
         pendingConn?.resume()
         onItemsUpdated?(built)
+        onLoadingProgress?(.idle)
         pendingCat?.resume(returning: built)
     }
 

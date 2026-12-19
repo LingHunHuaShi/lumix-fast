@@ -9,6 +9,7 @@ public final class WiFiCameraSource: CameraPhotoSource, @unchecked Sendable {
 
     public var onStateChange: (@Sendable (CameraConnectionState) -> Void)?
     public var onItemsUpdated: (@Sendable ([CameraPhotoItem]) -> Void)?
+    public var onLoadingProgress: (@Sendable (CatalogLoadingProgress) -> Void)?
 
     private let commandActor = LumixCommandActor()
     private let downloader = LumixMediaDownloader()
@@ -141,6 +142,7 @@ public final class WiFiCameraSource: CameraPhotoSource, @unchecked Sendable {
             _dddInfo = nil
             _latestDeviceStatus = nil
         }
+        onLoadingProgress?(.idle)
         updateState(.disconnected(reason: "已断开 Wi-Fi 连接"))
         DebugLogger.shared.info("WiFi", "已主动断开连接")
     }
@@ -161,6 +163,15 @@ public final class WiFiCameraSource: CameraPhotoSource, @unchecked Sendable {
         } else {
             knownTotal = stateLock.withLock { _latestDeviceStatus?.totalContentCount ?? 0 }
         }
+
+        onLoadingProgress?(
+            CatalogLoadingProgress(
+                isLoading: true,
+                loadedCount: 0,
+                totalCount: knownTotal > 0 ? knownTotal : nil,
+                message: "正在拉取最新 50 张照片..."
+            )
+        )
 
         // FAST FIRST SCREEN: Fetch the NEWEST 50 photos FIRST so the gallery appears in ~0.2s,
         // then stream remaining older pages backwards in the background!
@@ -217,6 +228,14 @@ public final class WiFiCameraSource: CameraPhotoSource, @unchecked Sendable {
         let hasEarlierPages = (initialStart > 0)
         let hasLaterPages = (initialStart + firstPage.numberReturned < totalMatches && firstPage.numberReturned > 0)
         if hasEarlierPages || hasLaterPages {
+            onLoadingProgress?(
+                CatalogLoadingProgress(
+                    isLoading: true,
+                    loadedCount: initialSorted.count,
+                    totalCount: totalMatches,
+                    message: nil
+                )
+            )
             let cdsURL = ddd.cdsControlURL
             let seedItems = collected
             let seedIDs = seenIDs
@@ -235,6 +254,8 @@ public final class WiFiCameraSource: CameraPhotoSource, @unchecked Sendable {
             stateLock.withLock {
                 _catalogStreamTask = streamTask
             }
+        } else {
+            onLoadingProgress?(.idle)
         }
 
         return initialSorted
@@ -272,6 +293,10 @@ public final class WiFiCameraSource: CameraPhotoSource, @unchecked Sendable {
         var childContainers: [LumixBrowseContainer] = []
         var pagesSinceEmit = 0
 
+        // Give the first screen's visible DT*.JPG thumbnails a 400ms head start on the camera's SD bus
+        // before starting background SOAP pagination so visible thumbnails pop in immediately!
+        try? await Task.sleep(nanoseconds: 400_000_000)
+
         // 1. Any newer tail beyond initialStart + initialReturned (if total grew)
         var tailStart = initialStart + initialReturned
         while tailStart < totalMatches && !Task.isCancelled {
@@ -308,10 +333,24 @@ public final class WiFiCameraSource: CameraPhotoSource, @unchecked Sendable {
             cursorEnd = start
             pagesSinceEmit += 1
 
-            // Batch UI updates every 2 pages (~100 items) to avoid churn while scrolling
+            onLoadingProgress?(
+                CatalogLoadingProgress(
+                    isLoading: true,
+                    loadedCount: collected.count,
+                    totalCount: max(totalMatches, collected.count),
+                    message: nil
+                )
+            )
+
+            // Emit progressively so older pages appear smoothly while keeping top 50 interactive
             if pagesSinceEmit >= 2 || cursorEnd == 0 {
                 pagesSinceEmit = 0
                 onItemsUpdated?(sortNewestFirst(collected))
+            }
+
+            // Brief 120ms breather so camera's single SD controller never starves :50001 thumbnails
+            if cursorEnd > 0 {
+                try? await Task.sleep(nanoseconds: 120_000_000)
             }
         }
 
@@ -328,6 +367,7 @@ public final class WiFiCameraSource: CameraPhotoSource, @unchecked Sendable {
             let finalSorted = sortNewestFirst(collected)
             DebugLogger.shared.info("WiFi", "后台完整目录加载完毕，共 \(finalSorted.count) 项")
             onItemsUpdated?(finalSorted)
+            onLoadingProgress?(.idle)
         }
     }
 
@@ -402,20 +442,20 @@ public final class WiFiCameraSource: CameraPhotoSource, @unchecked Sendable {
 
     // MARK: - Media Fetch & Streaming Download
 
-    public func loadThumbnailData(for item: CameraPhotoItem) async throws -> Data {
-        // Strictly use lightweight thumbnail (DT*.JPG ~5-15KB) or preview (DL*.JPG);
+    public func loadThumbnailData(for item: CameraPhotoItem, highPriority: Bool) async throws -> Data {
+        // Tier 1 (List Grid): strictly smallest thumbnail DT*.JPG (CAM_TN, 160x120, ~5-15 KB);
         // NEVER download full-size original DO*.JPG / DO*.RW2 for grid cells!
         if let url = item.thumbnailResource?.url ?? item.previewResource?.url {
-            return try await downloader.fetchSmallMediaData(url: url, highPriority: true)
+            return try await downloader.fetchSmallMediaData(url: url, highPriority: highPriority)
         }
         if let url = item.jpgResource?.url {
-            return try await downloader.fetchSmallMediaData(url: url, convertHeader: "SmallSize", highPriority: true)
+            return try await downloader.fetchSmallMediaData(url: url, convertHeader: "SmallSize", highPriority: highPriority)
         }
         throw CameraSourceError.resourceUnavailable(item.primaryFilename)
     }
 
     public func loadPreviewData(for item: CameraPhotoItem) async throws -> Data {
-        // Strictly use camera-generated screen preview (DL*.JPG ~80-120KB) or thumbnail (DT*.JPG);
+        // Tier 2 (Full-Screen Preview): camera-generated DL*.JPG (CAM_LRGTN, ~1600x1066, ~80-150 KB);
         // NEVER pull multi-megabyte full-size original DO*.JPG / DO*.RW2 during preview!
         if let url = item.previewResource?.url ?? item.thumbnailResource?.url {
             return try await downloader.fetchSmallMediaData(url: url, highPriority: true)

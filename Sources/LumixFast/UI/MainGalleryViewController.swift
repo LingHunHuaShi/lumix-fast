@@ -34,6 +34,7 @@ public final class MainGalleryViewController: UIViewController {
     private var isSelectionMode = false
     private var isTransferring = false
     private var latestState: CameraConnectionState = .disconnected(reason: nil)
+    private var catalogLoading: CatalogLoadingProgress = .idle
 
     private var prefetchTasks: [String: Task<Void, Never>] = [:]
     private let haptic = UISelectionFeedbackGenerator()
@@ -107,6 +108,14 @@ public final class MainGalleryViewController: UIViewController {
         return s
     }()
 
+    private let catalogSpinner: UIActivityIndicatorView = {
+        let ai = UIActivityIndicatorView(style: .medium)
+        ai.transform = CGAffineTransform(scaleX: 0.72, y: 0.72)
+        ai.hidesWhenStopped = true
+        ai.isHidden = true
+        return ai
+    }()
+
     private let countLabel: UILabel = {
         let l = UILabel()
         l.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
@@ -145,6 +154,14 @@ public final class MainGalleryViewController: UIViewController {
         let v = UIView()
         v.translatesAutoresizingMaskIntoConstraints = false
         return v
+    }()
+
+    private let emptyLoadingSpinner: UIActivityIndicatorView = {
+        let ai = UIActivityIndicatorView(style: .large)
+        ai.hidesWhenStopped = true
+        ai.isHidden = true
+        ai.translatesAutoresizingMaskIntoConstraints = false
+        return ai
     }()
 
     private let emptyIconView: UIImageView = {
@@ -337,13 +354,14 @@ public final class MainGalleryViewController: UIViewController {
 
         let spacer = UIView()
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        quickActionStack.addArrangedSubview(catalogSpinner)
         quickActionStack.addArrangedSubview(countLabel)
         quickActionStack.addArrangedSubview(spacer)
         quickActionStack.addArrangedSubview(selectUnimportedButton)
         quickActionStack.addArrangedSubview(selectAllButton)
         quickActionStack.addArrangedSubview(clearSelectionButton)
 
-        let emptyStack = UIStackView(arrangedSubviews: [emptyIconView, emptyTitleLabel, emptySubtitleLabel, emptyCTAButton])
+        let emptyStack = UIStackView(arrangedSubviews: [emptyLoadingSpinner, emptyIconView, emptyTitleLabel, emptySubtitleLabel, emptyCTAButton])
         emptyStack.axis = .vertical
         emptyStack.alignment = .center
         emptyStack.spacing = 12
@@ -454,6 +472,12 @@ public final class MainGalleryViewController: UIViewController {
                     self.updateItems(items)
                 }
             }
+            source.onLoadingProgress = { [weak self] progress in
+                Task { @MainActor [weak self] in
+                    guard let self, self.activeLink == link else { return }
+                    self.updateCatalogLoading(progress)
+                }
+            }
         }
         renderConnectionState(.disconnected(reason: "点击“连接”加入 S5M2 5GHz 热点 (\(wifiSource.configuredHost))"))
     }
@@ -475,6 +499,7 @@ public final class MainGalleryViewController: UIViewController {
         activeLink = next
         selectedIDs.removeAll()
         isSelectionMode = false
+        catalogLoading = .idle
         updateNavRightButtons()
         allItems = []
         applyFilterAndReload()
@@ -508,15 +533,18 @@ public final class MainGalleryViewController: UIViewController {
         Task {
             connectButton.isEnabled = false
             emptyCTAButton.isEnabled = false
+            updateCatalogLoading(
+                CatalogLoadingProgress(isLoading: true, loadedCount: 0, totalCount: nil, message: "正在连接并读取相机照片...")
+            )
             defer {
                 connectButton.isEnabled = true
                 emptyCTAButton.isEnabled = true
             }
             do {
                 try await activeSource.connect()
-                let items = try await activeSource.refreshPhotoList()
-                updateItems(items)
+                _ = try await activeSource.refreshPhotoList()
             } catch {
+                updateCatalogLoading(.idle)
                 DebugLogger.shared.error("UI", "连接流程失败: \(error.localizedDescription)")
                 showToast(error.localizedDescription)
             }
@@ -531,13 +559,16 @@ public final class MainGalleryViewController: UIViewController {
 
         Task {
             defer { sdSlotControl.isEnabled = true }
+            updateCatalogLoading(
+                CatalogLoadingProgress(isLoading: true, loadedCount: 0, totalCount: nil, message: "正在切换到 \(slot.displayName)...")
+            )
             do {
                 try await source.switchSDSlot(slot)
                 selectedIDs.removeAll()
-                let items = try await source.refreshPhotoList()
-                updateItems(items)
+                _ = try await source.refreshPhotoList()
                 showToast("已切换到 \(slot.displayName)")
             } catch {
+                updateCatalogLoading(.idle)
                 showToast("切卡槽失败: \(error.localizedDescription)")
             }
         }
@@ -597,9 +628,9 @@ public final class MainGalleryViewController: UIViewController {
         }
         Task {
             do {
-                let items = try await activeSource.refreshPhotoList()
-                updateItems(items)
+                _ = try await activeSource.refreshPhotoList()
             } catch {
+                updateCatalogLoading(.idle)
                 showToast("刷新失败: \(error.localizedDescription)")
             }
         }
@@ -610,9 +641,9 @@ public final class MainGalleryViewController: UIViewController {
             defer { refreshControl.endRefreshing() }
             guard latestState.isConnected else { return }
             do {
-                let items = try await activeSource.refreshPhotoList()
-                updateItems(items)
+                _ = try await activeSource.refreshPhotoList()
             } catch {
+                updateCatalogLoading(.idle)
                 showToast("刷新失败: \(error.localizedDescription)")
             }
         }
@@ -766,6 +797,35 @@ public final class MainGalleryViewController: UIViewController {
         applyFilterAndReload()
     }
 
+    private func updateCatalogLoading(_ progress: CatalogLoadingProgress) {
+        catalogLoading = progress
+        renderCountAndLoadingIndicator()
+        if filteredItems.isEmpty {
+            updateEmptyStateCopy()
+        }
+    }
+
+    private func renderCountAndLoadingIndicator() {
+        let unimportedCount = filteredItems.filter { !importedKeys.contains($0.dedupKey) }.count
+        if catalogLoading.isLoading {
+            catalogSpinner.isHidden = false
+            catalogSpinner.startAnimating()
+            if filteredItems.isEmpty {
+                countLabel.text = catalogLoading.message ?? "正在加载照片..."
+            } else if let total = catalogLoading.totalCount, total > 0 {
+                countLabel.text = "加载中 \(allItems.count)/\(total) · 未传 \(unimportedCount)"
+            } else {
+                countLabel.text = "加载中 \(allItems.count) 张 · 未传 \(unimportedCount)"
+            }
+            countLabel.textColor = .systemBlue
+        } else {
+            catalogSpinner.stopAnimating()
+            catalogSpinner.isHidden = true
+            countLabel.text = "共 \(filteredItems.count) 张 · 未传 \(unimportedCount)"
+            countLabel.textColor = .secondaryLabel
+        }
+    }
+
     private func applyFilterAndReload() {
         filteredItems = allItems.filter { item in
             switch activeFilter {
@@ -782,8 +842,7 @@ public final class MainGalleryViewController: UIViewController {
             }
         }
 
-        let unimportedCount = filteredItems.filter { !importedKeys.contains($0.dedupKey) }.count
-        countLabel.text = "共 \(filteredItems.count) 张 · 未传 \(unimportedCount)"
+        renderCountAndLoadingIndicator()
         emptyStateView.isHidden = !filteredItems.isEmpty
         if filteredItems.isEmpty {
             updateEmptyStateCopy()
@@ -797,6 +856,25 @@ public final class MainGalleryViewController: UIViewController {
     }
 
     private func updateEmptyStateCopy() {
+        if catalogLoading.isLoading {
+            emptyIconView.isHidden = true
+            emptyLoadingSpinner.isHidden = false
+            emptyLoadingSpinner.startAnimating()
+            emptyTitleLabel.text = catalogLoading.message ?? "正在拉取相机照片..."
+            if let total = catalogLoading.totalCount, total > 0 {
+                emptySubtitleLabel.text = "共检测到 \(total) 张照片，正在优先加载最新 50 张，请稍候..."
+            } else {
+                emptySubtitleLabel.text = latestState.statusSummary
+            }
+            emptyCTAButton.isHidden = true
+            return
+        }
+
+        emptyLoadingSpinner.stopAnimating()
+        emptyLoadingSpinner.isHidden = true
+        emptyIconView.isHidden = false
+        emptyCTAButton.isHidden = false
+
         var ctaCfg = emptyCTAButton.configuration
         switch activeLink {
         case .wifi:
@@ -985,18 +1063,21 @@ extension MainGalleryViewController: UICollectionViewDelegate, UICollectionViewD
 
     public func collectionView(_ collectionView: UICollectionView, prefetchItemsAt indexPaths: [IndexPath]) {
         let source = activeSource
-        // Limit prefetch window to avoid starving visible cells over Wi-Fi
-        for ip in indexPaths.prefix(9) where ip.item < filteredItems.count {
+        // Keep prefetch strictly low-priority (max 4 ahead) so visible on-screen cells ALWAYS load first!
+        for ip in indexPaths.prefix(4) where ip.item < filteredItems.count {
             let item = filteredItems[ip.item]
             let cacheKey = "\(item.linkType.shortLabel)-tn-\(item.dedupKey)"
             if ImageThumbnailCache.shared.memoryImage(forKey: cacheKey) != nil { continue }
             if prefetchTasks[item.id] != nil { continue }
 
-            let task = Task(priority: .utility) { [weak self] in
-                if let data = try? await source.loadThumbnailData(for: item),
+            let task = Task(priority: .background) { [weak self] in
+                if let data = try? await source.loadThumbnailData(for: item, highPriority: false),
                    !Task.isCancelled {
                     await Task.detached(priority: .utility) {
-                        if let img = ImageThumbnailCache.decodeImage(from: data, maxPixelSize: 360) {
+                        if let img = ImageThumbnailCache.decodeImage(
+                            from: data,
+                            maxPixelSize: ThumbnailTier.listMaxPixelSize
+                        ) {
                             ImageThumbnailCache.shared.store(image: img, forKey: cacheKey)
                         }
                     }.value

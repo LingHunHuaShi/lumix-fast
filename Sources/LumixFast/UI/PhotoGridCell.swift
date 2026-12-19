@@ -177,12 +177,15 @@ public final class PhotoGridCell: UICollectionViewCell {
 
         let targetID = item.id
         loadTask = Task { [weak self] in
-            // Fetch lightweight thumbnail (DT*.JPG / EXIF thumb) & decode off MainActor (RAM cache only)
+            // Tier 1 (List Grid): fetch smallest thumbnail & decode off MainActor (RAM cache only)
             do {
-                let data = try await source.loadThumbnailData(for: item)
+                let data = try await source.loadThumbnailData(for: item, highPriority: true)
                 guard !Task.isCancelled else { return }
                 let image = await Task.detached(priority: .userInitiated) {
-                    let decoded = ImageThumbnailCache.decodeImage(from: data, maxPixelSize: 360)
+                    let decoded = ImageThumbnailCache.decodeImage(
+                        from: data,
+                        maxPixelSize: ThumbnailTier.listMaxPixelSize
+                    )
                     if let decoded {
                         ImageThumbnailCache.shared.store(image: decoded, forKey: cacheKey)
                     }

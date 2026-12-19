@@ -127,7 +127,10 @@ final class PhotoPreviewPageViewController: UIViewController, UIScrollViewDelega
                 let data = try await self.source.loadPreviewData(for: self.item)
                 guard !Task.isCancelled else { return }
                 let img = await Task.detached(priority: .userInitiated) {
-                    let decoded = ImageThumbnailCache.decodeImage(from: data, maxPixelSize: 1400)
+                    let decoded = ImageThumbnailCache.decodeImage(
+                        from: data,
+                        maxPixelSize: ThumbnailTier.previewMaxPixelSize
+                    )
                     if let decoded {
                         ImageThumbnailCache.shared.store(image: decoded, forKey: previewKey)
                     }

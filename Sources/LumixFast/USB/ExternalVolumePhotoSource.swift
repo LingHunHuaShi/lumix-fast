@@ -14,6 +14,7 @@ public final class ExternalVolumePhotoSource: CameraPhotoSource, @unchecked Send
 
     public var onStateChange: (@Sendable (CameraConnectionState) -> Void)?
     public var onItemsUpdated: (@Sendable ([CameraPhotoItem]) -> Void)?
+    public var onLoadingProgress: (@Sendable (CatalogLoadingProgress) -> Void)?
 
     private let lock = NSLock()
     private var _state: CameraConnectionState = .disconnected(reason: "请选择外置 SD 卡或相机存储目录")
@@ -89,6 +90,11 @@ public final class ExternalVolumePhotoSource: CameraPhotoSource, @unchecked Send
             throw CameraSourceError.notConnected
         }
 
+        onLoadingProgress?(
+            CatalogLoadingProgress(isLoading: true, loadedCount: 0, totalCount: nil, message: "正在扫描外置存储目录...")
+        )
+        defer { onLoadingProgress?(.idle) }
+
         let items = try await Task.detached(priority: .userInitiated) {
             try Self.scanFolder(rootURL: rootURL)
         }.value
@@ -102,13 +108,18 @@ public final class ExternalVolumePhotoSource: CameraPhotoSource, @unchecked Send
         return items
     }
 
-    public func loadThumbnailData(for item: CameraPhotoItem) async throws -> Data {
+    public func loadThumbnailData(for item: CameraPhotoItem, highPriority: Bool) async throws -> Data {
         let targetURL = item.jpgResource?.url ?? item.rawResource?.url
         guard let targetURL else {
             throw CameraSourceError.resourceUnavailable(item.primaryFilename)
         }
-        return try await Task.detached(priority: .utility) {
-            if let thumbData = ImageThumbnailCache.extractThumbnailData(fromFileURL: targetURL, maxPixelSize: 360) {
+        let prio: TaskPriority = highPriority ? .userInitiated : .utility
+        return try await Task.detached(priority: prio) {
+            // Tier 1 (List Grid): 240px reads embedded EXIF thumbnail directly with zero full-file decode
+            if let thumbData = ImageThumbnailCache.extractThumbnailData(
+                fromFileURL: targetURL,
+                maxPixelSize: ThumbnailTier.listMaxPixelSize
+            ) {
                 return thumbData
             }
             throw CameraSourceError.resourceUnavailable(item.primaryFilename)
@@ -121,8 +132,11 @@ public final class ExternalVolumePhotoSource: CameraPhotoSource, @unchecked Send
             throw CameraSourceError.resourceUnavailable(item.primaryFilename)
         }
         return try await Task.detached(priority: .userInitiated) {
-            // Strictly extract embedded EXIF preview (~1280px) without full RAW/JPEG decoding
-            if let previewData = ImageThumbnailCache.extractThumbnailData(fromFileURL: targetURL, maxPixelSize: 1280) {
+            // Tier 2 (Full-Screen Preview): 1440px screen-fit preview without full RAW/JPEG decoding
+            if let previewData = ImageThumbnailCache.extractThumbnailData(
+                fromFileURL: targetURL,
+                maxPixelSize: ThumbnailTier.previewMaxPixelSize
+            ) {
                 return previewData
             }
             throw CameraSourceError.resourceUnavailable(item.primaryFilename)
