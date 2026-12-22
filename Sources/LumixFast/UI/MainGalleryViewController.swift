@@ -662,7 +662,11 @@ public final class MainGalleryViewController: UIViewController {
             let state = await activeSource.currentState
             renderConnectionState(state)
             if state.isConnected {
-                _ = try? await activeSource.refreshPhotoList()
+                if activeLink == .wifi, !wifiSource.cachedCatalogItems.isEmpty {
+                    updateItems(wifiSource.cachedCatalogItems)
+                } else {
+                    _ = try? await activeSource.refreshPhotoList()
+                }
             }
         }
     }
@@ -673,7 +677,10 @@ public final class MainGalleryViewController: UIViewController {
             return
         }
 
-        if latestState.isConnected {
+        switch latestState {
+        case .discovering, .connecting, .reconnecting, .awaitingCameraApproval:
+            return
+        case .connected:
             Task {
                 await activeSource.disconnect()
                 allItems = []
@@ -681,6 +688,8 @@ public final class MainGalleryViewController: UIViewController {
                 applyFilterAndReload()
             }
             return
+        case .disconnected, .error:
+            break
         }
 
         Task {
