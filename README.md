@@ -176,8 +176,8 @@ flowchart LR
 
 ### 方式一：直接下载 `.ipa` 安装（最简单，免解压、零本地环境）
 
-1. 直接点击下方链接（或仓库右侧 **Releases → Latest**）下载最新版未签名 `.ipa`（每次代码更新由 GitHub Actions 使用 **Xcode 26+ / iOS 26 SDK** 自动构建并覆盖发布，**下载即 `.ipa`，无需解压**）：
-   - 👉 **[直接下载 `LumixFast-unsigned.ipa`](https://github.com/LingHunHuaShi/lumix-fast/releases/download/latest/LumixFast-unsigned.ipa)**
+1. 前往仓库最新 Release 页面直接下载带打包时间的未签名 `.ipa`（命名格式 `LumixFast-YYYYMMDD-HHMM-unsigned.ipa`，北京时间，每次代码更新由 GitHub Actions 使用 **Xcode 26+ / iOS 26 SDK** 自动滚动替换，**下载即 `.ipa`，无需解压**）：
+   - 👉 **[前往 Latest Release 直接下载最新 `.ipa`](https://github.com/LingHunHuaShi/lumix-fast/releases/latest)**
 2. 在 Windows / macOS 上使用 **Sideloadly**、**AltStore** 或 **SideStore** 直接拖入该 `.ipa` 签名安装到 iPhone。
 3. 如需手动触发构建或查看历史版本，可前往 [Actions → Build iOS Unsigned IPA](https://github.com/LingHunHuaShi/lumix-fast/actions/workflows/build-ios.yml)（每次运行的 Summary 页面同样附带免解压直链）。
 

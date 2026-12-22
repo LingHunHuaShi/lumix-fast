@@ -77,12 +77,17 @@ jobs:
 
       - name: Package unsigned IPA
         run: |
+          BUILD_TIME=$(TZ=Asia/Shanghai date +"%Y%m%d-%H%M")
+          IPA_NAME="LumixFast-${BUILD_TIME}-unsigned.ipa"
+          echo "BUILD_TIME=${BUILD_TIME}" >> "$GITHUB_ENV"
+          echo "IPA_NAME=${IPA_NAME}" >> "$GITHUB_ENV"
+
           APP_PATH="build/Build/Products/Release-iphoneos/LumixFast.app"
           test -d "$APP_PATH"
           mkdir -p dist/Payload
           cp -R "$APP_PATH" dist/Payload/
-          (cd dist && zip -r -9 "../LumixFast-unsigned.ipa" Payload)
-          ls -lh LumixFast-unsigned.ipa
+          (cd dist && zip -r -9 "../${IPA_NAME}" Payload)
+          ls -lh "${IPA_NAME}"
 
       - name: Publish direct-download IPA to rolling latest Release
         env:
@@ -90,15 +95,16 @@ jobs:
         run: |
           SHORT_SHA="${GITHUB_SHA::7}"
           COMMIT_MSG=$(git log -1 --pretty=%s)
-          IPA_SIZE=$(ls -lh LumixFast-unsigned.ipa | awk '{print $5}')
-          IPA_SHA256=$(shasum -a 256 LumixFast-unsigned.ipa | awk '{print $1}')
+          IPA_SIZE=$(ls -lh "${IPA_NAME}" | awk '{print $5}')
+          IPA_SHA256=$(shasum -a 256 "${IPA_NAME}" | awk '{print $1}')
           XCODE_VER=$(xcodebuild -version | tr '\n' ' ')
-          DIRECT_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/latest/LumixFast-unsigned.ipa"
+          DIRECT_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/latest/${IPA_NAME}"
 
           cat > release_notes.md <<EOF
           ### 📱 Direct Unsigned IPA Download (No Unzip Required)
 
-          - **Download**: [\`LumixFast-unsigned.ipa\`](${DIRECT_URL}) (${IPA_SIZE})
+          - **Download**: [\`${IPA_NAME}\`](${DIRECT_URL}) (${IPA_SIZE})
+          - **Build Time (UTC+8)**: \`${BUILD_TIME}\`
           - **Commit**: \`${SHORT_SHA}\` — ${COMMIT_MSG}
           - **Toolchain**: ${XCODE_VER}
           - **SHA-256**: \`${IPA_SHA256}\`
@@ -111,31 +117,45 @@ jobs:
           git tag -f latest "$GITHUB_SHA"
           git push -f origin refs/tags/latest
 
-          if gh release view latest >/dev/null 2>&1; then
-            gh release edit latest \
-              --title "LumixFast Latest Build (Unsigned IPA)" \
-              --notes-file release_notes.md \
-              --latest
-            gh release upload latest LumixFast-unsigned.ipa --clobber
+          FORMAL_COUNT=$(gh release list --json tagName --jq '[.[] | select(.tagName != "latest")] | length' 2>/dev/null || echo "0")
+          if [ "$FORMAL_COUNT" = "0" ]; then
+            LATEST_FLAG="--latest"
           else
-            gh release create latest LumixFast-unsigned.ipa \
-              --title "LumixFast Latest Build (Unsigned IPA)" \
+            LATEST_FLAG="--latest=false"
+          fi
+
+          if gh release view latest >/dev/null 2>&1; then
+            gh release upload latest "${IPA_NAME}" --clobber
+            OLD_ASSETS=$(gh release view latest --json assets --jq '.assets[].name')
+            while IFS= read -r asset; do
+              if [ -n "$asset" ] && [ "$asset" != "${IPA_NAME}" ] && [[ "$asset" == *.ipa ]]; then
+                gh release delete-asset latest "$asset" --yes
+              fi
+            done <<< "$OLD_ASSETS"
+            gh release edit latest \
+              --title "LumixFast Rolling Build (${BUILD_TIME})" \
               --notes-file release_notes.md \
-              --latest
+              "$LATEST_FLAG"
+          else
+            gh release create latest "${IPA_NAME}" \
+              --title "LumixFast Rolling Build (${BUILD_TIME})" \
+              --notes-file release_notes.md \
+              "$LATEST_FLAG"
           fi
 
           {
             echo "## 📦 Direct IPA Download (No Unzip Needed)"
             echo ""
-            echo "👉 **[Download \`LumixFast-unsigned.ipa\` (${IPA_SIZE})](${DIRECT_URL})**"
+            echo "👉 **[Download \`${IPA_NAME}\` (${IPA_SIZE})](${DIRECT_URL})**"
             echo ""
+            echo "- Build Time (UTC+8): \`${BUILD_TIME}\`"
             echo "- Commit: \`${SHORT_SHA}\` (${COMMIT_MSG})"
             echo "- SHA-256: \`${IPA_SHA256}\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Upload LumixFast-unsigned.ipa artifact (30-day history backup)
+      - name: Upload timestamped IPA artifact (30-day history backup)
         uses: actions/upload-artifact@v4
         with:
-          name: LumixFast-unsigned-ipa
-          path: LumixFast-unsigned.ipa
+          name: LumixFast-${{ env.BUILD_TIME }}-unsigned-ipa
+          path: ${{ env.IPA_NAME }}
           retention-days: 30

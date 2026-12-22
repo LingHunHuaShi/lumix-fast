@@ -165,8 +165,8 @@ For deep USB hardware benchmarks and protocol notes, see [`docs/usb-research.md`
 
 ### Option 1: Direct `.ipa` Download (No Unzip, No Mac Required)
 
-1. Download the latest unsigned `.ipa` directly from the rolling `latest` GitHub Release (automatically rebuilt with **Xcode 26+ / iOS 26 SDK** on every code push — **raw `.ipa`, no `.zip` extraction needed**):
-   - 👉 **[Download `LumixFast-unsigned.ipa` Directly](https://github.com/LingHunHuaShi/lumix-fast/releases/download/latest/LumixFast-unsigned.ipa)**
+1. Download the latest timestamped unsigned `.ipa` (`LumixFast-YYYYMMDD-HHMM-unsigned.ipa`, UTC+8) directly from the rolling `latest` GitHub Release (automatically rebuilt with **Xcode 26+ / iOS 26 SDK** on every code push — **raw `.ipa`, no `.zip` extraction needed**):
+   - 👉 **[Open Latest Release to Download `.ipa`](https://github.com/LingHunHuaShi/lumix-fast/releases/latest)**
 2. Sideload directly onto your iPhone with **Sideloadly**, **AltStore**, or **SideStore** (free Apple ID supported).
 3. You can also trigger manual builds anytime via [Actions → Build iOS Unsigned IPA](https://github.com/LingHunHuaShi/lumix-fast/actions/workflows/build-ios.yml) (each run's Summary includes the direct `.ipa` link).
 
