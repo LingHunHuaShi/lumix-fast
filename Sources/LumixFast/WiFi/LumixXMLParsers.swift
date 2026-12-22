@@ -56,7 +56,7 @@ public final class LumixDDDParser: NSObject, XMLParserDelegate {
 
         return LumixDDDInfo(
             friendlyName: delegate.friendlyName.isEmpty ? "LUMIX" : delegate.friendlyName,
-            modelNumber: delegate.modelNumber.isEmpty ? "DC-S5M2" : delegate.modelNumber,
+            modelNumber: delegate.modelNumber.isEmpty ? "LUMIX Camera" : delegate.modelNumber,
             firmwareVersion: delegate.firmwareVersion,
             camCapability: delegate.camCapability,
             cdsControlURL: resolvedControlURL
@@ -287,7 +287,7 @@ public enum LumixBrowseParser {
         )
     }
 
-    /// Parses Panasonic S5M2 `dc:date` strings, stripping invalid non-standard timezone offsets
+    /// Parses Panasonic Lumix `dc:date` strings, stripping invalid non-standard timezone offsets
     /// such as `+127:127` (e.g. `2026-10-02T12:05:38+127:127`) and interpreting them in local time.
     public static func parseLumixDate(_ raw: String?) -> Date? {
         guard var text = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else {
@@ -538,7 +538,7 @@ private final class DIDLLiteDelegate: NSObject, XMLParserDelegate {
                 panasonicProfile: profile
             )
 
-            // 1. Explicit Panasonic profiles (verified on S5M2 v3.74)
+            // 1. Explicit Panasonic profiles
             if profile == "CAM_TN" || urlPathUpper.hasPrefix("DT") {
                 thumbRes = resource
                 continue
@@ -552,7 +552,7 @@ private final class DIDLLiteDelegate: NSObject, XMLParserDelegate {
                 continue
             }
             if profile == "CAM_RAW" {
-                // Note: Pure RAW on S5M2 has URL ending in .RAW, while OriginalFileName is P1024250.RW2!
+                // Note: Pure RAW on Lumix cameras may have URL ending in .RAW, while OriginalFileName is P1024250.RW2!
                 let fixedName: String
                 if let originalName {
                     fixedName = originalName

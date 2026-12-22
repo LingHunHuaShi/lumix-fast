@@ -302,7 +302,7 @@ public final class ImageThumbnailCache: @unchecked Sendable {
     }
 
     /// Tier 2 full-screen preview extractor for local/USB file URLs (RAW+JPG, pure RAW, or pure JPG).
-    /// 1) Prefers S5M2 `.RW2`'s embedded 1920x1280 JPEG preview (~15-40ms, zero RAW demosaic!),
+    /// 1) Prefers Lumix `.RW2`'s embedded 1920x1280 JPEG preview (~15-40ms, zero RAW demosaic!),
     ///    verifying pixel size >= 400px so it never accidentally returns a blurry 160x120 EXIF thumb.
     /// 2) Falls back to hardware-downsampled `.JPG` at `maxPixelSize` (~1440px),
     ///    or full RAW downsample if pure RAW lacked a large embedded preview.

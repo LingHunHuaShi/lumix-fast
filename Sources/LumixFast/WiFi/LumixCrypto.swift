@@ -1,7 +1,7 @@
 import Foundation
 
 /// Cryptographic helpers and persistent client identity for Panasonic Lumix encrypted Wi-Fi handshake
-/// (`X_CamCapability` ending in `1`, e.g. DC-S5M2 firmware 3.74 `00000001`).
+/// (`X_CamCapability` ending in `1`, e.g. `00000001`).
 public enum LumixCrypto {
     private static let uuidDefaultsKey = "com.lumixfast.clientUUID"
     public static let defaultDeviceName = "LumixFast"
@@ -26,7 +26,7 @@ public enum LumixCrypto {
         return uuid
     }
 
-    /// Encodes an ASCII string (client UUID or device name) using the verified Lumix S5M2 XOR algorithm:
+    /// Encodes an ASCII string (client UUID or device name) using the Panasonic Lumix XOR algorithm:
     /// 1. Convert to ASCII bytes and pad with `0xFF` to a multiple of 4 bytes.
     /// 2. Read each 4-byte chunk as a big-endian `UInt32`.
     /// 3. XOR with `nonce` (using `0x9032279C` when `nonce == 0`).

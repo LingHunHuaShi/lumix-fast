@@ -25,7 +25,7 @@
 		<string>_upnp._tcp</string>
 	</array>
 	<key>NSCameraUsageDescription</key>
-	<string>LumixFast 需要外接设备访问权限，以通过 USB-C 读取松下 Lumix S5M2 相机中的照片。</string>
+	<string>LumixFast 需要外接设备访问权限，以通过 USB-C 读取松下 Lumix 相机中的照片。</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>LumixFast 需要访问本地网络，以通过 5GHz Wi-Fi 热点（192.168.54.1）连接松下 Lumix 相机并高速传输照片。</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>

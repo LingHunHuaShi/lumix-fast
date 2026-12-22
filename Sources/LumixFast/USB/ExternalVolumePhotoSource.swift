@@ -3,8 +3,8 @@ import UIKit
 import ImageIO
 
 /// USB External Storage `CameraPhotoSource` for:
-/// 1. Panasonic Lumix S5M2 connected in `PC(Storage)` USB mode over USB-C (10Gbps), or
-/// 2. Any USB-C UHS-II SD card reader plugged directly into iPhone 17 Pro Max.
+/// 1. Panasonic Lumix cameras connected in `PC(Storage)` USB mode over USB-C (10Gbps), or
+/// 2. Any USB-C UHS-II SD card reader plugged directly into a USB-C iPhone.
 ///
 /// Works with a security-scoped folder URL chosen via `UIDocumentPickerViewController`,
 /// scans `DCIM/` rapidly, pairs `Pxxxxxxx.JPG` + `Pxxxxxxx.RW2` into single items, extracts

@@ -217,13 +217,13 @@ public actor LumixCommandActor {
         var currentState = initialState
         let wasInRecMode = (initialState.camMode?.lowercased() != "play")
 
-        // CRITICAL (verified on real S5M2 fw 3.74): MUST ALWAYS send `playmode` on every new X-SESSION_ID,
+        // CRITICAL (modern Lumix firmware): MUST ALWAYS send `playmode` on every new X-SESSION_ID,
         // EVEN when `getstate` already reports `mode=play`! Otherwise `:60606/Server0/CDS_control` rejects
         // every SOAP Browse with HTTP 500 UPnPError. When already in play mode this takes only ~8ms.
         try await sendPlayMode(cameraHost: cameraHost)
 
         if wasInRecMode {
-            // CRITICAL (verified on S5M2 fw 3.74): When switching from rec -> play, `playmode -> ok` returns
+            // CRITICAL (modern Lumix firmware): When switching from rec -> play, `playmode -> ok` returns
             // immediately while the camera is still mounting the playback DB (takes ~1.5-3.5s).
             // Poll `getstate` until `cammode == play` before querying `get_content_info` or CDS Browse!
             for poll in 1...18 {

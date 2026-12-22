@@ -106,8 +106,8 @@ public actor AsyncPauseGate {
     }
 }
 
-/// High-throughput HTTP downloader dedicated to port `:50001` media endpoints on Lumix S5M2.
-/// CRITICAL HARDWARE FACT (verified on DC-S5M2 fw 3.74 & lumix-remote):
+/// High-throughput HTTP downloader dedicated to port `:50001` media endpoints on Panasonic Lumix cameras.
+/// CRITICAL HARDWARE FACT:
 /// Panasonic's embedded M-DMS-1.50 HTTP server on port `:50001` WEDGES on HTTP/1.1 pipelining and
 /// reused Keep-Alive sockets, causing 30s timeouts across thumbnails and previews!
 /// We therefore strictly disable pipelining (`httpShouldUsePipelining = false`) and send `Connection: close`
@@ -198,7 +198,7 @@ public final class LumixMediaDownloader: NSObject, @unchecked Sendable {
     }
 
     /// Pauses and immediately cancels ALL in-flight grid thumbnail sockets when full-screen preview
-    /// or batch import is active, giving 100% of the S5M2 camera's SD/Wi-Fi capacity exclusively to it.
+    /// or batch import is active, giving 100% of the Lumix camera's SD/Wi-Fi capacity exclusively to it.
     public func setPreviewPriorityActive(_ active: Bool) {
         Task { await thumbPauseGate.setPaused(active) }
         if active {
@@ -214,7 +214,7 @@ public final class LumixMediaDownloader: NSObject, @unchecked Sendable {
     }
 
     /// Waits until ALL queued/in-flight thumbnails and previews have finished AND stayed quiet for `quietMillis`.
-    /// CRITICAL for Panasonic S5M2: `:60606` SOAP Browse holds a global SD/DMS lock for ~175ms/item (2.5-5s/page),
+    /// CRITICAL for Panasonic Lumix: `:60606` SOAP Browse holds a global SD/DMS lock for ~175ms/item (2.5-5s/page),
     /// freezing `:50001` thumbnail delivery completely. Background catalog paging MUST yield whenever thumbnails are active!
     public func waitUntilSmallMediaIdle(quietMillis: UInt64 = 450) async {
         let quietSec = Double(quietMillis) / 1000.0

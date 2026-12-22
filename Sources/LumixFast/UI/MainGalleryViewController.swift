@@ -220,7 +220,7 @@ public final class MainGalleryViewController: UIViewController {
 
     private let emptyCTAButton: UIButton = {
         let b = LiquidGlass.makeButton(
-            title: "连接 Lumix S5M2",
+            title: "连接 Lumix 相机",
             systemImage: "wifi",
             role: .prominent,
             tint: .systemBlue
@@ -359,7 +359,7 @@ public final class MainGalleryViewController: UIViewController {
             UIAction(title: "设置 Wi-Fi 相机 IP", image: UIImage(systemName: "network")) { [weak self] _ in
                 self?.presentIPSettingsAlert()
             },
-            UIAction(title: "S5M2 连接指南", image: UIImage(systemName: "questionmark.circle")) { [weak self] _ in
+            UIAction(title: "Lumix 连接指南", image: UIImage(systemName: "questionmark.circle")) { [weak self] _ in
                 self?.presentConnectionGuideAlert()
             },
             UIAction(title: "展开/折叠 Debug 日志", image: UIImage(systemName: "terminal")) { [weak self] _ in
@@ -629,7 +629,7 @@ public final class MainGalleryViewController: UIViewController {
                 }
             }
         }
-        renderConnectionState(.disconnected(reason: "点击“连接”加入 S5M2 5GHz 热点 (\(wifiSource.configuredHost))"))
+        renderConnectionState(.disconnected(reason: "点击“连接”加入 Lumix 相机 5GHz 热点 (\(wifiSource.configuredHost))"))
     }
 
     // MARK: - Actions
@@ -1046,10 +1046,10 @@ public final class MainGalleryViewController: UIViewController {
         case .wifi:
             emptyIconView.image = UIImage(systemName: "wifi", withConfiguration: symCfg)
             emptyTitleLabel.text = "Wi-Fi 5GHz 极速直连"
-            emptySubtitleLabel.text = "1. 在 S5M2 开启 Wi-Fi（建议 5GHz 频段）\n2. 在 iPhone 系统设置中连上 S5M2 热点\n3. 点击下方按钮连接（默认 \(wifiSource.configuredHost)）"
+            emptySubtitleLabel.text = "1. 在 Lumix 相机开启 Wi-Fi（建议 5GHz 频段）\n2. 在 iPhone 系统设置中连上相机热点\n3. 点击下方按钮连接（默认 \(wifiSource.configuredHost)）"
             LiquidGlass.configure(
                 emptyCTAButton,
-                title: latestState.isConnected ? "刷新相机照片" : "连接 Lumix S5M2",
+                title: latestState.isConnected ? "刷新相机照片" : "连接 Lumix 相机",
                 systemImage: "wifi",
                 role: .prominent,
                 tint: .systemBlue
@@ -1057,7 +1057,7 @@ public final class MainGalleryViewController: UIViewController {
         case .usbPTP:
             emptyIconView.image = UIImage(systemName: "cable.connector", withConfiguration: symCfg)
             emptyTitleLabel.text = "USB-C 自动发现 (相机 / 读卡器)"
-            emptySubtitleLabel.text = "推荐：S5M2 设「USB 模式 = PC(Storage)」且「USB 供电 = 关(OFF)」，用 USB 3.0/10Gbps 线直连；或直接插 USB-C SD 读卡器。\n若未自动识别，请切右侧「USB 选目录」极速直读。"
+            emptySubtitleLabel.text = "推荐：相机设「USB 模式 = PC(Storage)」且「USB 供电 = 关(OFF)」，用 USB 3.0/10Gbps 线直连；或直接插 USB-C SD 读卡器。\n若未自动识别，请切右侧「USB 选目录」极速直读。"
             LiquidGlass.configure(
                 emptyCTAButton,
                 title: "扫描 USB 设备",
@@ -1068,7 +1068,7 @@ public final class MainGalleryViewController: UIViewController {
         case .usbStorage:
             emptyIconView.image = UIImage(systemName: "externaldrive.connected.to.line.below", withConfiguration: symCfg)
             emptyTitleLabel.text = "USB-C 外置存储极速直读"
-            emptySubtitleLabel.text = "支持 USB-C UHS-II 读卡器（实测 150–260 MB/s，双卡自由切换）或 S5M2 PC(Storage) 挂载卷。\n点击下方按钮选择 LUMIX / SD 卡卷或 DCIM 目录即可秒传，绝不修改原卡文件。"
+            emptySubtitleLabel.text = "支持 USB-C UHS-II 读卡器（实测 150–260 MB/s，双卡自由切换）或 Lumix 相机 PC(Storage) 挂载卷。\n点击下方按钮选择 LUMIX / SD 卡卷或 DCIM 目录即可秒传，绝不修改原卡文件。"
             LiquidGlass.configure(
                 emptyCTAButton,
                 title: "选择 SD 卡 / LUMIX 目录",
@@ -1183,7 +1183,7 @@ public final class MainGalleryViewController: UIViewController {
     private func presentIPSettingsAlert() {
         let alert = UIAlertController(
             title: "设置相机 Wi-Fi IP",
-            message: "S5M2 机内热点默认 IP 为 192.168.54.1；若通过路由器连接可填写局域网 IP。",
+            message: "Lumix 相机机内热点默认 IP 为 192.168.54.1；若通过路由器连接可填写局域网 IP。",
             preferredStyle: .alert
         )
         alert.addTextField { [weak self] tf in
@@ -1207,17 +1207,17 @@ public final class MainGalleryViewController: UIViewController {
     private func presentConnectionGuideAlert() {
         let msg = """
         【Wi-Fi 5GHz 链路】
-        • S5M2 菜单 → Wi-Fi → Wi-Fi 功能 → 5GHz 热点；iPhone 连上热点后点“连接”，首次在机身屏幕点“是”。
+        • 相机菜单 → Wi-Fi → Wi-Fi 功能 → 5GHz 热点；iPhone 连上热点后点“连接”，首次在机身屏幕点“是”。
         • 支持双卡槽 SD1/SD2 实时切换、RAW+JPG 配对导入与 1 Hz 心跳自动重连。
 
         【USB-C 有线链路（推荐极速）】
-        • S5M2 菜单 → 设置 → IN/OUT → USB：
+        • 相机菜单 → 设置 → IN/OUT → USB：
           1. USB 供电 = 关 (OFF)（防止 4.5W 供电冲突掉线！）
           2. USB 模式 = PC(Storage)（勿选 PC(Tether)）
         • 用 USB 3.0/10Gbps 数据线直连，点「USB 自动」或「USB 选目录」选 LUMIX 卷。
         • 追求 200+ MB/s 极速与双卡自由切换：强烈推荐 USB-C UHS-II SD 读卡器！
         """
-        let alert = UIAlertController(title: "Lumix S5M2 连接指南", message: msg, preferredStyle: .alert)
+        let alert = UIAlertController(title: "Lumix 相机连接指南", message: msg, preferredStyle: .alert)
         alert.addAction(UIAlertAction(title: "知道了", style: .default))
         present(alert, animated: true)
     }

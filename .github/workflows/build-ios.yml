@@ -32,7 +32,16 @@ jobs:
           swift --version
 
       - name: Install XcodeGen
-        run: brew install xcodegen
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            curl -fsSL https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip -o /tmp/xcodegen.zip
+            unzip -q /tmp/xcodegen.zip -d /tmp/xcodegen-pkg
+            BIN_PATH=$(find /tmp/xcodegen-pkg -type f -name xcodegen | head -n 1)
+            chmod +x "$BIN_PATH"
+            echo "$(dirname "$BIN_PATH")" >> "$GITHUB_PATH"
+            export PATH="$(dirname "$BIN_PATH"):$PATH"
+          fi
+          xcodegen --version
 
       - name: Generate Xcode project
         run: xcodegen generate

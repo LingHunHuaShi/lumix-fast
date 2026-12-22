@@ -24,7 +24,7 @@ public enum CameraLinkType: String, Sendable, CaseIterable {
     }
 }
 
-/// SD card slot identifier on dual-slot Lumix bodies (such as DC-S5M2).
+/// SD card slot identifier on dual-slot Lumix cameras.
 public enum SDSlot: String, Sendable, CaseIterable {
     case sd1 = "sd1"
     case sd2 = "sd2"
@@ -342,10 +342,10 @@ public struct TransferProgressSnapshot: Sendable {
 
 /// Two-tier thumbnail & preview resolution policy:
 /// - Tier 1 (`listMaxPixelSize = 240`): Smallest crisp size strictly for the 3-column gallery grid.
-///   On Wi-Fi this maps to S5M2's native `DT*.JPG` (`CAM_TN`, 160x120, ~5-15 KB).
+///   On Wi-Fi this maps to Lumix cameras' native `DT*.JPG` (`CAM_TN`, 160x120, ~5-15 KB).
 ///   On USB this hits the embedded EXIF thumbnail directly without decoding full multi-megapixel files.
 /// - Tier 2 (`previewMaxPixelSize = 1440`): Larger screen-fit preview strictly for full-screen preview.
-///   On Wi-Fi this maps to S5M2's native `DL*.JPG` (`CAM_LRGTN`, ~1600x1066, ~80-150 KB).
+///   On Wi-Fi this maps to Lumix cameras' native `DL*.JPG` (`CAM_LRGTN`, ~1600x1066, ~80-150 KB).
 ///   Full-resolution originals (`DO*.JPG` / `DO*.RW2`) are ONLY fetched when the user taps Import.
 public enum ThumbnailTier {
     public static let listMaxPixelSize: Int = 240
@@ -444,7 +444,7 @@ public enum CameraSourceError: LocalizedError, Sendable {
         case .userRejectedOnCamera:
             return "相机端已拒绝连接请求"
         case .handshakeTimedOut:
-            return "等待相机屏幕确认超时，请在 S5M2 上点击“是”后重试"
+            return "等待相机屏幕确认超时，请在相机屏幕上点击“是”后重试"
         case .protocolError(let detail):
             return "相机协议异常: \(detail)"
         case .unsupportedOperation(let detail):

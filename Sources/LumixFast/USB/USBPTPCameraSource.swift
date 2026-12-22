@@ -4,8 +4,8 @@ import UIKit
 
 /// Automatic USB-C `CameraPhotoSource` powered by Apple's `ImageCaptureCore`.
 /// Automatically discovers both:
-/// - Panasonic Lumix S5M2 connected in `PC(Storage)` mode (with `USB Power Supply = OFF`), and
-/// - USB-C UHS-II SD card readers plugged into iPhone 17 Pro Max.
+/// - Panasonic Lumix cameras connected in `PC(Storage)` mode (with `USB Power Supply = OFF`), and
+/// - USB-C UHS-II SD card readers plugged into USB-C iPhones.
 ///
 /// Strictly follows iOS 17/18+ `ImageCaptureCore` & Swift 6 concurrency rules:
 /// - Sets combined `ICDeviceTypeMask.camera | ICDeviceLocationTypeMask.local`.
@@ -28,7 +28,7 @@ public final class USBPTPCameraSource: NSObject, CameraPhotoSource, @unchecked S
     private let thumbPauseGate = AsyncPauseGate()
     private var loggedThumbCount = 0
 
-    private var _state: CameraConnectionState = .disconnected(reason: "插上 USB-C 读卡器或 PC(Storage) 模式的 S5M2 后点击扫描")
+    private var _state: CameraConnectionState = .disconnected(reason: "插上 USB-C 读卡器或 PC(Storage) 模式的 Lumix 相机后点击扫描")
     private var browser: ICDeviceBrowser?
     private var discoveredDevices: [ICCameraDevice] = []
     private var activeDevice: ICCameraDevice?
@@ -107,7 +107,7 @@ public final class USBPTPCameraSource: NSObject, CameraPhotoSource, @unchecked S
                     return p
                 }
                 if let pending {
-                    let msg = "未自动发现 USB 相机/读卡器。请确认 S5M2 已设 PC(Storage)+关闭 USB 供电，或切到右侧“USB 选目录”直读"
+                    let msg = "未自动发现 USB 相机/读卡器。请确认相机已设 PC(Storage)+关闭 USB 供电，或切到右侧“USB 选目录”直读"
                     self.updateState(.disconnected(reason: msg))
                     pending.resume(throwing: CameraSourceError.protocolError(msg))
                 }
@@ -231,7 +231,7 @@ public final class USBPTPCameraSource: NSObject, CameraPhotoSource, @unchecked S
         let t0 = Date()
         let filename = file.name ?? item.primaryFilename
 
-        // Fast path (iOS 17+ Mass Storage — S5M2 PC(Storage) & SD readers):
+        // Fast path (iOS 17+ Mass Storage — Lumix PC(Storage) & SD readers):
         // Request a direct kernel filesystem URL for the file (zero XPC image serialization!),
         // then read ONLY the first 64 KB for the embedded 160x120 EXIF thumbnail (~2-5ms!)
         // with deterministic IFD0 orientation applied so portrait shots are ALWAYS upright!
@@ -289,8 +289,8 @@ public final class USBPTPCameraSource: NSObject, CameraPhotoSource, @unchecked S
 
         let t0 = Date()
 
-        // Fast path (iOS 17+ Mass Storage — S5M2 PC(Storage) & SD readers):
-        // 1) For RAW+JPG / RAW, grab `.RW2` direct URL and extract S5M2's embedded 1920x1280 JPEG preview (~20-40ms!)
+        // Fast path (iOS 17+ Mass Storage — Lumix PC(Storage) & SD readers):
+        // 1) For RAW+JPG / RAW, grab `.RW2` direct URL and extract Lumix's embedded 1920x1280 JPEG preview (~20-40ms!)
         // 2) For pure JPG (or if RW2 lacks large preview), hardware-downsample `.JPG` directly to 1440px in-process!
         let rawURL = await (rawFile != nil ? requestDirectFileURL(for: rawFile!) : nil)
         let jpgURL = await (jpgFile != nil ? requestDirectFileURL(for: jpgFile!) : nil)

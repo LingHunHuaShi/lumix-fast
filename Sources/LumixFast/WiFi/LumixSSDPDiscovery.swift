@@ -20,7 +20,7 @@ public struct DiscoveredLumixCamera: Sendable, Hashable {
 public enum LumixSSDPDiscovery {
     public static let defaultHotspotIP = "192.168.54.1"
 
-    /// Probes the preferred host directly FIRST (returns in ~30-50ms on S5M2 5GHz hotspot without
+    /// Probes the preferred host directly FIRST (returns in ~30-50ms on a Lumix 5GHz hotspot without
     /// waiting for a 2s SSDP timeout!), and only falls back to SSDP M-SEARCH if direct probing fails.
     public static func discover(preferredHost: String, timeoutSeconds: Double = 2.0) async -> [DiscoveredLumixCamera] {
         let trimmedHost = preferredHost.trimmingCharacters(in: .whitespacesAndNewlines)

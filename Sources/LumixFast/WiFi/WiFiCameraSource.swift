@@ -1,8 +1,7 @@
 import Foundation
 import UIKit
 
-/// Full Wi-Fi 5GHz `CameraPhotoSource` implementation for Panasonic Lumix S5M2 (firmware 3.74)
-/// and compatible Lumix bodies.
+/// Full Wi-Fi 5GHz `CameraPhotoSource` implementation for Panasonic Lumix cameras.
 public final class WiFiCameraSource: CameraPhotoSource, @unchecked Sendable {
     public static let hostDefaultsKey = "com.lumixfast.wifi.cameraHost"
 
@@ -203,7 +202,7 @@ public final class WiFiCameraSource: CameraPhotoSource, @unchecked Sendable {
 
         // FAST FIRST SCREEN: Fetch only the NEWEST 16 photos FIRST (4 rows x 4 cols on iPhone Pro Max)
         // so the camera returns XML in ~2.5s, then yield 100% of the camera to finish ALL 16 thumbnails
-        // BEFORE background paging starts! (S5M2 SOAP Browse holds a ~175ms/item global SD lock.)
+        // BEFORE background paging starts! (Lumix SOAP Browse holds a ~175ms/item global SD lock.)
         let firstBatchSize = 16
         let bgPageSize = 15
         var actualStart = knownTotal > firstBatchSize ? (knownTotal - firstBatchSize) : 0
@@ -350,7 +349,7 @@ public final class WiFiCameraSource: CameraPhotoSource, @unchecked Sendable {
         var pagesSinceEmit = 0
 
         // Give UIKit MainActor a beat to dequeue visible cells and enqueue their DT*.JPG requests,
-        // then WAIT until ALL visible thumbnails finish loading so S5M2's global SOAP Browse lock
+        // then WAIT until ALL visible thumbnails finish loading so the camera's global SOAP Browse lock
         // NEVER freezes first-screen thumbnail rendering!
         try? await Task.sleep(nanoseconds: 450_000_000)
 
