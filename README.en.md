@@ -163,10 +163,12 @@ For deep USB hardware benchmarks and protocol notes, see [`docs/usb-research.md`
 
 **No paid Apple Developer Program membership or restricted entitlements required.** A free Personal Team Apple ID works with every feature (Wi-Fi, USB `ImageCaptureCore`, External Volumes, and PhotoKit).
 
-### Option 1: GitHub Actions Cloud Build (No Mac Required)
-1. Fork this repository or visit [Actions → Build iOS Unsigned IPA](https://github.com/LingHunHuaShi/lumix-fast/actions/workflows/build-ios.yml).
-2. Trigger **Run workflow** (builds automatically with **Xcode 26+ / iOS 26 SDK** for genuine Liquid Glass).
-3. Download `LumixFast-unsigned.ipa` from the workflow artifacts and sideload with **Sideloadly**, **AltStore**, or **SideStore**.
+### Option 1: Direct `.ipa` Download (No Unzip, No Mac Required)
+
+1. Download the latest unsigned `.ipa` directly from the rolling `latest` GitHub Release (automatically rebuilt with **Xcode 26+ / iOS 26 SDK** on every code push — **raw `.ipa`, no `.zip` extraction needed**):
+   - 👉 **[Download `LumixFast-unsigned.ipa` Directly](https://github.com/LingHunHuaShi/lumix-fast/releases/download/latest/LumixFast-unsigned.ipa)**
+2. Sideload directly onto your iPhone with **Sideloadly**, **AltStore**, or **SideStore** (free Apple ID supported).
+3. You can also trigger manual builds anytime via [Actions → Build iOS Unsigned IPA](https://github.com/LingHunHuaShi/lumix-fast/actions/workflows/build-ios.yml) (each run's Summary includes the direct `.ipa` link).
 
 ### Option 2: macOS + Xcode 26
 ```bash

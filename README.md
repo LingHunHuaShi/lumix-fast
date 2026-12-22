@@ -174,11 +174,12 @@ flowchart LR
 
 本项目**无需付费 Apple 开发者账号，也无需额外特殊 Entitlement**，免费个人 Apple ID 侧载即可完整使用 Wi-Fi、USB `ImageCaptureCore`、外置存储与 `PhotoKit` 全部功能。
 
-### 方式一：GitHub Actions 云端自动构建 IPA（最简单，零本地环境）
+### 方式一：直接下载 `.ipa` 安装（最简单，免解压、零本地环境）
 
-1. Fork 本仓库或直接前往 [Actions → Build iOS Unsigned IPA](https://github.com/LingHunHuaShi/lumix-fast/actions/workflows/build-ios.yml)。
-2. 每次推送代码或手动点击 **Run workflow**，CI 会自动使用 **Xcode 26+（iOS 26 SDK）** 编译并产出未签名安装包 `LumixFast-unsigned.ipa`。
-3. 下载 Artifact 中的 `LumixFast-unsigned.ipa`，在 Windows / macOS 上通过 **Sideloadly**、**AltStore** 或 **SideStore** 签名安装到 iPhone。
+1. 直接点击下方链接（或仓库右侧 **Releases → Latest**）下载最新版未签名 `.ipa`（每次代码更新由 GitHub Actions 使用 **Xcode 26+ / iOS 26 SDK** 自动构建并覆盖发布，**下载即 `.ipa`，无需解压**）：
+   - 👉 **[直接下载 `LumixFast-unsigned.ipa`](https://github.com/LingHunHuaShi/lumix-fast/releases/download/latest/LumixFast-unsigned.ipa)**
+2. 在 Windows / macOS 上使用 **Sideloadly**、**AltStore** 或 **SideStore** 直接拖入该 `.ipa` 签名安装到 iPhone。
+3. 如需手动触发构建或查看历史版本，可前往 [Actions → Build iOS Unsigned IPA](https://github.com/LingHunHuaShi/lumix-fast/actions/workflows/build-ios.yml)（每次运行的 Summary 页面同样附带免解压直链）。
 
 ### 方式二：macOS + Xcode 26 本地编译
 
