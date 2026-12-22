@@ -289,75 +289,123 @@ public enum LumixBrowseParser {
 
     /// Parses Panasonic Lumix `dc:date` strings, stripping invalid non-standard timezone offsets
     /// such as `+127:127` (e.g. `2026-10-02T12:05:38+127:127`) and interpreting them in local time.
+    /// Zero-regex / zero-DateFormatter fast ASCII path for snappy large-catalog parsing.
     public static func parseLumixDate(_ raw: String?) -> Date? {
-        guard var text = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else {
+        guard let raw else { return nil }
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let bytes = Array(text.utf8)
+        guard bytes.count >= 19 else { return nil }
+
+        // Fast path: "YYYY-MM-DDTHH:MM:SS..."
+        func digit(_ idx: Int) -> Int? {
+            let b = bytes[idx]
+            guard b >= 48 && b <= 57 else { return nil }
+            return Int(b - 48)
+        }
+        func parse2(_ i: Int) -> Int? {
+            guard let a = digit(i), let b = digit(i + 1) else { return nil }
+            return a * 10 + b
+        }
+        func parse4(_ i: Int) -> Int? {
+            guard let hi = parse2(i), let lo = parse2(i + 2) else { return nil }
+            return hi * 100 + lo
+        }
+
+        guard bytes[4] == 45, bytes[7] == 45, // '-'
+              (bytes[10] == 84 || bytes[10] == 32), // 'T' or ' '
+              bytes[13] == 58, bytes[16] == 58, // ':'
+              let year = parse4(0),
+              let month = parse2(5),
+              let day = parse2(8),
+              let hour = parse2(11),
+              let minute = parse2(14),
+              let second = parse2(17) else {
             return nil
         }
 
-        // Detect trailing timezone (+HH:MM or -HH:MM)
-        if let tzRange = text.range(of: #"[+-]\d{2,3}:\d{2}$"#, options: .regularExpression) {
-            let tzPart = String(text[tzRange])
-            let components = tzPart.dropFirst().split(separator: ":")
-            if components.count == 2,
-               let hours = Int(components[0]),
-               let minutes = Int(components[1]),
-               hours <= 14, minutes < 60 {
-                let iso = ISO8601DateFormatter()
-                iso.formatOptions = [.withInternetDateTime]
-                if let valid = iso.date(from: text) {
-                    return valid
+        // Skip optional fractional seconds (e.g. ".123")
+        var idx = 19
+        if idx < bytes.count && bytes[idx] == 46 { // '.'
+            idx += 1
+            while idx < bytes.count && bytes[idx] >= 48 && bytes[idx] <= 57 {
+                idx += 1
+            }
+        }
+
+        var resolvedTZ = TimeZone.current
+        if idx < bytes.count {
+            let marker = bytes[idx]
+            if marker == 90 || marker == 122 { // 'Z' or 'z'
+                resolvedTZ = TimeZone(secondsFromGMT: 0) ?? .current
+            } else if marker == 43 || marker == 45 { // '+' or '-'
+                let sign = (marker == 45) ? -1 : 1
+                var p = idx + 1
+                var tzH = 0
+                var hDigits = 0
+                while p < bytes.count && bytes[p] >= 48 && bytes[p] <= 57 {
+                    tzH = tzH * 10 + Int(bytes[p] - 48)
+                    hDigits += 1
+                    p += 1
+                }
+                if hDigits >= 2, p < bytes.count && bytes[p] == 58 { // ':'
+                    p += 1
+                    var tzM = 0
+                    var mDigits = 0
+                    while p < bytes.count && bytes[p] >= 48 && bytes[p] <= 57 {
+                        tzM = tzM * 10 + Int(bytes[p] - 48)
+                        mDigits += 1
+                        p += 1
+                    }
+                    // Valid timezone offset (invalid ones like +127:127 fall back to local wall-clock time)
+                    if mDigits == 2 && tzH <= 14 && tzM < 60,
+                       let tz = TimeZone(secondsFromGMT: sign * (tzH * 3600 + tzM * 60)) {
+                        resolvedTZ = tz
+                    }
                 }
             }
-            // Invalid timezone like +127:127 -> strip suffix and parse as local camera wall-clock time
-            text.removeSubrange(tzRange)
-        } else if text.hasSuffix("Z") {
-            let iso = ISO8601DateFormatter()
-            iso.formatOptions = [.withInternetDateTime]
-            if let valid = iso.date(from: text) {
-                return valid
-            }
         }
 
-        let localFormatter = DateFormatter()
-        localFormatter.locale = Locale(identifier: "en_US_POSIX")
-        localFormatter.timeZone = TimeZone.current
-        localFormatter.dateFormat = "yyyy-MM-dd'T'HH:mm:ss"
-        if let date = localFormatter.date(from: text) {
-            return date
-        }
-
-        localFormatter.dateFormat = "yyyy-MM-dd'T'HH:mm:ss.SSS"
-        return localFormatter.date(from: text)
+        var comps = DateComponents()
+        comps.calendar = Calendar(identifier: .gregorian)
+        comps.timeZone = resolvedTZ
+        comps.year = year
+        comps.month = month
+        comps.day = day
+        comps.hour = hour
+        comps.minute = minute
+        comps.second = second
+        return comps.date
     }
 
-    /// Extracts `OriginalFileName='P1024250.RW2'` from `protocolInfo` if present.
+    /// Extracts `OriginalFileName='P1024250.RW2'` from `protocolInfo` if present (zero-regex fast scan).
     public static func extractOriginalFilename(from protocolInfo: String) -> String? {
-        let patterns = [
-            #"OriginalFileName='([^']+)'"#,
-            #"OriginalFileName="([^"]+)""#,
-            #"OriginalFileName=([^;,\s]+)"#
-        ]
-        for pattern in patterns {
-            if let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive),
-               let match = regex.firstMatch(in: protocolInfo, range: NSRange(protocolInfo.startIndex..., in: protocolInfo)),
-               let range = Range(match.range(at: 1), in: protocolInfo) {
-                let name = String(protocolInfo[range]).trimmingCharacters(in: .whitespacesAndNewlines)
-                if !name.isEmpty {
-                    return name
-                }
-            }
-        }
-        return nil
-    }
-
-    /// Extracts `PANASONIC.COM_PN=...` token from `protocolInfo`.
-    public static func extractPanasonicProfile(from protocolInfo: String) -> String? {
-        guard let regex = try? NSRegularExpression(pattern: #"PANASONIC\.COM_PN=([^;,\s]+)"#, options: .caseInsensitive),
-              let match = regex.firstMatch(in: protocolInfo, range: NSRange(protocolInfo.startIndex..., in: protocolInfo)),
-              let range = Range(match.range(at: 1), in: protocolInfo) else {
+        guard let markerRange = protocolInfo.range(of: "OriginalFileName=", options: .caseInsensitive) else {
             return nil
         }
-        return String(protocolInfo[range]).uppercased()
+        let remainder = protocolInfo[markerRange.upperBound...]
+        guard let first = remainder.first else { return nil }
+        let extracted: Substring
+        if first == "'" || first == "\"" {
+            let afterQuote = remainder.index(after: remainder.startIndex)
+            guard let endQuote = remainder[afterQuote...].firstIndex(of: first) else { return nil }
+            extracted = remainder[afterQuote..<endQuote]
+        } else {
+            let endIdx = remainder.firstIndex(where: { $0 == ";" || $0 == "," || $0.isWhitespace }) ?? remainder.endIndex
+            extracted = remainder[..<endIdx]
+        }
+        let trimmed = extracted.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    /// Extracts `PANASONIC.COM_PN=...` token from `protocolInfo` (zero-regex fast scan).
+    public static func extractPanasonicProfile(from protocolInfo: String) -> String? {
+        guard let markerRange = protocolInfo.range(of: "PANASONIC.COM_PN=", options: .caseInsensitive) else {
+            return nil
+        }
+        let remainder = protocolInfo[markerRange.upperBound...]
+        let endIdx = remainder.firstIndex(where: { $0 == ";" || $0 == "," || $0.isWhitespace }) ?? remainder.endIndex
+        let token = remainder[..<endIdx].trimmingCharacters(in: .whitespacesAndNewlines)
+        return token.isEmpty ? nil : token.uppercased()
     }
 }
 

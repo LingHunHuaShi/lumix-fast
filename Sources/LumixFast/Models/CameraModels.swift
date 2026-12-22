@@ -378,6 +378,8 @@ public protocol CameraPhotoSource: AnyObject, Sendable {
     var onItemsUpdated: (@Sendable ([CameraPhotoItem]) -> Void)? { get set }
     var onLoadingProgress: (@Sendable (CatalogLoadingProgress) -> Void)? { get set }
 
+    var optimalTransferConcurrency: Int { get }
+
     func connect() async throws
     func disconnect() async
     func refreshPhotoList() async throws -> [CameraPhotoItem]
@@ -386,7 +388,11 @@ public protocol CameraPhotoSource: AnyObject, Sendable {
     func loadPreviewData(for item: CameraPhotoItem) async throws -> Data
     func loadThumbnailImage(for item: CameraPhotoItem, highPriority: Bool) async throws -> UIImage
     func loadPreviewImage(for item: CameraPhotoItem) async throws -> UIImage
+    func loadPreviewImage(for item: CameraPhotoItem, priority: CameraWorkPriority) async throws -> UIImage
     func setPreviewPriorityActive(_ active: Bool)
+    @discardableResult
+    func beginDemand(_ kind: CameraDemandKind) -> UUID
+    func endDemand(_ token: UUID)
     func downloadOriginalFiles(
         for item: CameraPhotoItem,
         preference: ImportFormatPreference,
@@ -395,6 +401,13 @@ public protocol CameraPhotoSource: AnyObject, Sendable {
 }
 
 public extension CameraPhotoSource {
+    var optimalTransferConcurrency: Int {
+        switch linkType {
+        case .wifi: return 2
+        case .usbPTP, .usbStorage: return 1
+        }
+    }
+
     func loadThumbnailData(for item: CameraPhotoItem) async throws -> Data {
         try await loadThumbnailData(for: item, highPriority: true)
     }
@@ -409,15 +422,35 @@ public extension CameraPhotoSource {
     }
 
     func loadPreviewImage(for item: CameraPhotoItem) async throws -> UIImage {
+        try await loadPreviewImage(for: item, priority: .activePreview)
+    }
+
+    func loadPreviewImage(for item: CameraPhotoItem, priority: CameraWorkPriority) async throws -> UIImage {
         let data = try await loadPreviewData(for: item)
-        let img = await Task.detached(priority: .userInitiated) {
-            ImageThumbnailCache.decodeImage(from: data, maxPixelSize: ThumbnailTier.previewMaxPixelSize)
+        let img = await Task.detached(priority: priority >= .activePreview ? .userInitiated : .utility) {
+            ImageThumbnailCache.decodeImage(
+                from: data,
+                maxPixelSize: ThumbnailTier.previewMaxPixelSize,
+                bakeOrientation: false
+            )
         }.value
         guard let img else { throw CameraSourceError.resourceUnavailable(item.primaryFilename) }
         return img
     }
 
     func setPreviewPriorityActive(_ active: Bool) {}
+
+    @discardableResult
+    func beginDemand(_ kind: CameraDemandKind) -> UUID {
+        if kind == .preview || kind == .transfer {
+            setPreviewPriorityActive(true)
+        }
+        return UUID()
+    }
+
+    func endDemand(_ token: UUID) {
+        setPreviewPriorityActive(false)
+    }
 }
 
 public enum CameraSourceError: LocalizedError, Sendable {

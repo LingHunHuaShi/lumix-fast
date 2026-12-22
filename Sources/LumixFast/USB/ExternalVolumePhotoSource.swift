@@ -18,11 +18,14 @@ public final class ExternalVolumePhotoSource: CameraPhotoSource, @unchecked Send
     public var onLoadingProgress: (@Sendable (CatalogLoadingProgress) -> Void)?
 
     private let lock = NSLock()
-    // Bound concurrent USB Mass Storage random file opens to 3 so FAT32/exFAT SD card never thrashes,
-    // and pause list thumbnails immediately when full-screen preview or batch import is active!
-    private let thumbSemaphore = AsyncSemaphore(value: 3)
-    private let previewSemaphore = AsyncSemaphore(value: 2)
-    private let thumbPauseGate = AsyncPauseGate()
+    // Bound concurrent USB Mass Storage header reads to 4 (64KB/80KB reads + multi-core decode),
+    // and preempt lower-priority work synchronously whenever preview or transfer is active!
+    private let demandController = PriorityDemandController()
+    private let thumbPool: PriorityPermitPool
+    private let previewPool: PriorityPermitPool
+    private let thumbCoalescer = InFlightImageCoalescer()
+    private let previewCoalescer = InFlightImageCoalescer()
+    private var legacyPreviewDemandToken: UUID?
     private var loggedThumbCount = 0
     private var _state: CameraConnectionState = .disconnected(reason: "请选择外置 SD 卡或相机存储目录")
     private var _rootURL: URL?
@@ -35,7 +38,10 @@ public final class ExternalVolumePhotoSource: CameraPhotoSource, @unchecked Send
         }
     }
 
-    public init() {}
+    public init() {
+        self.thumbPool = PriorityPermitPool(value: 4, demandController: demandController)
+        self.previewPool = PriorityPermitPool(value: 2, demandController: demandController)
+    }
 
     deinit {
         releaseCurrentScope()
@@ -44,6 +50,8 @@ public final class ExternalVolumePhotoSource: CameraPhotoSource, @unchecked Send
     /// Attaches a user-selected folder URL (from `UIDocumentPickerViewController` with `.folder` UTType)
     /// and immediately scans photos.
     public func attachFolder(url: URL) async throws -> [CameraPhotoItem] {
+        thumbCoalescer.cancelAll(below: .activeTransfer)
+        previewCoalescer.cancelAll(below: .activeTransfer)
         releaseCurrentScope()
 
         let started = url.startAccessingSecurityScopedResource()
@@ -81,6 +89,8 @@ public final class ExternalVolumePhotoSource: CameraPhotoSource, @unchecked Send
     }
 
     public func disconnect() async {
+        thumbCoalescer.cancelAll(below: .activeTransfer)
+        previewCoalescer.cancelAll(below: .activeTransfer)
         releaseCurrentScope()
         lock.withLock {
             _items = []
@@ -132,74 +142,141 @@ public final class ExternalVolumePhotoSource: CameraPhotoSource, @unchecked Send
     }
 
     public func setPreviewPriorityActive(_ active: Bool) {
-        Task { await thumbPauseGate.setPaused(active) }
+        let tokenToEnd: UUID? = lock.withLock {
+            if active {
+                if legacyPreviewDemandToken == nil {
+                    legacyPreviewDemandToken = beginDemand(.preview)
+                }
+                return nil
+            } else {
+                let t = legacyPreviewDemandToken
+                legacyPreviewDemandToken = nil
+                return t
+            }
+        }
+        if let tokenToEnd {
+            endDemand(tokenToEnd)
+        }
+    }
+
+    @discardableResult
+    public func beginDemand(_ kind: CameraDemandKind) -> UUID {
+        let token = demandController.beginDemand(kind)
+        if kind == .transfer {
+            thumbCoalescer.cancelAll(below: .activeTransfer)
+            previewCoalescer.cancelAll(below: .activeTransfer)
+        } else if kind == .preview {
+            thumbCoalescer.cancelAll(below: .activePreview)
+        } else if kind == .scrolling {
+            thumbCoalescer.cancelAll(below: .visibleThumbnail)
+        }
+        return token
+    }
+
+    public func endDemand(_ token: UUID) {
+        demandController.endDemand(token)
     }
 
     public func loadThumbnailImage(for item: CameraPhotoItem, highPriority: Bool) async throws -> UIImage {
-        try await thumbPauseGate.waitIfPaused()
-        try await thumbSemaphore.acquire(highPriority: highPriority)
-        defer {
-            Task { await thumbSemaphore.release() }
-        }
+        let priority: CameraWorkPriority = highPriority ? .visibleThumbnail : .thumbnailPrefetch
+        let key = item.dedupKey
 
-        let targetURL = item.jpgResource?.url ?? item.rawResource?.url
-        guard let targetURL else {
-            throw CameraSourceError.resourceUnavailable(item.primaryFilename)
-        }
-        let t0 = Date()
-        let prio: TaskPriority = highPriority ? .userInitiated : .utility
-        let result: (image: UIImage, methodTag: String, exifOrientation: Int) = try await Task.detached(priority: prio) {
-            // Tier 1 (List Grid): read ONLY first 64 KB for JPG embedded EXIF thumbnail (~2-5ms over USB!)
-            if let extracted = ImageThumbnailCache.extractFastListThumbnail(
-                fromFileURL: targetURL,
-                maxPixelSize: ThumbnailTier.listMaxPixelSize
-            ) {
-                return extracted
+        return try await thumbCoalescer.load(
+            key: key,
+            priority: priority,
+            onPromote: { [weak self] newPrio in
+                self?.thumbPool.promote(key: key, to: newPrio)
             }
-            throw CameraSourceError.resourceUnavailable(item.primaryFilename)
-        }.value
+        ) { [weak self] in
+            guard let self else { throw CameraSourceError.cancelled }
+            let effectivePriority = try await self.thumbPool.acquire(priority: priority, key: key)
+            defer { self.thumbPool.release() }
 
-        let n = lock.withLock { () -> Int in
-            loggedThumbCount += 1
-            return loggedThumbCount
+            self.demandController.beginActivity(priority: effectivePriority)
+            defer { self.demandController.endActivity(priority: effectivePriority) }
+
+            let targetURL = item.jpgResource?.url ?? item.rawResource?.url
+            guard let targetURL else {
+                throw CameraSourceError.resourceUnavailable(item.primaryFilename)
+            }
+            let t0 = Date()
+            let prio: TaskPriority = effectivePriority >= .visibleThumbnail ? .userInitiated : .utility
+            let result: (image: UIImage, methodTag: String, exifOrientation: Int) = try await Task.detached(priority: prio) {
+                try Task.checkCancellation()
+                // Tier 1 (List Grid): read ONLY first 64 KB (JPG) or ~80 KB (RW2 Tag 0x002E)!
+                if let extracted = ImageThumbnailCache.extractFastListThumbnail(
+                    fromFileURL: targetURL,
+                    maxPixelSize: ThumbnailTier.listMaxPixelSize
+                ) {
+                    return extracted
+                }
+                throw CameraSourceError.resourceUnavailable(item.primaryFilename)
+            }.value
+
+            let n = self.lock.withLock { () -> Int in
+                self.loggedThumbCount += 1
+                return self.loggedThumbCount
+            }
+            if n <= 5 || n % 25 == 0 {
+                let ms = Int(Date().timeIntervalSince(t0) * 1000)
+                let w = result.image.cgImage?.width ?? Int(result.image.size.width)
+                let h = result.image.cgImage?.height ?? Int(result.image.size.height)
+                DebugLogger.shared.info("Perf", "USB目录 缩略图 #\(n) \(targetURL.lastPathComponent): \(w)x\(h), \(ms) ms (\(result.methodTag),orient=\(result.exifOrientation))")
+            }
+            return result.image
         }
-        if n <= 5 || n % 25 == 0 {
-            let ms = Int(Date().timeIntervalSince(t0) * 1000)
-            let w = result.image.cgImage?.width ?? Int(result.image.size.width)
-            let h = result.image.cgImage?.height ?? Int(result.image.size.height)
-            DebugLogger.shared.info("Perf", "USB目录 缩略图 #\(n) \(targetURL.lastPathComponent): \(w)x\(h), \(ms) ms (\(result.methodTag),orient=\(result.exifOrientation))")
-        }
-        return result.image
     }
 
     public func loadPreviewImage(for item: CameraPhotoItem) async throws -> UIImage {
-        try await previewSemaphore.acquire(highPriority: true)
-        defer {
-            Task { await previewSemaphore.release() }
+        try await loadPreviewImage(for: item, priority: .activePreview)
+    }
+
+    public func loadPreviewImage(for item: CameraPhotoItem, priority: CameraWorkPriority) async throws -> UIImage {
+        let key = item.dedupKey
+        if priority == .activePreview {
+            previewCoalescer.cancelAll(below: .activePreview, excludingKey: key)
         }
 
-        let rawURL = item.rawResource?.url
-        let jpgURL = item.jpgResource?.url
-        guard rawURL != nil || jpgURL != nil else {
-            throw CameraSourceError.resourceUnavailable(item.primaryFilename)
-        }
-        let t0 = Date()
-        let result: (image: UIImage, methodTag: String) = try await Task.detached(priority: .userInitiated) {
-            if let extracted = ImageThumbnailCache.extractCrispPreview(
-                rawURL: rawURL,
-                jpgURL: jpgURL,
-                maxPixelSize: ThumbnailTier.previewMaxPixelSize
-            ) {
-                return extracted
+        return try await previewCoalescer.load(
+            key: key,
+            priority: priority,
+            onPromote: { [weak self] newPrio in
+                self?.previewPool.promote(key: key, to: newPrio)
             }
-            throw CameraSourceError.resourceUnavailable(item.primaryFilename)
-        }.value
+        ) { [weak self] in
+            guard let self else { throw CameraSourceError.cancelled }
+            let effectivePriority = try await self.previewPool.acquire(priority: priority, key: key)
+            defer { self.previewPool.release() }
 
-        let ms = Int(Date().timeIntervalSince(t0) * 1000)
-        let w = result.image.cgImage?.width ?? Int(result.image.size.width)
-        let h = result.image.cgImage?.height ?? Int(result.image.size.height)
-        DebugLogger.shared.info("Perf", "USB目录 预览 \(item.primaryFilename): \(w)x\(h), \(ms) ms (\(result.methodTag))")
-        return result.image
+            self.demandController.beginActivity(priority: effectivePriority)
+            defer { self.demandController.endActivity(priority: effectivePriority) }
+
+            let rawURL = item.rawResource?.url
+            let jpgURL = item.jpgResource?.url
+            guard rawURL != nil || jpgURL != nil else {
+                throw CameraSourceError.resourceUnavailable(item.primaryFilename)
+            }
+            let t0 = Date()
+            let taskPrio: TaskPriority = effectivePriority >= .activePreview ? .userInitiated : .utility
+            let result: (image: UIImage, methodTag: String) = try await Task.detached(priority: taskPrio) {
+                try Task.checkCancellation()
+                if let extracted = ImageThumbnailCache.extractCrispPreview(
+                    rawURL: rawURL,
+                    jpgURL: jpgURL,
+                    maxPixelSize: ThumbnailTier.previewMaxPixelSize
+                ) {
+                    return extracted
+                }
+                throw CameraSourceError.resourceUnavailable(item.primaryFilename)
+            }.value
+
+            let ms = Int(Date().timeIntervalSince(t0) * 1000)
+            let w = Int(result.image.size.width * result.image.scale)
+            let h = Int(result.image.size.height * result.image.scale)
+            let laneTag = (effectivePriority == .activePreview) ? "预览" : "预热"
+            DebugLogger.shared.info("Perf", "USB目录 \(laneTag) \(item.primaryFilename): \(w)x\(h), \(ms) ms (\(result.methodTag))")
+            return result.image
+        }
     }
 
     public func loadThumbnailData(for item: CameraPhotoItem, highPriority: Bool) async throws -> Data {
@@ -209,7 +286,6 @@ public final class ExternalVolumePhotoSource: CameraPhotoSource, @unchecked Send
         }
         let prio: TaskPriority = highPriority ? .userInitiated : .utility
         return try await Task.detached(priority: prio) {
-            // Tier 1 (List Grid): 240px reads embedded EXIF thumbnail directly with zero full-file decode
             if let thumbData = ImageThumbnailCache.extractThumbnailData(
                 fromFileURL: targetURL,
                 maxPixelSize: ThumbnailTier.listMaxPixelSize
@@ -226,7 +302,6 @@ public final class ExternalVolumePhotoSource: CameraPhotoSource, @unchecked Send
             throw CameraSourceError.resourceUnavailable(item.primaryFilename)
         }
         return try await Task.detached(priority: .userInitiated) {
-            // Tier 2 (Full-Screen Preview): 1440px screen-fit preview without full RAW/JPEG decoding
             if let previewData = ImageThumbnailCache.extractThumbnailData(
                 fromFileURL: targetURL,
                 maxPixelSize: ThumbnailTier.previewMaxPixelSize
@@ -256,9 +331,8 @@ public final class ExternalVolumePhotoSource: CameraPhotoSource, @unchecked Send
             wantJPG = (item.rawResource == nil && item.jpgResource != nil)
         }
 
-        // Stream-copy into local temp files on iOS so PHPhotoLibrary can move them cleanly
-        // even if the user unplugs the USB drive right after transfer finishes, while also
-        // giving real-time byte throughput metrics (MB/s)!
+        // Stream-copy into local temp files using a zero-alloc 4 MB POSIX buffer so PHPhotoLibrary can
+        // zero-copy APFS-move them cleanly even if the user unplugs USB, while giving true MB/s telemetry.
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("LumixFastUSBStage", isDirectory: true)
         try? FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
@@ -270,23 +344,41 @@ public final class ExternalVolumePhotoSource: CameraPhotoSource, @unchecked Send
         var videoURL: URL?
         var videoName: String?
 
-        if wantJPG, let res = item.jpgResource, let src = res.url {
-            jpgURL = try await Self.streamCopyFile(from: src, into: tempDir, ext: "JPG", onBytesDelta: onBytesProgress)
-            jpgName = res.filename
-        }
-        if wantRAW, let res = item.rawResource, let src = res.url {
-            rawURL = try await Self.streamCopyFile(from: src, into: tempDir, ext: "RW2", onBytesDelta: onBytesProgress)
-            rawName = res.filename
-        }
-        if jpgURL == nil && rawURL == nil, let res = item.videoResource, let src = res.url {
-            let ext = (res.filename as NSString).pathExtension
-            videoURL = try await Self.streamCopyFile(
-                from: src,
-                into: tempDir,
-                ext: ext.isEmpty ? "MP4" : ext,
-                onBytesDelta: onBytesProgress
-            )
-            videoName = res.filename
+        do {
+            if wantJPG, let res = item.jpgResource, let src = res.url {
+                jpgURL = try await FastFileStreamer.streamCopy(
+                    from: src,
+                    into: tempDir,
+                    fileExtension: "JPG",
+                    onBytesDelta: onBytesProgress
+                )
+                jpgName = res.filename
+            }
+            if wantRAW, let res = item.rawResource, let src = res.url {
+                let ext = (res.filename as NSString).pathExtension
+                rawURL = try await FastFileStreamer.streamCopy(
+                    from: src,
+                    into: tempDir,
+                    fileExtension: ext.isEmpty ? "RW2" : ext,
+                    onBytesDelta: onBytesProgress
+                )
+                rawName = res.filename
+            }
+            if jpgURL == nil && rawURL == nil, let res = item.videoResource, let src = res.url {
+                let ext = (res.filename as NSString).pathExtension
+                videoURL = try await FastFileStreamer.streamCopy(
+                    from: src,
+                    into: tempDir,
+                    fileExtension: ext.isEmpty ? "MP4" : ext,
+                    onBytesDelta: onBytesProgress
+                )
+                videoName = res.filename
+            }
+        } catch {
+            for orphan in [jpgURL, rawURL, videoURL].compactMap({ $0 }) {
+                try? FileManager.default.removeItem(at: orphan)
+            }
+            throw error
         }
 
         guard jpgURL != nil || rawURL != nil || videoURL != nil else {
@@ -303,36 +395,6 @@ public final class ExternalVolumePhotoSource: CameraPhotoSource, @unchecked Send
             videoOriginalFilename: videoName,
             areTemporaryFiles: true
         )
-    }
-
-    // MARK: - Fast Streaming Copy (1 MB chunks -> constant ~1 MB RAM)
-
-    private static func streamCopyFile(
-        from sourceURL: URL,
-        into tempDir: URL,
-        ext: String,
-        onBytesDelta: (@Sendable (Int64) -> Void)?
-    ) async throws -> URL {
-        try await Task.detached(priority: .userInitiated) {
-            let destURL = tempDir.appendingPathComponent("\(UUID().uuidString).\(ext)")
-            let fm = FileManager.default
-            fm.createFile(atPath: destURL.path, contents: nil)
-
-            let input = try FileHandle(forReadingFrom: sourceURL)
-            defer { try? input.close() }
-            let output = try FileHandle(forWritingTo: destURL)
-            defer { try? output.close() }
-
-            let chunkSize = 1024 * 1024 // 1 MB buffer
-            while true {
-                try Task.checkCancellation()
-                let chunk = try input.read(upToCount: chunkSize) ?? Data()
-                if chunk.isEmpty { break }
-                try output.write(contentsOf: chunk)
-                onBytesDelta?(Int64(chunk.count))
-            }
-            return destURL
-        }.value
     }
 
     // MARK: - DCIM Scanner (Newest-Folder-First) & RAW+JPG Pairing
@@ -440,12 +502,18 @@ public final class ExternalVolumePhotoSource: CameraPhotoSource, @unchecked Send
 
         // Scan newest folders first, emitting immediately after each folder if multiple folders exist
         for (idx, dir) in subdirs.enumerated() {
+            try Task.checkCancellation()
             if let enumerator = fm.enumerator(
                 at: dir,
                 includingPropertiesForKeys: Array(keys),
                 options: [.skipsHiddenFiles, .skipsPackageDescendants]
             ) {
+                var visited = 0
                 for case let fileURL as URL in enumerator {
+                    visited += 1
+                    if visited % 128 == 0 {
+                        try Task.checkCancellation()
+                    }
                     ingest(fileURL: fileURL)
                 }
             }
@@ -455,6 +523,7 @@ public final class ExternalVolumePhotoSource: CameraPhotoSource, @unchecked Send
         }
 
         for fileURL in rootFiles {
+            try Task.checkCancellation()
             ingest(fileURL: fileURL)
         }
 

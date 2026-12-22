@@ -29,6 +29,8 @@ public final class ImportedGalleryViewController: UIViewController {
 
     private let imageManager = PHCachingImageManager()
     nonisolated(unsafe) private var loadTask: Task<Void, Never>?
+    nonisolated(unsafe) private var debouncedReloadTask: Task<Void, Never>?
+    private var needsReloadOnAppear = false
     nonisolated(unsafe) private var didRegisterPhotoObserver = false
     nonisolated(unsafe) private var importObserver: (any NSObjectProtocol)?
 
@@ -182,6 +184,7 @@ public final class ImportedGalleryViewController: UIViewController {
 
     deinit {
         loadTask?.cancel()
+        debouncedReloadTask?.cancel()
         if let importObserver {
             NotificationCenter.default.removeObserver(importObserver)
         }
@@ -206,7 +209,7 @@ public final class ImportedGalleryViewController: UIViewController {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.reloadLibrary()
+                self?.scheduleExternalLibraryReload()
             }
         }
 
@@ -223,9 +226,28 @@ public final class ImportedGalleryViewController: UIViewController {
             requestAuthorizationAndLoad(promptIfNotDetermined: true)
         } else if authStatus == .authorized || authStatus == .limited {
             registerPhotoObserverIfNeeded()
-            reloadLibrary()
+            if needsReloadOnAppear || allItems.isEmpty {
+                needsReloadOnAppear = false
+                reloadLibrary()
+            }
         } else {
             updateEmptyStateUI()
+        }
+    }
+
+    /// Defers PhotoKit reloads when the Imported tab is off-screen so batch transfers on the Camera tab
+    /// never trigger expensive background `PHAssetResource` scans, and debounces rapid updates when visible.
+    private func scheduleExternalLibraryReload() {
+        guard isViewLoaded, view.window != nil else {
+            needsReloadOnAppear = true
+            return
+        }
+        debouncedReloadTask?.cancel()
+        debouncedReloadTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            guard !Task.isCancelled, let self, self.view.window != nil else { return }
+            self.needsReloadOnAppear = false
+            self.reloadLibrary()
         }
     }
 
@@ -907,7 +929,7 @@ extension ImportedGalleryViewController: UICollectionViewDelegate {
 extension ImportedGalleryViewController: PHPhotoLibraryChangeObserver {
     public nonisolated func photoLibraryDidChange(_ changeInstance: PHChange) {
         Task { @MainActor [weak self] in
-            self?.reloadLibrary()
+            self?.scheduleExternalLibraryReload()
         }
     }
 }

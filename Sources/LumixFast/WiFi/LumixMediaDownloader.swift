@@ -114,20 +114,28 @@ public actor AsyncPauseGate {
 /// on every request, plus isolate full-screen previews on their own dedicated lane AND pause/cancel
 /// grid thumbnails whenever full-screen preview is active so the camera gives 100% bandwidth to preview.
 public final class LumixMediaDownloader: NSObject, @unchecked Sendable {
-    private let thumbSemaphore = AsyncSemaphore(value: 3)
-    private let previewSemaphore = AsyncSemaphore(value: 1)
-    private let originalSemaphore = AsyncSemaphore(value: 2)
-    private let thumbPauseGate = AsyncPauseGate()
+    public let demandController: PriorityDemandController
+    private let thumbPool: PriorityPermitPool
+    private let previewPool: PriorityPermitPool
+    private let originalPool: PriorityPermitPool
     private var thumbSession: URLSession!
     private var previewSession: URLSession!
     private var downloadSession: URLSession!
 
+    private struct TrackedSmallTask {
+        let task: URLSessionDataTask
+        let key: String?
+        var priority: CameraWorkPriority
+    }
+
     private let taskLock = NSLock()
     private var activeDownloads: [Int: ActiveDownload] = [:]
-    private var activeThumbDataTasks: [UUID: URLSessionDataTask] = [:]
-    private var activeSmallMediaCount = 0
-    private var lastSmallMediaFinishedAt = Date.distantPast
+    private var activeThumbDataTasks: [UUID: TrackedSmallTask] = [:]
+    private var activePreviewDataTasks: [UUID: TrackedSmallTask] = [:]
+    private var lastMediaBytesAt: Date = .distantPast
     private var loggedThumbCount = 0
+    private var legacyPreviewDemandToken: UUID?
+    private var demandObserverID: UUID?
     private let tempRootDir: URL
 
     private final class ActiveDownload {
@@ -143,11 +151,19 @@ public final class LumixMediaDownloader: NSObject, @unchecked Sendable {
         }
     }
 
-    public override init() {
+    public convenience override init() {
+        self.init(demandController: PriorityDemandController())
+    }
+
+    public init(demandController: PriorityDemandController) {
         let fm = FileManager.default
         let dir = fm.temporaryDirectory.appendingPathComponent("LumixFastDownloads", isDirectory: true)
         try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
         self.tempRootDir = dir
+        self.demandController = demandController
+        self.thumbPool = PriorityPermitPool(value: 3, demandController: demandController)
+        self.previewPool = PriorityPermitPool(value: 1, demandController: demandController)
+        self.originalPool = PriorityPermitPool(value: 2, demandController: demandController)
         super.init()
 
         let thumbConfig = URLSessionConfiguration.ephemeral
@@ -189,44 +205,123 @@ public final class LumixMediaDownloader: NSObject, @unchecked Sendable {
         queue.maxConcurrentOperationCount = 4
 
         self.downloadSession = URLSession(configuration: dlConfig, delegate: self, delegateQueue: queue)
+
+        // Synchronously cancel lower-priority sockets the exact instant preview or transfer demand begins!
+        self.demandObserverID = demandController.addObserver { [weak self] activeDemands in
+            guard let self else { return }
+            if activeDemands.contains(.transfer) {
+                self.cancelActiveThumbTasks()
+                self.cancelActivePreviewTasks(below: .activeTransfer, excludingKey: nil)
+            } else if activeDemands.contains(.preview) {
+                self.cancelActiveThumbTasks()
+            } else if activeDemands.contains(.scrolling) {
+                self.cancelActiveThumbTasks(below: .visibleThumbnail)
+            }
+        }
     }
 
     deinit {
+        if let demandObserverID {
+            demandController.removeObserver(demandObserverID)
+        }
         thumbSession?.invalidateAndCancel()
         previewSession?.invalidateAndCancel()
         downloadSession?.invalidateAndCancel()
     }
 
-    /// Pauses and immediately cancels ALL in-flight grid thumbnail sockets when full-screen preview
-    /// or batch import is active, giving 100% of the Lumix camera's SD/Wi-Fi capacity exclusively to it.
+    /// Timestamp of the latest media bytes received over `:50001` (used to avoid unnecessary `/cam.cgi` heartbeat stalls).
+    public var lastMediaActivityDate: Date {
+        taskLock.withLock { lastMediaBytesAt }
+    }
+
+    /// Backward-compatible preview priority hook wired to the synchronous reference-counted demand controller.
     public func setPreviewPriorityActive(_ active: Bool) {
-        Task { await thumbPauseGate.setPaused(active) }
-        if active {
-            let tasksToCancel = taskLock.withLock { () -> [URLSessionDataTask] in
-                let list = Array(activeThumbDataTasks.values)
-                activeThumbDataTasks.removeAll()
-                return list
+        let tokenToEnd: UUID? = taskLock.withLock {
+            if active {
+                if legacyPreviewDemandToken == nil {
+                    legacyPreviewDemandToken = demandController.beginDemand(.preview)
+                }
+                return nil
+            } else {
+                let t = legacyPreviewDemandToken
+                legacyPreviewDemandToken = nil
+                return t
             }
-            for t in tasksToCancel {
-                t.cancel()
+        }
+        if let tokenToEnd {
+            demandController.endDemand(tokenToEnd)
+        }
+    }
+
+    /// Promotes any queued or active socket matching `key` to `priority` immediately.
+    public func promote(key: String, to priority: CameraWorkPriority, isPreview: Bool) {
+        if isPreview {
+            previewPool.promote(key: key, to: priority)
+        } else {
+            thumbPool.promote(key: key, to: priority)
+        }
+        let targetSessionPriority: Float = (priority >= .activePreview)
+            ? URLSessionTask.highPriority
+            : URLSessionTask.defaultPriority
+        taskLock.withLock {
+            if isPreview {
+                for id in activePreviewDataTasks.keys {
+                    if activePreviewDataTasks[id]?.key == key {
+                        activePreviewDataTasks[id]?.priority = max(activePreviewDataTasks[id]!.priority, priority)
+                        activePreviewDataTasks[id]?.task.priority = targetSessionPriority
+                    }
+                }
+            } else {
+                for id in activeThumbDataTasks.keys {
+                    if activeThumbDataTasks[id]?.key == key {
+                        activeThumbDataTasks[id]?.priority = max(activeThumbDataTasks[id]!.priority, priority)
+                        activeThumbDataTasks[id]?.task.priority = targetSessionPriority
+                    }
+                }
             }
         }
     }
 
-    /// Waits until ALL queued/in-flight thumbnails and previews have finished AND stayed quiet for `quietMillis`.
-    /// CRITICAL for Panasonic Lumix: `:60606` SOAP Browse holds a global SD/DMS lock for ~175ms/item (2.5-5s/page),
-    /// freezing `:50001` thumbnail delivery completely. Background catalog paging MUST yield whenever thumbnails are active!
-    public func waitUntilSmallMediaIdle(quietMillis: UInt64 = 450) async {
-        let quietSec = Double(quietMillis) / 1000.0
-        while !Task.isCancelled {
-            let (active, sinceLast) = taskLock.withLock { () -> (Int, TimeInterval) in
-                (activeSmallMediaCount, Date().timeIntervalSince(lastSmallMediaFinishedAt))
+    /// Immediately cancels any in-flight `.previewPrewarm` HTTP sockets for OTHER items so the currently
+    /// visible full-screen photo claims 100% of `:50001` with zero wait!
+    public func cancelStalePreviewPrewarms(excludingKey: String?) {
+        cancelActivePreviewTasks(below: .activePreview, excludingKey: excludingKey)
+    }
+
+    private func cancelActiveThumbTasks(below threshold: CameraWorkPriority? = nil) {
+        let tasksToCancel = taskLock.withLock { () -> [URLSessionDataTask] in
+            var list: [URLSessionDataTask] = []
+            for (token, entry) in activeThumbDataTasks {
+                if let threshold, entry.priority >= threshold { continue }
+                list.append(entry.task)
+                activeThumbDataTasks.removeValue(forKey: token)
             }
-            if active == 0 && sinceLast >= quietSec {
-                return
-            }
-            try? await Task.sleep(nanoseconds: 100_000_000)
+            return list
         }
+        for t in tasksToCancel {
+            t.cancel()
+        }
+    }
+
+    private func cancelActivePreviewTasks(below threshold: CameraWorkPriority, excludingKey: String?) {
+        let tasksToCancel = taskLock.withLock { () -> [URLSessionDataTask] in
+            var list: [URLSessionDataTask] = []
+            for (token, entry) in activePreviewDataTasks {
+                if entry.priority >= threshold { continue }
+                if let excludingKey, entry.key == excludingKey { continue }
+                list.append(entry.task)
+                activePreviewDataTasks.removeValue(forKey: token)
+            }
+            return list
+        }
+        for t in tasksToCancel {
+            t.cancel()
+        }
+    }
+
+    /// Waits until background catalog paging is permitted and foreground thumbnail/preview traffic is quiet.
+    public func waitUntilSmallMediaIdle(quietMillis: UInt64 = 180) async {
+        try? await demandController.waitUntilCatalogBackgroundReady(quietMillis: quietMillis)
     }
 
     public struct SmallMediaPayload: Sendable {
@@ -240,40 +335,48 @@ public final class LumixMediaDownloader: NSObject, @unchecked Sendable {
         url: URL,
         convertHeader: String? = nil,
         highPriority: Bool = true,
-        isPreview: Bool = false
+        isPreview: Bool = false,
+        workPriority: CameraWorkPriority? = nil,
+        coalesceKey: String? = nil
     ) async throws -> SmallMediaPayload {
-        try Task.checkCancellation()
-        if !isPreview {
-            try await thumbPauseGate.waitIfPaused()
-        }
-
-        taskLock.withLock {
-            activeSmallMediaCount += 1
-        }
-        defer {
-            taskLock.withLock {
-                activeSmallMediaCount = max(0, activeSmallMediaCount - 1)
-                lastSmallMediaFinishedAt = Date()
+        let initialPriority: CameraWorkPriority = workPriority ?? {
+            if isPreview {
+                return highPriority ? .activePreview : .previewPrewarm
             }
+            return highPriority ? .visibleThumbnail : .thumbnailPrefetch
+        }()
+
+        try Task.checkCancellation()
+        if initialPriority == .activePreview {
+            cancelStalePreviewPrewarms(excludingKey: coalesceKey)
         }
 
-        let sem = isPreview ? previewSemaphore : thumbSemaphore
+        let pool = isPreview ? previewPool : thumbPool
         let targetSession = isPreview ? previewSession! : thumbSession!
         let timeoutSec: TimeInterval = isPreview ? 10 : 6
-        let maxAttempts = isPreview ? 3 : 2
 
-        try await sem.acquire(highPriority: isPreview || highPriority)
+        let effectivePriority = try await pool.acquire(priority: initialPriority, key: coalesceKey)
         defer {
-            Task { await sem.release() }
+            pool.release()
         }
 
+        if effectivePriority == .activePreview {
+            cancelStalePreviewPrewarms(excludingKey: coalesceKey)
+        }
+        demandController.beginActivity(priority: effectivePriority)
+        defer {
+            demandController.endActivity(priority: effectivePriority)
+        }
+
+        let maxAttempts = (effectivePriority >= .activePreview) ? 3 : 2
         let startTime = Date()
         var lastError: Error = CameraSourceError.downloadFailed(url.lastPathComponent)
         for attempt in 1...maxAttempts {
             try Task.checkCancellation()
-            if !isPreview {
-                try await thumbPauseGate.waitIfPaused()
+            if !demandController.isAllowed(effectivePriority) {
+                throw CancellationError()
             }
+
             var request = URLRequest(url: url)
             request.timeoutInterval = timeoutSec
             request.setValue("LUMIX Sync", forHTTPHeaderField: "User-Agent")
@@ -282,18 +385,28 @@ public final class LumixMediaDownloader: NSObject, @unchecked Sendable {
                 request.setValue(convertHeader, forHTTPHeaderField: "X-CONVERT")
             }
 
+            let sessionPriority: Float = (effectivePriority >= .activePreview)
+                ? URLSessionTask.highPriority
+                : (effectivePriority >= .visibleThumbnail ? URLSessionTask.defaultPriority : URLSessionTask.lowPriority)
+
             do {
                 let payload = try await executeCancelableDataRequest(
                     request,
                     on: targetSession,
-                    trackAsThumb: !isPreview,
-                    priority: isPreview ? URLSessionTask.highPriority : URLSessionTask.defaultPriority
+                    isPreview: isPreview,
+                    coalesceKey: coalesceKey,
+                    workPriority: effectivePriority,
+                    sessionPriority: sessionPriority
                 )
+                taskLock.withLock {
+                    lastMediaBytesAt = Date()
+                }
                 if isPreview {
                     let ms = Int(Date().timeIntervalSince(startTime) * 1000)
                     let kb = payload.data.count / 1024
                     let orientHint = payload.httpOrientation.map { ", hdrOrient=\($0)" } ?? ""
-                    DebugLogger.shared.info("Perf", "Wi-Fi 预览 \(url.lastPathComponent): \(kb) KB, \(ms) ms\(orientHint)")
+                    let laneTag = (effectivePriority == .activePreview) ? "预览" : "预热"
+                    DebugLogger.shared.info("Perf", "Wi-Fi \(laneTag) \(url.lastPathComponent): \(kb) KB, \(ms) ms\(orientHint)")
                 } else {
                     let n = taskLock.withLock { () -> Int in
                         loggedThumbCount += 1
@@ -310,8 +423,11 @@ public final class LumixMediaDownloader: NSObject, @unchecked Sendable {
             } catch {
                 lastError = error
                 if Task.isCancelled { throw CancellationError() }
+                if !demandController.isAllowed(effectivePriority) {
+                    throw CancellationError()
+                }
                 if attempt < maxAttempts {
-                    try? await Task.sleep(nanoseconds: 120_000_000)
+                    try? await Task.sleep(nanoseconds: 100_000_000)
                 }
             }
         }
@@ -335,8 +451,10 @@ public final class LumixMediaDownloader: NSObject, @unchecked Sendable {
     private func executeCancelableDataRequest(
         _ request: URLRequest,
         on targetSession: URLSession,
-        trackAsThumb: Bool,
-        priority: Float
+        isPreview: Bool,
+        coalesceKey: String?,
+        workPriority: CameraWorkPriority,
+        sessionPriority: Float
     ) async throws -> SmallMediaPayload {
         let token = UUID()
         final class TaskBox: @unchecked Sendable {
@@ -370,8 +488,10 @@ public final class LumixMediaDownloader: NSObject, @unchecked Sendable {
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 let dt = targetSession.dataTask(with: request) { [weak self] data, response, error in
-                    if trackAsThumb {
-                        _ = self?.taskLock.withLock {
+                    _ = self?.taskLock.withLock {
+                        if isPreview {
+                            self?.activePreviewDataTasks.removeValue(forKey: token)
+                        } else {
                             self?.activeThumbDataTasks.removeValue(forKey: token)
                         }
                     }
@@ -407,17 +527,22 @@ public final class LumixMediaDownloader: NSObject, @unchecked Sendable {
                         extraXHeaders: xHeaders.joined(separator: ";")
                     ))
                 }
-                dt.priority = priority
-                if trackAsThumb {
-                    taskLock.withLock {
-                        activeThumbDataTasks[token] = dt
+                dt.priority = sessionPriority
+                let tracked = TrackedSmallTask(task: dt, key: coalesceKey, priority: workPriority)
+                taskLock.withLock {
+                    if isPreview {
+                        activePreviewDataTasks[token] = tracked
+                    } else {
+                        activeThumbDataTasks[token] = tracked
                     }
                 }
                 _ = box.setAndStart(dt)
             }
         } onCancel: { [weak self] in
-            if trackAsThumb {
-                _ = self?.taskLock.withLock {
+            _ = self?.taskLock.withLock {
+                if isPreview {
+                    self?.activePreviewDataTasks.removeValue(forKey: token)
+                } else {
                     self?.activeThumbDataTasks.removeValue(forKey: token)
                 }
             }
@@ -432,9 +557,9 @@ public final class LumixMediaDownloader: NSObject, @unchecked Sendable {
         maxAttempts: Int = 3,
         onBytesDelta: (@Sendable (Int64) -> Void)? = nil
     ) async throws -> URL {
-        try await originalSemaphore.acquire()
+        try await originalPool.acquire(priority: .activeTransfer)
         defer {
-            Task { await originalSemaphore.release() }
+            originalPool.release()
         }
 
         var lastError: Error = CameraSourceError.downloadFailed(suggestedFilename)
@@ -454,7 +579,7 @@ public final class LumixMediaDownloader: NSObject, @unchecked Sendable {
                     "下载 \(suggestedFilename) 第 \(attempt)/\(maxAttempts) 次失败: \(error.localizedDescription)"
                 )
                 if attempt < maxAttempts {
-                    try? await Task.sleep(nanoseconds: UInt64(attempt) * 400_000_000)
+                    try? await Task.sleep(nanoseconds: UInt64(attempt) * 350_000_000)
                 }
             }
         }
@@ -476,6 +601,7 @@ public final class LumixMediaDownloader: NSObject, @unchecked Sendable {
         request.setValue("close", forHTTPHeaderField: "Connection")
 
         let task = downloadSession.downloadTask(with: request)
+        task.priority = URLSessionTask.highPriority
         let active = ActiveDownload(destinationURL: destURL, onBytesDelta: onBytesDelta)
 
         return try await withTaskCancellationHandler {
@@ -509,7 +635,11 @@ extension LumixMediaDownloader: URLSessionDownloadDelegate {
         totalBytesWritten: Int64,
         totalBytesExpectedToWrite: Int64
     ) {
-        guard let active = taskLock.withLock({ activeDownloads[downloadTask.taskIdentifier] }) else { return }
+        let active = taskLock.withLock { () -> ActiveDownload? in
+            lastMediaBytesAt = Date()
+            return activeDownloads[downloadTask.taskIdentifier]
+        }
+        guard let active else { return }
 
         let delta = max(0, totalBytesWritten - active.lastWrittenBytes)
         active.lastWrittenBytes = totalBytesWritten

@@ -21,11 +21,16 @@ public final class USBPTPCameraSource: NSObject, CameraPhotoSource, @unchecked S
     public var onLoadingProgress: (@Sendable (CatalogLoadingProgress) -> Void)?
 
     private let lock = NSLock()
-    // Bound concurrent USB thumbnail reads so neither ImageCaptureCore XPC nor USB MSC thrashes,
-    // and pause list thumbnails immediately when full-screen preview or batch import is active!
-    private let thumbSemaphore = AsyncSemaphore(value: 3)
-    private let previewSemaphore = AsyncSemaphore(value: 2)
-    private let thumbPauseGate = AsyncPauseGate()
+    // Bound concurrent USB thumbnail reads to 4 (64KB/80KB header reads + multi-core decode),
+    // and preempt lower-priority work synchronously whenever preview or transfer is active!
+    private let demandController = PriorityDemandController()
+    private let thumbPool: PriorityPermitPool
+    private let previewPool: PriorityPermitPool
+    private let thumbCoalescer = InFlightImageCoalescer()
+    private let previewCoalescer = InFlightImageCoalescer()
+    private var legacyPreviewDemandToken: UUID?
+    private var directURLSupported: Bool?
+    private var directURLNilCount = 0
     private var loggedThumbCount = 0
 
     private var _state: CameraConnectionState = .disconnected(reason: "插上 USB-C 读卡器或 PC(Storage) 模式的 Lumix 相机后点击扫描")
@@ -48,6 +53,8 @@ public final class USBPTPCameraSource: NSObject, CameraPhotoSource, @unchecked S
     }
 
     public override init() {
+        self.thumbPool = PriorityPermitPool(value: 4, demandController: demandController)
+        self.previewPool = PriorityPermitPool(value: 2, demandController: demandController)
         super.init()
     }
 
@@ -73,6 +80,8 @@ public final class USBPTPCameraSource: NSObject, CameraPhotoSource, @unchecked S
         lock.withLock {
             browser = devBrowser
             isCatalogReady = false
+            directURLSupported = nil
+            directURLNilCount = 0
         }
 
         let finalAuth: ICAuthorizationStatus
@@ -116,6 +125,9 @@ public final class USBPTPCameraSource: NSObject, CameraPhotoSource, @unchecked S
     }
 
     public func disconnect() async {
+        thumbCoalescer.cancelAll(below: .activeTransfer)
+        previewCoalescer.cancelAll(below: .activeTransfer)
+
         let (devs, br, progresses, pendingConn, pendingCat) = lock.withLock {
             let ds = discoveredDevices.isEmpty ? (activeDevice.map { [$0] } ?? []) : discoveredDevices
             let b = browser
@@ -127,6 +139,8 @@ public final class USBPTPCameraSource: NSObject, CameraPhotoSource, @unchecked S
             filesByID.removeAll()
             currentItems.removeAll()
             isCatalogReady = false
+            directURLSupported = nil
+            directURLNilCount = 0
             let pc = connectContinuation
             connectContinuation = nil
             let pcat = catalogReadyContinuation
@@ -147,6 +161,9 @@ public final class USBPTPCameraSource: NSObject, CameraPhotoSource, @unchecked S
     }
 
     public func switchSDSlot(_ slot: SDSlot) async throws {
+        thumbCoalescer.cancelAll(below: .activeTransfer)
+        previewCoalescer.cancelAll(below: .activeTransfer)
+
         let target: ICCameraDevice? = lock.withLock {
             let idx = (slot == .sd1) ? 0 : 1
             guard idx < discoveredDevices.count else { return nil }
@@ -154,6 +171,8 @@ public final class USBPTPCameraSource: NSObject, CameraPhotoSource, @unchecked S
             activeDevice = chosen
             filesByID.removeAll()
             currentItems.removeAll()
+            directURLSupported = nil
+            directURLNilCount = 0
             if let media = chosen.mediaFiles {
                 for item in media {
                     if let file = item as? ICCameraFile {
@@ -214,140 +233,218 @@ public final class USBPTPCameraSource: NSObject, CameraPhotoSource, @unchecked S
     }
 
     public func setPreviewPriorityActive(_ active: Bool) {
-        Task { await thumbPauseGate.setPaused(active) }
+        let tokenToEnd: UUID? = lock.withLock {
+            if active {
+                if legacyPreviewDemandToken == nil {
+                    legacyPreviewDemandToken = beginDemand(.preview)
+                }
+                return nil
+            } else {
+                let t = legacyPreviewDemandToken
+                legacyPreviewDemandToken = nil
+                return t
+            }
+        }
+        if let tokenToEnd {
+            endDemand(tokenToEnd)
+        }
+    }
+
+    @discardableResult
+    public func beginDemand(_ kind: CameraDemandKind) -> UUID {
+        let token = demandController.beginDemand(kind)
+        if kind == .transfer {
+            thumbCoalescer.cancelAll(below: .activeTransfer)
+            previewCoalescer.cancelAll(below: .activeTransfer)
+        } else if kind == .preview {
+            thumbCoalescer.cancelAll(below: .activePreview)
+        } else if kind == .scrolling {
+            thumbCoalescer.cancelAll(below: .visibleThumbnail)
+        }
+        return token
+    }
+
+    public func endDemand(_ token: UUID) {
+        demandController.endDemand(token)
     }
 
     public func loadThumbnailImage(for item: CameraPhotoItem, highPriority: Bool) async throws -> UIImage {
-        try await thumbPauseGate.waitIfPaused()
-        try await thumbSemaphore.acquire(highPriority: highPriority)
-        defer {
-            Task { await thumbSemaphore.release() }
-        }
+        let priority: CameraWorkPriority = highPriority ? .visibleThumbnail : .thumbnailPrefetch
+        let key = item.dedupKey
 
-        guard let file = preferredICFile(for: item, preferJPG: true) else {
-            throw CameraSourceError.resourceUnavailable(item.primaryFilename)
-        }
+        return try await thumbCoalescer.load(
+            key: key,
+            priority: priority,
+            onPromote: { [weak self] newPrio in
+                self?.thumbPool.promote(key: key, to: newPrio)
+            }
+        ) { [weak self] in
+            guard let self else { throw CameraSourceError.cancelled }
+            let effectivePriority = try await self.thumbPool.acquire(priority: priority, key: key)
+            defer { self.thumbPool.release() }
 
-        let t0 = Date()
-        let filename = file.name ?? item.primaryFilename
+            self.demandController.beginActivity(priority: effectivePriority)
+            defer { self.demandController.endActivity(priority: effectivePriority) }
 
-        // Fast path (iOS 17+ Mass Storage — Lumix PC(Storage) & SD readers):
-        // Request a direct kernel filesystem URL for the file (zero XPC image serialization!),
-        // then read ONLY the first 64 KB for the embedded 160x120 EXIF thumbnail (~2-5ms!)
-        // with deterministic IFD0 orientation applied so portrait shots are ALWAYS upright!
-        if let fileURL = await requestDirectFileURL(for: file) {
-            let prio: TaskPriority = highPriority ? .userInitiated : .utility
-            let extracted: (image: UIImage, methodTag: String, exifOrientation: Int)? = await Task.detached(priority: prio) {
-                let scoped = fileURL.startAccessingSecurityScopedResource()
-                defer { if scoped { fileURL.stopAccessingSecurityScopedResource() } }
-                return ImageThumbnailCache.extractFastListThumbnail(
-                    fromFileURL: fileURL,
-                    maxPixelSize: ThumbnailTier.listMaxPixelSize
+            guard let file = self.preferredICFile(for: item, preferJPG: true) else {
+                throw CameraSourceError.resourceUnavailable(item.primaryFilename)
+            }
+
+            let t0 = Date()
+            let filename = file.name ?? item.primaryFilename
+
+            // Fast path (iOS 17+ Mass Storage — Lumix PC(Storage) & SD readers):
+            // Request direct kernel filesystem URL, then read ONLY 64 KB (JPG) or ~80 KB (RW2 Tag 0x002E)!
+            if let fileURL = await self.requestDirectFileURLIfSupported(for: file) {
+                try Task.checkCancellation()
+                let prio: TaskPriority = effectivePriority >= .visibleThumbnail ? .userInitiated : .utility
+                let extracted: (image: UIImage, methodTag: String, exifOrientation: Int)? = await Task.detached(priority: prio) {
+                    let scoped = fileURL.startAccessingSecurityScopedResource()
+                    defer { if scoped { fileURL.stopAccessingSecurityScopedResource() } }
+                    return ImageThumbnailCache.extractFastListThumbnail(
+                        fromFileURL: fileURL,
+                        maxPixelSize: ThumbnailTier.listMaxPixelSize
+                    )
+                }.value
+
+                if let extracted {
+                    self.logThumbPerf(
+                        filename: filename,
+                        image: extracted.image,
+                        bytes: nil,
+                        tag: "msc-\(extracted.methodTag),orient=\(extracted.exifOrientation)",
+                        since: t0
+                    )
+                    return extracted.image
+                }
+            }
+
+            // Fallback (pure PTP cameras): pass `options: nil` so ImageCaptureCore returns native fast GetThumb (~10 KB)
+            // WITHOUT reading or downsampling the full 10-30 MB file, and apply `file.orientation` from IC!
+            try Task.checkCancellation()
+            let data = try await self.fetchICThumbnailData(for: file, options: nil, fallbackName: item.primaryFilename)
+            let icOrientation = Int(file.orientation.rawValue)
+            let img = await Task.detached(priority: effectivePriority >= .visibleThumbnail ? .userInitiated : .utility) {
+                ImageThumbnailCache.decodeImage(
+                    from: data,
+                    maxPixelSize: ThumbnailTier.listMaxPixelSize,
+                    fallbackEXIFOrientation: icOrientation,
+                    bakeOrientation: true
                 )
             }.value
-
-            if let extracted {
-                logThumbPerf(
-                    filename: filename,
-                    image: extracted.image,
-                    bytes: nil,
-                    tag: "msc-\(extracted.methodTag),orient=\(extracted.exifOrientation)",
-                    since: t0
-                )
-                return extracted.image
-            }
+            guard let img else { throw CameraSourceError.resourceUnavailable(item.primaryFilename) }
+            self.logThumbPerf(filename: filename, image: img, bytes: data.count, tag: "ic-getthumb,orient=\(icOrientation)", since: t0)
+            return img
         }
-
-        // Fallback (pure PTP cameras): pass `options: nil` so ImageCaptureCore returns native fast GetThumb (~10 KB)
-        // WITHOUT reading or downsampling the full 10-30 MB file, and apply `file.orientation` from IC!
-        let data = try await fetchICThumbnailData(for: file, options: nil, fallbackName: item.primaryFilename)
-        let icOrientation = Int(file.orientation.rawValue)
-        let img = await Task.detached(priority: highPriority ? .userInitiated : .utility) {
-            ImageThumbnailCache.decodeImage(
-                from: data,
-                maxPixelSize: ThumbnailTier.listMaxPixelSize,
-                fallbackEXIFOrientation: icOrientation
-            )
-        }.value
-        guard let img else { throw CameraSourceError.resourceUnavailable(item.primaryFilename) }
-        logThumbPerf(filename: filename, image: img, bytes: data.count, tag: "ic-getthumb,orient=\(icOrientation)", since: t0)
-        return img
     }
 
     public func loadPreviewImage(for item: CameraPhotoItem) async throws -> UIImage {
-        try await previewSemaphore.acquire(highPriority: true)
-        defer {
-            Task { await previewSemaphore.release() }
+        try await loadPreviewImage(for: item, priority: .activePreview)
+    }
+
+    public func loadPreviewImage(for item: CameraPhotoItem, priority: CameraWorkPriority) async throws -> UIImage {
+        let key = item.dedupKey
+        if priority == .activePreview {
+            previewCoalescer.cancelAll(below: .activePreview, excludingKey: key)
         }
 
-        let jpgFile = icFile(for: item.jpgResource?.itemIdentifier)
-        let rawFile = icFile(for: item.rawResource?.itemIdentifier)
-        let fallbackFile = preferredICFile(for: item, preferJPG: true)
-        guard fallbackFile != nil else {
-            throw CameraSourceError.resourceUnavailable(item.primaryFilename)
-        }
+        return try await previewCoalescer.load(
+            key: key,
+            priority: priority,
+            onPromote: { [weak self] newPrio in
+                self?.previewPool.promote(key: key, to: newPrio)
+            }
+        ) { [weak self] in
+            guard let self else { throw CameraSourceError.cancelled }
+            let effectivePriority = try await self.previewPool.acquire(priority: priority, key: key)
+            defer { self.previewPool.release() }
 
-        let t0 = Date()
+            self.demandController.beginActivity(priority: effectivePriority)
+            defer { self.demandController.endActivity(priority: effectivePriority) }
 
-        // Fast path (iOS 17+ Mass Storage — Lumix PC(Storage) & SD readers):
-        // 1) For RAW+JPG / RAW, grab `.RW2` direct URL and extract Lumix's embedded 1920x1280 JPEG preview (~20-40ms!)
-        // 2) For pure JPG (or if RW2 lacks large preview), hardware-downsample `.JPG` directly to 1440px in-process!
-        let rawURL = await (rawFile != nil ? requestDirectFileURL(for: rawFile!) : nil)
-        let jpgURL = await (jpgFile != nil ? requestDirectFileURL(for: jpgFile!) : nil)
+            let jpgFile = self.icFile(for: item.jpgResource?.itemIdentifier)
+            let rawFile = self.icFile(for: item.rawResource?.itemIdentifier)
+            let fallbackFile = self.preferredICFile(for: item, preferJPG: true)
+            guard fallbackFile != nil else {
+                throw CameraSourceError.resourceUnavailable(item.primaryFilename)
+            }
 
-        if rawURL != nil || jpgURL != nil {
-            let extracted: (image: UIImage, methodTag: String)? = await Task.detached(priority: .userInitiated) {
-                let rawScoped = rawURL?.startAccessingSecurityScopedResource() ?? false
-                let jpgScoped = jpgURL?.startAccessingSecurityScopedResource() ?? false
-                defer {
-                    if rawScoped, let rawURL { rawURL.stopAccessingSecurityScopedResource() }
-                    if jpgScoped, let jpgURL { jpgURL.stopAccessingSecurityScopedResource() }
+            let t0 = Date()
+            let taskPrio: TaskPriority = effectivePriority >= .activePreview ? .userInitiated : .utility
+
+            // Fast path 1 (iOS 17+ MSC): request ONLY `rawFile`'s direct URL first so RAW+JPG skips
+            // a redundant second XPC call when RW2's Tag 0x002E embedded 1920x1280 JPEG succeeds!
+            if let rawFile, let rawURL = await self.requestDirectFileURLIfSupported(for: rawFile) {
+                try Task.checkCancellation()
+                let extracted: (image: UIImage, methodTag: String)? = await Task.detached(priority: taskPrio) {
+                    let scoped = rawURL.startAccessingSecurityScopedResource()
+                    defer { if scoped { rawURL.stopAccessingSecurityScopedResource() } }
+                    return ImageThumbnailCache.extractCrispPreview(
+                        rawURL: rawURL,
+                        jpgURL: nil,
+                        maxPixelSize: ThumbnailTier.previewMaxPixelSize
+                    )
+                }.value
+                if let extracted {
+                    let ms = Int(Date().timeIntervalSince(t0) * 1000)
+                    let w = Int(extracted.image.size.width * extracted.image.scale)
+                    let h = Int(extracted.image.size.height * extracted.image.scale)
+                    DebugLogger.shared.info("Perf", "USB自动 预览 \(item.primaryFilename): \(w)x\(h), \(ms) ms (msc-\(extracted.methodTag))")
+                    return extracted.image
                 }
-                return ImageThumbnailCache.extractCrispPreview(
-                    rawURL: rawURL,
-                    jpgURL: jpgURL,
-                    maxPixelSize: ThumbnailTier.previewMaxPixelSize
+            }
+
+            // Fast path 2 (pure JPG or RAW fallback): request `jpgFile`'s direct URL on demand
+            if let jpgFile, let jpgURL = await self.requestDirectFileURLIfSupported(for: jpgFile) {
+                try Task.checkCancellation()
+                let extracted: (image: UIImage, methodTag: String)? = await Task.detached(priority: taskPrio) {
+                    let scoped = jpgURL.startAccessingSecurityScopedResource()
+                    defer { if scoped { jpgURL.stopAccessingSecurityScopedResource() } }
+                    return ImageThumbnailCache.extractCrispPreview(
+                        rawURL: nil,
+                        jpgURL: jpgURL,
+                        maxPixelSize: ThumbnailTier.previewMaxPixelSize
+                    )
+                }.value
+                if let extracted {
+                    let ms = Int(Date().timeIntervalSince(t0) * 1000)
+                    let w = Int(extracted.image.size.width * extracted.image.scale)
+                    let h = Int(extracted.image.size.height * extracted.image.scale)
+                    DebugLogger.shared.info("Perf", "USB自动 预览 \(item.primaryFilename): \(w)x\(h), \(ms) ms (msc-\(extracted.methodTag))")
+                    return extracted.image
+                }
+            }
+
+            // Fallback (pure PTP): per Apple ICCameraItem.h, NEVER pass `.imageSourceShouldCache` alongside
+            // `.imageSourceThumbnailMaxPixelSize` because ShouldCache forces IC to IGNORE MaxPixelSize!
+            try Task.checkCancellation()
+            let targetFile = rawFile ?? fallbackFile!
+            let options: [ICCameraItemThumbnailOption: Any] = [
+                .imageSourceThumbnailMaxPixelSize: ThumbnailTier.previewMaxPixelSize
+            ]
+            let data = try await self.fetchICThumbnailData(for: targetFile, options: options, fallbackName: item.primaryFilename)
+            let icOrientation = Int(targetFile.orientation.rawValue)
+            let img = await Task.detached(priority: taskPrio) {
+                ImageThumbnailCache.decodeImage(
+                    from: data,
+                    maxPixelSize: ThumbnailTier.previewMaxPixelSize,
+                    fallbackEXIFOrientation: icOrientation,
+                    bakeOrientation: false
                 )
             }.value
-
-            if let extracted {
-                let ms = Int(Date().timeIntervalSince(t0) * 1000)
-                let w = extracted.image.cgImage?.width ?? Int(extracted.image.size.width)
-                let h = extracted.image.cgImage?.height ?? Int(extracted.image.size.height)
-                DebugLogger.shared.info("Perf", "USB自动 预览 \(item.primaryFilename): \(w)x\(h), \(ms) ms (msc-\(extracted.methodTag))")
-                return extracted.image
-            }
+            guard let img else { throw CameraSourceError.resourceUnavailable(item.primaryFilename) }
+            let ms = Int(Date().timeIntervalSince(t0) * 1000)
+            let w = Int(img.size.width * img.scale)
+            let h = Int(img.size.height * img.scale)
+            DebugLogger.shared.info("Perf", "USB自动 预览 \(targetFile.name ?? item.primaryFilename): \(w)x\(h), \(data.count / 1024) KB, \(ms) ms (ic-1440)")
+            return img
         }
-
-        // Fallback (pure PTP): per Apple ICCameraItem.h, NEVER pass `.imageSourceShouldCache` alongside
-        // `.imageSourceThumbnailMaxPixelSize` because ShouldCache forces IC to IGNORE MaxPixelSize!
-        let targetFile = rawFile ?? fallbackFile!
-        let options: [ICCameraItemThumbnailOption: Any] = [
-            .imageSourceThumbnailMaxPixelSize: ThumbnailTier.previewMaxPixelSize
-        ]
-        let data = try await fetchICThumbnailData(for: targetFile, options: options, fallbackName: item.primaryFilename)
-        let icOrientation = Int(targetFile.orientation.rawValue)
-        let img = await Task.detached(priority: .userInitiated) {
-            ImageThumbnailCache.decodeImage(
-                from: data,
-                maxPixelSize: ThumbnailTier.previewMaxPixelSize,
-                fallbackEXIFOrientation: icOrientation
-            )
-        }.value
-        guard let img else { throw CameraSourceError.resourceUnavailable(item.primaryFilename) }
-        let ms = Int(Date().timeIntervalSince(t0) * 1000)
-        let w = img.cgImage?.width ?? Int(img.size.width)
-        let h = img.cgImage?.height ?? Int(img.size.height)
-        DebugLogger.shared.info("Perf", "USB自动 预览 \(targetFile.name ?? item.primaryFilename): \(w)x\(h), \(data.count / 1024) KB, \(ms) ms (ic-1440)")
-        return img
     }
 
     public func loadThumbnailData(for item: CameraPhotoItem, highPriority: Bool) async throws -> Data {
-        try await thumbPauseGate.waitIfPaused()
-        try await thumbSemaphore.acquire(highPriority: highPriority)
-        defer {
-            Task { await thumbSemaphore.release() }
-        }
+        let priority: CameraWorkPriority = highPriority ? .visibleThumbnail : .thumbnailPrefetch
+        _ = try await thumbPool.acquire(priority: priority, key: item.dedupKey)
+        defer { thumbPool.release() }
         guard let file = preferredICFile(for: item, preferJPG: true) else {
             throw CameraSourceError.resourceUnavailable(item.primaryFilename)
         }
@@ -355,10 +452,8 @@ public final class USBPTPCameraSource: NSObject, CameraPhotoSource, @unchecked S
     }
 
     public func loadPreviewData(for item: CameraPhotoItem) async throws -> Data {
-        try await previewSemaphore.acquire(highPriority: true)
-        defer {
-            Task { await previewSemaphore.release() }
-        }
+        _ = try await previewPool.acquire(priority: .activePreview, key: item.dedupKey)
+        defer { previewPool.release() }
         guard let file = preferredICFile(for: item, preferJPG: true) else {
             throw CameraSourceError.resourceUnavailable(item.primaryFilename)
         }
@@ -366,6 +461,25 @@ public final class USBPTPCameraSource: NSObject, CameraPhotoSource, @unchecked S
             .imageSourceThumbnailMaxPixelSize: ThumbnailTier.previewMaxPixelSize
         ]
         return try await fetchICThumbnailData(for: file, options: options, fallbackName: item.primaryFilename)
+    }
+
+    private func requestDirectFileURLIfSupported(for file: ICCameraFile) async -> URL? {
+        let cached = lock.withLock { directURLSupported }
+        if cached == false {
+            return nil
+        }
+        let url = await requestDirectFileURL(for: file)
+        lock.withLock {
+            if url != nil {
+                directURLSupported = true
+            } else if directURLSupported == nil {
+                directURLNilCount += 1
+                if directURLNilCount >= 2 {
+                    directURLSupported = false
+                }
+            }
+        }
+        return url
     }
 
     private func requestDirectFileURL(for file: ICCameraFile) async -> URL? {
@@ -438,17 +552,24 @@ public final class USBPTPCameraSource: NSObject, CameraPhotoSource, @unchecked S
         var videoURL: URL?
         var videoName: String?
 
-        if wantJPG, let res = item.jpgResource, let file = icFile(for: res.itemIdentifier) {
-            jpgURL = try await downloadICFile(file, into: tempDir, onBytesDelta: onBytesProgress)
-            jpgName = res.filename
-        }
-        if wantRAW, let res = item.rawResource, let file = icFile(for: res.itemIdentifier) {
-            rawURL = try await downloadICFile(file, into: tempDir, onBytesDelta: onBytesProgress)
-            rawName = res.filename
-        }
-        if jpgURL == nil && rawURL == nil, let res = item.videoResource, let file = icFile(for: res.itemIdentifier) {
-            videoURL = try await downloadICFile(file, into: tempDir, onBytesDelta: onBytesProgress)
-            videoName = res.filename
+        do {
+            if wantJPG, let res = item.jpgResource, let file = icFile(for: res.itemIdentifier) {
+                jpgURL = try await downloadICFilePreferringDirectMSC(file, into: tempDir, onBytesDelta: onBytesProgress)
+                jpgName = res.filename
+            }
+            if wantRAW, let res = item.rawResource, let file = icFile(for: res.itemIdentifier) {
+                rawURL = try await downloadICFilePreferringDirectMSC(file, into: tempDir, onBytesDelta: onBytesProgress)
+                rawName = res.filename
+            }
+            if jpgURL == nil && rawURL == nil, let res = item.videoResource, let file = icFile(for: res.itemIdentifier) {
+                videoURL = try await downloadICFilePreferringDirectMSC(file, into: tempDir, onBytesDelta: onBytesProgress)
+                videoName = res.filename
+            }
+        } catch {
+            for orphan in [jpgURL, rawURL, videoURL].compactMap({ $0 }) {
+                try? FileManager.default.removeItem(at: orphan)
+            }
+            throw error
         }
 
         guard jpgURL != nil || rawURL != nil || videoURL != nil else {
@@ -467,7 +588,36 @@ public final class USBPTPCameraSource: NSObject, CameraPhotoSource, @unchecked S
         )
     }
 
-    // MARK: - Modern Streaming Download (`ICCameraFile.requestDownload`)
+    // MARK: - High-Speed MSC Direct Streaming + ImageCaptureCore Fallback
+
+    /// Uses iOS 17+ direct MSC filesystem URL + 4 MB POSIX streaming copy when available
+    /// (bypassing slow `icdd` XPC transfer daemon for up to 2x higher USB-C throughput!),
+    /// falling back seamlessly to `ICCameraFile.requestDownload` for pure PTP devices.
+    private func downloadICFilePreferringDirectMSC(
+        _ file: ICCameraFile,
+        into directory: URL,
+        onBytesDelta: (@Sendable (Int64) -> Void)?
+    ) async throws -> URL {
+        if let directURL = await requestDirectFileURLIfSupported(for: file) {
+            let ext = ((file.name ?? directURL.lastPathComponent) as NSString).pathExtension
+            do {
+                return try await FastFileStreamer.streamCopy(
+                    from: directURL,
+                    into: directory,
+                    fileExtension: ext.isEmpty ? "bin" : ext,
+                    accessSecurityScope: true,
+                    onBytesDelta: onBytesDelta
+                )
+            } catch let err as CameraSourceError {
+                if case .cancelled = err { throw err }
+                // Fall back to IC download on unexpected direct I/O error
+            } catch {
+                if Task.isCancelled { throw CameraSourceError.cancelled }
+                DebugLogger.shared.warn("USBAuto", "MSC 直读失败(\(file.name ?? "")), 降级 IC 流式下载: \(error.localizedDescription)")
+            }
+        }
+        return try await downloadICFile(file, into: directory, onBytesDelta: onBytesDelta)
+    }
 
     private func downloadICFile(
         _ file: ICCameraFile,

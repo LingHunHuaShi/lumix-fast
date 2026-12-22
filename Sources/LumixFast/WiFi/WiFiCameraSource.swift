@@ -12,8 +12,10 @@ public final class WiFiCameraSource: CameraPhotoSource, @unchecked Sendable {
     public var onLoadingProgress: (@Sendable (CatalogLoadingProgress) -> Void)?
 
     private let commandActor = LumixCommandActor()
-    private let downloader = LumixMediaDownloader()
-    private let catalogPauseGate = AsyncPauseGate()
+    private let demandController = PriorityDemandController()
+    private let downloader: LumixMediaDownloader
+    private let thumbCoalescer = InFlightImageCoalescer()
+    private let previewCoalescer = InFlightImageCoalescer()
     private let stateLock = NSLock()
 
     private var _state: CameraConnectionState = .disconnected(reason: nil)
@@ -48,6 +50,7 @@ public final class WiFiCameraSource: CameraPhotoSource, @unchecked Sendable {
     public init() {
         let saved = UserDefaults.standard.string(forKey: Self.hostDefaultsKey)
         self._cameraHost = (saved?.isEmpty == false ? saved! : LumixSSDPDiscovery.defaultHotspotIP)
+        self.downloader = LumixMediaDownloader(demandController: demandController)
     }
 
     deinit {
@@ -150,12 +153,31 @@ public final class WiFiCameraSource: CameraPhotoSource, @unchecked Sendable {
 
     public func setPreviewPriorityActive(_ active: Bool) {
         downloader.setPreviewPriorityActive(active)
-        Task { await catalogPauseGate.setPaused(active) }
+    }
+
+    @discardableResult
+    public func beginDemand(_ kind: CameraDemandKind) -> UUID {
+        let token = demandController.beginDemand(kind)
+        if kind == .transfer {
+            thumbCoalescer.cancelAll(below: .activeTransfer)
+            previewCoalescer.cancelAll(below: .activeTransfer)
+        } else if kind == .preview {
+            thumbCoalescer.cancelAll(below: .activePreview)
+        } else if kind == .scrolling {
+            thumbCoalescer.cancelAll(below: .visibleThumbnail)
+        }
+        return token
+    }
+
+    public func endDemand(_ token: UUID) {
+        demandController.endDemand(token)
     }
 
     public func disconnect() async {
         setUserDisconnected(true)
         setPreviewPriorityActive(false)
+        thumbCoalescer.cancelAll(below: .activeTransfer)
+        previewCoalescer.cancelAll(below: .activeTransfer)
         stopHeartbeat()
         cancelCatalogStream()
         await commandActor.resetSession()
@@ -351,14 +373,16 @@ public final class WiFiCameraSource: CameraPhotoSource, @unchecked Sendable {
         // Give UIKit MainActor a beat to dequeue visible cells and enqueue their DT*.JPG requests,
         // then WAIT until ALL visible thumbnails finish loading so the camera's global SOAP Browse lock
         // NEVER freezes first-screen thumbnail rendering!
-        try? await Task.sleep(nanoseconds: 450_000_000)
+        try? await Task.sleep(nanoseconds: 250_000_000)
 
         // 1. Any newer tail beyond initialStart + initialReturned (if total grew)
         var tailStart = initialStart + initialReturned
         while tailStart < totalMatches && !Task.isCancelled {
-            try? await catalogPauseGate.waitIfPaused()
-            await downloader.waitUntilSmallMediaIdle(quietMillis: 450)
-            try? await catalogPauseGate.waitIfPaused()
+            do {
+                try await demandController.waitUntilCatalogBackgroundReady(quietMillis: 180)
+            } catch {
+                break
+            }
             if Task.isCancelled { break }
 
             guard let page = try? await commandActor.browseContentDirectory(
@@ -375,13 +399,14 @@ public final class WiFiCameraSource: CameraPhotoSource, @unchecked Sendable {
             pagesSinceEmit += 1
         }
 
-        // 2. Older pages walking backwards from newest to oldest — strictly yielding to thumbnails & previews!
+        // 2. Older pages walking backwards from newest to oldest — strictly yielding to thumbnails, scrolling, previews & transfers!
         var cursorEnd = initialStart
         while cursorEnd > 0 && !Task.isCancelled {
-            // Yield 100% of camera bandwidth whenever preview/import OR visible thumbnails are active!
-            try? await catalogPauseGate.waitIfPaused()
-            await downloader.waitUntilSmallMediaIdle(quietMillis: 450)
-            try? await catalogPauseGate.waitIfPaused()
+            do {
+                try await demandController.waitUntilCatalogBackgroundReady(quietMillis: 180)
+            } catch {
+                break
+            }
             if Task.isCancelled { break }
 
             let start = max(0, cursorEnd - pageSize)
@@ -415,17 +440,19 @@ public final class WiFiCameraSource: CameraPhotoSource, @unchecked Sendable {
                 onItemsUpdated?(sortNewestFirst(collected))
             }
 
-            // Brief pause so newly visible cells (if user is scrolling) register their thumbnail requests
-            // before the next `waitUntilSmallMediaIdle` check
+            // Brief beat so newly visible cells (if user is scrolling) register their thumbnail requests
             if cursorEnd > 0 {
-                try? await Task.sleep(nanoseconds: 250_000_000)
+                try? await Task.sleep(nanoseconds: 120_000_000)
             }
         }
 
         // 3. Any nested containers discovered during background scan
         for container in childContainers where !Task.isCancelled {
-            try? await catalogPauseGate.waitIfPaused()
-            await downloader.waitUntilSmallMediaIdle(quietMillis: 450)
+            do {
+                try await demandController.waitUntilCatalogBackgroundReady(quietMillis: 180)
+            } catch {
+                break
+            }
             if let nested = try? await browseRecursive(cdsControlURL: cdsControlURL, objectID: container.id) {
                 for item in nested where seenIDs.insert(item.id).inserted {
                     collected.append(item)
@@ -514,45 +541,105 @@ public final class WiFiCameraSource: CameraPhotoSource, @unchecked Sendable {
     // MARK: - Media Fetch & Streaming Download
 
     public func loadThumbnailImage(for item: CameraPhotoItem, highPriority: Bool) async throws -> UIImage {
-        let payload: LumixMediaDownloader.SmallMediaPayload
-        if let url = item.thumbnailResource?.url ?? item.previewResource?.url {
-            payload = try await downloader.fetchSmallMediaPayload(url: url, highPriority: highPriority, isPreview: false)
-        } else if let url = item.jpgResource?.url {
-            payload = try await downloader.fetchSmallMediaPayload(url: url, convertHeader: "SmallSize", highPriority: highPriority, isPreview: false)
-        } else {
-            throw CameraSourceError.resourceUnavailable(item.primaryFilename)
-        }
+        let priority: CameraWorkPriority = highPriority ? .visibleThumbnail : .thumbnailPrefetch
+        let key = item.dedupKey
 
-        let img = await Task.detached(priority: highPriority ? .userInitiated : .utility) {
-            ImageThumbnailCache.decodeImage(
-                from: payload.data,
-                maxPixelSize: ThumbnailTier.listMaxPixelSize,
-                fallbackEXIFOrientation: payload.httpOrientation
-            )
-        }.value
-        guard let img else { throw CameraSourceError.resourceUnavailable(item.primaryFilename) }
-        return img
+        return try await thumbCoalescer.load(
+            key: key,
+            priority: priority,
+            onPromote: { [weak self] newPrio in
+                self?.downloader.promote(key: key, to: newPrio, isPreview: false)
+            }
+        ) { [weak self] in
+            guard let self else { throw CameraSourceError.cancelled }
+            let payload: LumixMediaDownloader.SmallMediaPayload
+            if let url = item.thumbnailResource?.url ?? item.previewResource?.url {
+                payload = try await self.downloader.fetchSmallMediaPayload(
+                    url: url,
+                    highPriority: highPriority,
+                    isPreview: false,
+                    workPriority: priority,
+                    coalesceKey: key
+                )
+            } else if let url = item.jpgResource?.url {
+                payload = try await self.downloader.fetchSmallMediaPayload(
+                    url: url,
+                    convertHeader: "SmallSize",
+                    highPriority: highPriority,
+                    isPreview: false,
+                    workPriority: priority,
+                    coalesceKey: key
+                )
+            } else {
+                throw CameraSourceError.resourceUnavailable(item.primaryFilename)
+            }
+
+            let img = await Task.detached(priority: highPriority ? .userInitiated : .utility) {
+                ImageThumbnailCache.decodeImage(
+                    from: payload.data,
+                    maxPixelSize: ThumbnailTier.listMaxPixelSize,
+                    fallbackEXIFOrientation: payload.httpOrientation,
+                    bakeOrientation: true
+                )
+            }.value
+            guard let img else { throw CameraSourceError.resourceUnavailable(item.primaryFilename) }
+            return img
+        }
     }
 
     public func loadPreviewImage(for item: CameraPhotoItem) async throws -> UIImage {
-        let payload: LumixMediaDownloader.SmallMediaPayload
-        if let url = item.previewResource?.url ?? item.thumbnailResource?.url {
-            payload = try await downloader.fetchSmallMediaPayload(url: url, highPriority: true, isPreview: true)
-        } else if let url = item.jpgResource?.url {
-            payload = try await downloader.fetchSmallMediaPayload(url: url, convertHeader: "MediumSize", highPriority: true, isPreview: true)
-        } else {
-            throw CameraSourceError.resourceUnavailable(item.primaryFilename)
+        try await loadPreviewImage(for: item, priority: .activePreview)
+    }
+
+    public func loadPreviewImage(for item: CameraPhotoItem, priority: CameraWorkPriority) async throws -> UIImage {
+        let key = item.dedupKey
+        if priority == .activePreview {
+            // Preempt any stale neighbor prewarm for a DIFFERENT photo immediately while preserving an in-flight match!
+            previewCoalescer.cancelAll(below: .activePreview, excludingKey: key)
+            downloader.cancelStalePreviewPrewarms(excludingKey: key)
         }
 
-        let img = await Task.detached(priority: .userInitiated) {
-            ImageThumbnailCache.decodeImage(
-                from: payload.data,
-                maxPixelSize: ThumbnailTier.previewMaxPixelSize,
-                fallbackEXIFOrientation: payload.httpOrientation
-            )
-        }.value
-        guard let img else { throw CameraSourceError.resourceUnavailable(item.primaryFilename) }
-        return img
+        return try await previewCoalescer.load(
+            key: key,
+            priority: priority,
+            onPromote: { [weak self] newPrio in
+                self?.downloader.promote(key: key, to: newPrio, isPreview: true)
+            }
+        ) { [weak self] in
+            guard let self else { throw CameraSourceError.cancelled }
+            let payload: LumixMediaDownloader.SmallMediaPayload
+            if let url = item.previewResource?.url ?? item.thumbnailResource?.url {
+                payload = try await self.downloader.fetchSmallMediaPayload(
+                    url: url,
+                    highPriority: priority >= .activePreview,
+                    isPreview: true,
+                    workPriority: priority,
+                    coalesceKey: key
+                )
+            } else if let url = item.jpgResource?.url {
+                payload = try await self.downloader.fetchSmallMediaPayload(
+                    url: url,
+                    convertHeader: "MediumSize",
+                    highPriority: priority >= .activePreview,
+                    isPreview: true,
+                    workPriority: priority,
+                    coalesceKey: key
+                )
+            } else {
+                throw CameraSourceError.resourceUnavailable(item.primaryFilename)
+            }
+
+            let img = await Task.detached(priority: priority >= .activePreview ? .userInitiated : .utility) {
+                ImageThumbnailCache.decodeImage(
+                    from: payload.data,
+                    maxPixelSize: ThumbnailTier.previewMaxPixelSize,
+                    fallbackEXIFOrientation: payload.httpOrientation,
+                    bakeOrientation: false
+                )
+            }.value
+            guard let img else { throw CameraSourceError.resourceUnavailable(item.primaryFilename) }
+            return img
+        }
     }
 
     public func loadThumbnailData(for item: CameraPhotoItem, highPriority: Bool) async throws -> Data {
@@ -606,22 +693,65 @@ public final class WiFiCameraSource: CameraPhotoSource, @unchecked Sendable {
         var videoLocalURL: URL?
         var videoName: String?
 
-        if wantJPG, let res = item.jpgResource, let url = res.url {
-            jpgLocalURL = try await downloader.downloadOriginalFile(
-                url: url,
-                suggestedFilename: res.filename,
-                onBytesDelta: onBytesProgress
-            )
-            jpgName = res.filename
-        }
+        if wantJPG && wantRAW,
+           let jpgRes = item.jpgResource, let jpgURL = jpgRes.url,
+           let rawRes = item.rawResource, let rawURL = rawRes.url {
+            // Overlap JPG + RAW setup/transfer through the 2-slot originalPool so even single-photo
+            // RAW+JPG imports or tail items avoid serialized TCP/camera open-close latency.
+            var stagedFiles: [URL] = []
+            do {
+                try await withThrowingTaskGroup(of: (Bool, URL, String).self) { group in
+                    group.addTask {
+                        let local = try await self.downloader.downloadOriginalFile(
+                            url: jpgURL,
+                            suggestedFilename: jpgRes.filename,
+                            onBytesDelta: onBytesProgress
+                        )
+                        return (true, local, jpgRes.filename)
+                    }
+                    group.addTask {
+                        let local = try await self.downloader.downloadOriginalFile(
+                            url: rawURL,
+                            suggestedFilename: rawRes.filename,
+                            onBytesDelta: onBytesProgress
+                        )
+                        return (false, local, rawRes.filename)
+                    }
+                    for try await (isJPG, localURL, name) in group {
+                        stagedFiles.append(localURL)
+                        if isJPG {
+                            jpgLocalURL = localURL
+                            jpgName = name
+                        } else {
+                            rawLocalURL = localURL
+                            rawName = name
+                        }
+                    }
+                }
+            } catch {
+                for url in stagedFiles {
+                    try? FileManager.default.removeItem(at: url)
+                }
+                throw error
+            }
+        } else {
+            if wantJPG, let res = item.jpgResource, let url = res.url {
+                jpgLocalURL = try await downloader.downloadOriginalFile(
+                    url: url,
+                    suggestedFilename: res.filename,
+                    onBytesDelta: onBytesProgress
+                )
+                jpgName = res.filename
+            }
 
-        if wantRAW, let res = item.rawResource, let url = res.url {
-            rawLocalURL = try await downloader.downloadOriginalFile(
-                url: url,
-                suggestedFilename: res.filename,
-                onBytesDelta: onBytesProgress
-            )
-            rawName = res.filename
+            if wantRAW, let res = item.rawResource, let url = res.url {
+                rawLocalURL = try await downloader.downloadOriginalFile(
+                    url: url,
+                    suggestedFilename: res.filename,
+                    onBytesDelta: onBytesProgress
+                )
+                rawName = res.filename
+            }
         }
 
         if jpgLocalURL == nil && rawLocalURL == nil, let res = item.videoResource, let url = res.url {
@@ -649,20 +779,32 @@ public final class WiFiCameraSource: CameraPhotoSource, @unchecked Sendable {
         )
     }
 
-    // MARK: - 1 Hz Heartbeat & Auto-Reconnect
+    // MARK: - Adaptive Heartbeat & Auto-Reconnect
 
     private func startHeartbeatLoop() {
         stopHeartbeat()
         let task = Task { [weak self] in
             var consecutiveFailures = 0
+            var lastHeartbeatAt = Date()
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                try? await Task.sleep(nanoseconds: 2_500_000_000)
                 guard let self, !Task.isCancelled else { break }
                 if self.isUserDisconnected() { break }
+
+                // During active high-speed transfers, avoid interrupting camera RTOS/airtime every 2.5s
+                // while media bytes are actively flowing on :50001 (still ping at least every 8s to keep session alive).
+                let now = Date()
+                if self.demandController.isDemandActive(.transfer),
+                   now.timeIntervalSince(self.downloader.lastMediaActivityDate) < 5.0,
+                   now.timeIntervalSince(lastHeartbeatAt) < 8.0 {
+                    consecutiveFailures = 0
+                    continue
+                }
 
                 let host = self.configuredHost
                 do {
                     let camState = try await self.commandActor.getState(cameraHost: host)
+                    lastHeartbeatAt = Date()
                     consecutiveFailures = 0
                     self.refreshStatusFromHeartbeat(camState)
                 } catch {

@@ -78,6 +78,11 @@ public actor ImportHistoryStore {
         }
     }
 
+    public func markImported(items: [CameraPhotoItem]) {
+        guard !items.isEmpty else { return }
+        markImported(keys: items.map(\.dedupKey))
+    }
+
     public func markImported(keys: [String]) {
         loadIfNeeded()
         var changed = false
@@ -94,6 +99,19 @@ public actor ImportHistoryStore {
         loadAssetIDsIfNeeded()
         if importedAssetIDSet.insert(localIdentifier).inserted {
             importedAssetIDs.append(localIdentifier)
+            persistAssetIDs()
+        }
+    }
+
+    public func recordAssetIdentifiers(_ localIdentifiers: [String]) {
+        guard !localIdentifiers.isEmpty else { return }
+        loadAssetIDsIfNeeded()
+        var changed = false
+        for id in localIdentifiers where !id.isEmpty && importedAssetIDSet.insert(id).inserted {
+            importedAssetIDs.append(id)
+            changed = true
+        }
+        if changed {
             persistAssetIDs()
         }
     }

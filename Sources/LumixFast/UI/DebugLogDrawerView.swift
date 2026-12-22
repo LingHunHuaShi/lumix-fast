@@ -79,6 +79,7 @@ public final class DebugLogDrawerView: UIView {
     }()
 
     nonisolated(unsafe) private var observerToken: (any NSObjectProtocol)?
+    nonisolated(unsafe) private var pendingReloadTask: Task<Void, Never>?
 
     public override init(frame: CGRect) {
         super.init(frame: frame)
@@ -94,8 +95,18 @@ public final class DebugLogDrawerView: UIView {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.reloadLogs()
+                self?.scheduleReloadLogs()
             }
+        }
+    }
+
+    private func scheduleReloadLogs() {
+        guard pendingReloadTask == nil else { return }
+        pendingReloadTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            guard let self else { return }
+            self.pendingReloadTask = nil
+            self.reloadLogs()
         }
     }
 
@@ -105,6 +116,7 @@ public final class DebugLogDrawerView: UIView {
     }
 
     deinit {
+        pendingReloadTask?.cancel()
         if let observerToken {
             NotificationCenter.default.removeObserver(observerToken)
         }

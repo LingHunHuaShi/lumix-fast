@@ -39,6 +39,8 @@ public final class MainGalleryViewController: UIViewController {
     private var cachedDiskUsageBytes: Int64 = 0
 
     private var prefetchTasks: [String: Task<Void, Never>] = [:]
+    private var scrollDemandToken: UUID?
+    private var scrollDemandSource: (any CameraPhotoSource)?
     private let haptic = UISelectionFeedbackGenerator()
     private let notificationHaptic = UINotificationFeedbackGenerator()
 
@@ -645,6 +647,7 @@ public final class MainGalleryViewController: UIViewController {
         let next = CameraLinkType.allCases[idx]
         guard next != activeLink else { return }
 
+        endScrollDemand()
         cancelAllPrefetches()
         activeLink = next
         selectedIDs.removeAll()
@@ -880,8 +883,11 @@ public final class MainGalleryViewController: UIViewController {
     }
 
     private func importSingleItem(_ item: CameraPhotoItem, preference: ImportFormatPreference) async -> Bool {
+        let source = activeSource
+        let transferToken = source.beginDemand(.transfer)
+        defer { source.endDemand(transferToken) }
         do {
-            let downloaded = try await activeSource.downloadOriginalFiles(
+            let downloaded = try await source.downloadOriginalFiles(
                 for: item,
                 preference: preference,
                 onBytesProgress: nil
@@ -1148,6 +1154,22 @@ public final class MainGalleryViewController: UIViewController {
         prefetchTasks.removeAll()
     }
 
+    private func beginScrollDemand() {
+        guard scrollDemandToken == nil else { return }
+        let source = activeSource
+        scrollDemandSource = source
+        scrollDemandToken = source.beginDemand(.scrolling)
+        cancelAllPrefetches()
+    }
+
+    private func endScrollDemand() {
+        if let token = scrollDemandToken, let source = scrollDemandSource {
+            source.endDemand(token)
+        }
+        scrollDemandToken = nil
+        scrollDemandSource = nil
+    }
+
     // MARK: - Alerts & Liquid Glass Toast
 
     private func presentCustomCacheLimitAlert() {
@@ -1264,9 +1286,32 @@ public final class MainGalleryViewController: UIViewController {
     }
 }
 
-// MARK: - UICollectionViewDelegate & Prefetching
+// MARK: - UICollectionViewDelegate, UIScrollViewDelegate & Prefetching
 
 extension MainGalleryViewController: UICollectionViewDelegate, UICollectionViewDataSourcePrefetching {
+    public func collectionView(
+        _ collectionView: UICollectionView,
+        didEndDisplaying cell: UICollectionViewCell,
+        forItemAt indexPath: IndexPath
+    ) {
+        // Immediately cancel scrolled-off cell downloads so camera bandwidth focuses 100% on visible cells!
+        (cell as? PhotoGridCell)?.cancelPendingLoad()
+    }
+
+    public func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+        beginScrollDemand()
+    }
+
+    public func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
+        if !decelerate {
+            endScrollDemand()
+        }
+    }
+
+    public func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
+        endScrollDemand()
+    }
+
     public func collectionView(_ collectionView: UICollectionView, didSelectItemAt indexPath: IndexPath) {
         guard indexPath.item < filteredItems.count else { return }
         let item = filteredItems[indexPath.item]
@@ -1282,9 +1327,10 @@ extension MainGalleryViewController: UICollectionViewDelegate, UICollectionViewD
             refreshTransferBar()
         } else {
             // Give full-screen preview 100% exclusive priority on camera Wi-Fi / USB bus!
+            endScrollDemand()
             cancelAllPrefetches()
             let previewSource = activeSource
-            previewSource.setPreviewPriorityActive(true)
+            let previewDemandToken = previewSource.beginDemand(.preview)
 
             let previewVC = PhotoPreviewPagerViewController(
                 items: filteredItems,
@@ -1316,7 +1362,7 @@ extension MainGalleryViewController: UICollectionViewDelegate, UICollectionViewD
                     self?.reconfigureItem(healedID)
                 },
                 onDismiss: { [weak self] in
-                    previewSource.setPreviewPriorityActive(false)
+                    previewSource.endDemand(previewDemandToken)
                     self?.reconfigureVisibleCells()
                 }
             )
@@ -1327,9 +1373,11 @@ extension MainGalleryViewController: UICollectionViewDelegate, UICollectionViewD
     }
 
     public func collectionView(_ collectionView: UICollectionView, prefetchItemsAt indexPaths: [IndexPath]) {
+        // Never prefetch off-screen thumbnails while batch transferring or actively flinging!
+        guard !isTransferring, scrollDemandToken == nil else { return }
         let source = activeSource
-        // Keep prefetch strictly low-priority (max 4 ahead) so visible on-screen cells ALWAYS load first!
-        for ip in indexPaths.prefix(4) where ip.item < filteredItems.count {
+        // Keep prefetch strictly low-priority (max 6 ahead); PriorityDemandController guarantees visible cells always run first!
+        for ip in indexPaths.prefix(6) where ip.item < filteredItems.count {
             let item = filteredItems[ip.item]
             let cacheKey = "tn-\(item.dedupKey)"
             if ImageThumbnailCache.shared.memoryImage(forKey: cacheKey) != nil { continue }

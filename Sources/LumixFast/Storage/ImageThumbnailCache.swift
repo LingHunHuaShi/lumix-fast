@@ -15,14 +15,29 @@ public final class ImageThumbnailCache: @unchecked Sendable {
     public static let defaultDiskLimitMB: Int = 100
     public static let presetDiskLimitsMB: [Int] = [0, 50, 100, 200, 500]
 
-    private let memoryCache: NSCache<NSString, UIImage> = {
+    /// Isolated RAM caches so swiping through 1440px previews NEVER evicts 240px grid thumbnails!
+    private let thumbMemoryCache: NSCache<NSString, UIImage> = {
         let cache = NSCache<NSString, UIImage>()
-        cache.countLimit = 280
-        cache.totalCostLimit = 64 * 1024 * 1024 // 64 MB volatile RAM cap
+        cache.countLimit = 500
+        cache.totalCostLimit = 36 * 1024 * 1024 // 36 MB strictly for Tier 1 grid thumbs
         return cache
     }()
 
-    private let diskQueue = DispatchQueue(label: "com.lumixfast.thumb.diskcache", qos: .utility)
+    private let previewMemoryCache: NSCache<NSString, UIImage> = {
+        let cache = NSCache<NSString, UIImage>()
+        cache.countLimit = 18
+        cache.totalCostLimit = 96 * 1024 * 1024 // 96 MB strictly for Tier 2 full-screen previews
+        return cache
+    }()
+
+    /// Concurrent high-priority read queue so visible cell disk hits NEVER stall behind JPEG writes or LRU pruning!
+    private let diskReadQueue = DispatchQueue(
+        label: "com.lumixfast.thumb.diskread",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
+    /// Low-priority serial write/prune queue strictly for background disk persistence & eviction.
+    private let diskWriteQueue = DispatchQueue(label: "com.lumixfast.thumb.diskwrite", qos: .background)
     private let stateLock = NSLock()
     private let diskDirectoryURL: URL
     private var _diskLimitMB: Int
@@ -52,23 +67,27 @@ public final class ImageThumbnailCache: @unchecked Sendable {
         try? mutableDir.setResourceValues(resourceValues)
 
         // Trim any overflow on launch if user lowered limit previously
-        diskQueue.async { [weak self] in
+        diskWriteQueue.async { [weak self] in
             self?.pruneDiskCacheIfNeeded()
         }
     }
 
     // MARK: - RAM Cache
 
-    /// Instant RAM-only lookup safe to call synchronously on `@MainActor`.
-    public func memoryImage(forKey key: String) -> UIImage? {
-        memoryCache.object(forKey: key as NSString)
+    private func ramCache(forKey key: String) -> NSCache<NSString, UIImage> {
+        key.hasPrefix("lrg-") ? previewMemoryCache : thumbMemoryCache
     }
 
-    /// Stores a decoded image in volatile RAM only (used for Tier 2 full-screen previews).
+    /// Instant RAM-only lookup safe to call synchronously on `@MainActor`.
+    public func memoryImage(forKey key: String) -> UIImage? {
+        ramCache(forKey: key).object(forKey: key as NSString)
+    }
+
+    /// Stores a decoded image in volatile RAM only (Tier 2 previews automatically go to `previewMemoryCache`).
     @discardableResult
     public func store(image: UIImage, forKey key: String) -> UIImage {
         let cost = estimatedMemoryCost(image)
-        memoryCache.setObject(image, forKey: key as NSString, cost: cost)
+        ramCache(forKey: key).setObject(image, forKey: key as NSString, cost: cost)
         return image
     }
 
@@ -81,7 +100,7 @@ public final class ImageThumbnailCache: @unchecked Sendable {
             _diskLimitMB = clamped
         }
         UserDefaults.standard.set(clamped, forKey: Self.diskLimitDefaultsKey)
-        diskQueue.async { [weak self] in
+        diskWriteQueue.async { [weak self] in
             guard let self else { return }
             if clamped == 0 {
                 self.removeAllDiskFilesLocked()
@@ -98,7 +117,7 @@ public final class ImageThumbnailCache: @unchecked Sendable {
         guard diskLimitMB > 0 else { return }
 
         let fileURL = diskFileURL(forDedupKey: dedupKey)
-        diskQueue.async { [weak self] in
+        diskWriteQueue.async { [weak self] in
             guard let self, self.diskLimitMB > 0 else { return }
             autoreleasepool {
                 let compact = Self.ensureCompactUprightThumbnail(image, maxPixelSize: ThumbnailTier.listMaxPixelSize)
@@ -109,7 +128,7 @@ public final class ImageThumbnailCache: @unchecked Sendable {
                 }
                 try? jpeg.write(to: fileURL, options: [.atomic])
                 self.writesSinceLastPrune += 1
-                if self.writesSinceLastPrune >= 20 {
+                if self.writesSinceLastPrune >= 30 {
                     self.writesSinceLastPrune = 0
                     self.pruneDiskCacheIfNeeded(force: true)
                 }
@@ -118,7 +137,8 @@ public final class ImageThumbnailCache: @unchecked Sendable {
     }
 
     /// Fast asynchronous lookup for a cached small list thumbnail on disk (~1ms, zero camera I/O).
-    /// Automatically hydrates RAM cache and refreshes LRU access timestamp on hit.
+    /// Runs on concurrent `.userInitiated` read queue (never blocked by writes/pruning) and eagerly
+    /// decodes pixels off the main thread for 120Hz scrolling fluidity.
     public func loadDiskListThumbnail(forDedupKey dedupKey: String, memoryKey: String) async -> UIImage? {
         if let ram = memoryImage(forKey: memoryKey) {
             return ram
@@ -127,23 +147,50 @@ public final class ImageThumbnailCache: @unchecked Sendable {
         let fileURL = diskFileURL(forDedupKey: dedupKey)
 
         return await withCheckedContinuation { continuation in
-            diskQueue.async { [weak self] in
+            diskReadQueue.async { [weak self] in
                 guard let self else {
                     continuation.resume(returning: nil)
                     return
                 }
-                guard let data = try? Data(contentsOf: fileURL),
-                      !data.isEmpty,
-                      let img = UIImage(data: data) else {
+                let decoded: UIImage? = autoreleasepool {
+                    guard let data = try? Data(contentsOf: fileURL), !data.isEmpty else {
+                        return nil
+                    }
+                    // Eagerly decode off the main thread so assigning UIImageView.image has zero jank
+                    let srcOpts: [CFString: Any] = [kCGImageSourceShouldCache: false]
+                    if let src = CGImageSourceCreateWithData(data as CFData, srcOpts as CFDictionary) {
+                        let decodeOpts: [CFString: Any] = [kCGImageSourceShouldCacheImmediately: true]
+                        if let cg = CGImageSourceCreateImageAtIndex(src, 0, decodeOpts as CFDictionary) {
+                            return UIImage(cgImage: cg)
+                        }
+                    }
+                    return UIImage(data: data)
+                }
+                guard let img = decoded else {
                     continuation.resume(returning: nil)
                     return
                 }
-                // Touch modification date for LRU ordering
-                try? FileManager.default.setAttributes(
-                    [.modificationDate: Date()],
-                    ofItemAtPath: fileURL.path
-                )
                 self.store(image: img, forKey: memoryKey)
+
+                // Lazily refresh LRU mtime in background only if older than 10 minutes to cut flash metadata writes
+                let modDate = (try? fileURL.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+                if let modDate {
+                    if Date().timeIntervalSince(modDate) > 600 {
+                        self.diskWriteQueue.async {
+                            try? FileManager.default.setAttributes(
+                                [.modificationDate: Date()],
+                                ofItemAtPath: fileURL.path
+                            )
+                        }
+                    }
+                } else {
+                    self.diskWriteQueue.async {
+                        try? FileManager.default.setAttributes(
+                            [.modificationDate: Date()],
+                            ofItemAtPath: fileURL.path
+                        )
+                    }
+                }
                 continuation.resume(returning: img)
             }
         }
@@ -152,7 +199,7 @@ public final class ImageThumbnailCache: @unchecked Sendable {
     /// Returns total disk cache bytes currently occupied on disk.
     public func currentDiskUsageBytes() async -> Int64 {
         await withCheckedContinuation { continuation in
-            diskQueue.async { [weak self] in
+            diskWriteQueue.async { [weak self] in
                 guard let self else {
                     continuation.resume(returning: 0)
                     return
@@ -162,10 +209,11 @@ public final class ImageThumbnailCache: @unchecked Sendable {
         }
     }
 
-    /// Clears BOTH volatile RAM cache and all persisted disk thumbnails.
+    /// Clears BOTH volatile RAM caches and all persisted disk thumbnails.
     public func clearAll() {
-        memoryCache.removeAllObjects()
-        diskQueue.async { [weak self] in
+        thumbMemoryCache.removeAllObjects()
+        previewMemoryCache.removeAllObjects()
+        diskWriteQueue.async { [weak self] in
             self?.removeAllDiskFilesLocked()
         }
     }
@@ -255,8 +303,10 @@ public final class ImageThumbnailCache: @unchecked Sendable {
     // MARK: - Deterministic EXIF Orientation & Fast USB/Wi-Fi Decoders
 
     /// Ultra-fast Tier 1 list thumbnail extractor for USB external storage files (JPG / RW2).
-    /// For JPG files, reads ONLY the first 64 KB over USB to extract the embedded EXIF thumbnail (~160x120)
-    /// in ~2-5ms AND explicitly applies IFD0's EXIF Orientation (1..8) so portrait shots are NEVER sideways!
+    /// - For JPG files: reads ONLY the first 64 KB over USB to extract the embedded EXIF thumbnail (~160x120)
+    ///   in ~2-5ms AND explicitly applies IFD0's EXIF Orientation (1..8) so portrait shots are NEVER sideways.
+    /// - For Panasonic `.RW2` files: parses IFD0 Tag `0x002E` (`JpgFromRaw`) from the first 16 KB, seeks directly
+    ///   to the embedded JPEG, and extracts its 160x120 EXIF thumb with ~80 KB total USB I/O (skipping RawCamera!).
     public static func extractFastListThumbnail(
         fromFileURL url: URL,
         maxPixelSize: Int
@@ -285,11 +335,16 @@ public final class ImageThumbnailCache: @unchecked Sendable {
                         }
                     }
                 }
+            } else if ext == "RW2" {
+                if let rw2Thumb = extractRW2FastListThumbnail(fromFileURL: url, maxPixelSize: maxPixelSize) {
+                    return rw2Thumb
+                }
             }
             if let (img, orient) = extractThumbnailWithOrientation(
                 fromFileURL: url,
                 maxPixelSize: maxPixelSize,
-                allowFullDecodeForJPEG: false
+                allowFullDecodeForJPEG: false,
+                bakeOrientation: true
             ) {
                 return (img, "io", orient)
             }
@@ -302,28 +357,48 @@ public final class ImageThumbnailCache: @unchecked Sendable {
     }
 
     /// Tier 2 full-screen preview extractor for local/USB file URLs (RAW+JPG, pure RAW, or pure JPG).
-    /// 1) Prefers Lumix `.RW2`'s embedded 1920x1280 JPEG preview (~15-40ms, zero RAW demosaic!),
-    ///    verifying pixel size >= 400px so it never accidentally returns a blurry 160x120 EXIF thumb.
-    /// 2) Falls back to hardware-downsampled `.JPG` at `maxPixelSize` (~1440px),
-    ///    or full RAW downsample if pure RAW lacked a large embedded preview.
+    /// 1) For Panasonic `.RW2`, seeks directly to IFD0 Tag `0x002E` (`JpgFromRaw`, ~500KB-1MB 1920x1280 JPEG)
+    ///    and decodes via hardware JPEG decoder (~12-25ms, zero RawCamera overhead, zero CPU rotation copy!).
+    /// 2) Falls back to ImageIO embedded preview (`rw2-embed`), hardware-downsampled `.JPG` (`jpg-ds`),
+    ///    or full RAW downsample (`raw-ds`) if needed.
     public static func extractCrispPreview(
         rawURL: URL?,
         jpgURL: URL?,
         maxPixelSize: Int
     ) -> (image: UIImage, methodTag: String)? {
-        if let rawURL,
-           let (img, _) = extractThumbnailWithOrientation(fromFileURL: rawURL, maxPixelSize: maxPixelSize, allowFullDecodeForJPEG: false) {
-            let maxDim = max(img.cgImage?.width ?? Int(img.size.width), img.cgImage?.height ?? Int(img.size.height))
-            if maxDim >= 400 {
-                return (img, "rw2-embed")
+        if let rawURL {
+            if rawURL.pathExtension.uppercased() == "RW2",
+               let direct = extractRW2DirectPreview(fromFileURL: rawURL, maxPixelSize: maxPixelSize) {
+                return (direct, "rw2-002e")
+            }
+            if let (img, _) = extractThumbnailWithOrientation(
+                fromFileURL: rawURL,
+                maxPixelSize: maxPixelSize,
+                allowFullDecodeForJPEG: false,
+                bakeOrientation: false
+            ) {
+                let maxDim = max(img.cgImage?.width ?? Int(img.size.width), img.cgImage?.height ?? Int(img.size.height))
+                if maxDim >= 400 {
+                    return (img, "rw2-embed")
+                }
             }
         }
         if let jpgURL,
-           let (img, _) = extractThumbnailWithOrientation(fromFileURL: jpgURL, maxPixelSize: maxPixelSize, allowFullDecodeForJPEG: true) {
+           let (img, _) = extractThumbnailWithOrientation(
+               fromFileURL: jpgURL,
+               maxPixelSize: maxPixelSize,
+               allowFullDecodeForJPEG: true,
+               bakeOrientation: false
+           ) {
             return (img, "jpg-ds")
         }
         if let rawURL,
-           let (img, _) = extractThumbnailWithOrientation(fromFileURL: rawURL, maxPixelSize: maxPixelSize, forceFromFullImage: true) {
+           let (img, _) = extractThumbnailWithOrientation(
+               fromFileURL: rawURL,
+               maxPixelSize: maxPixelSize,
+               forceFromFullImage: true,
+               bakeOrientation: false
+           ) {
             return (img, "raw-ds")
         }
         return nil
@@ -340,7 +415,8 @@ public final class ImageThumbnailCache: @unchecked Sendable {
             fromFileURL: url,
             maxPixelSize: maxPixelSize,
             allowFullDecodeForJPEG: allowFullDecodeForJPEG,
-            forceFromFullImage: forceFromFullImage
+            forceFromFullImage: forceFromFullImage,
+            bakeOrientation: true
         )?.image
     }
 
@@ -348,7 +424,8 @@ public final class ImageThumbnailCache: @unchecked Sendable {
         fromFileURL url: URL,
         maxPixelSize: Int,
         allowFullDecodeForJPEG: Bool = false,
-        forceFromFullImage: Bool = false
+        forceFromFullImage: Bool = false,
+        bakeOrientation: Bool = true
     ) -> (image: UIImage, exifOrientation: Int)? {
         autoreleasepool {
             let sourceOptions: [CFString: Any] = [
@@ -380,8 +457,7 @@ public final class ImageThumbnailCache: @unchecked Sendable {
                 return (UIImage(cgImage: cgImage), exifOrientation)
             }
             // When decoding embedded thumbnails (RW2 preview or JPG IFD1), apply IFD0 orientation explicitly
-            // unless ImageIO already swapped dimensions to portrait.
-            let upright = renderUprightImage(cgImage: cgImage, exifOrientation: exifOrientation)
+            let upright = applyOrientation(cgImage: cgImage, exifOrientation: exifOrientation, bakePixels: bakeOrientation)
             return (upright, exifOrientation)
         }
     }
@@ -398,10 +474,13 @@ public final class ImageThumbnailCache: @unchecked Sendable {
     /// Downsamples in-memory image data safely to a target pixel bound AND guarantees upright orientation
     /// using EXIF Orientation (ImageIO + binary APP1 fallback) plus optional external fallback orientation
     /// (e.g. HTTP `X-ROTATE` header or `ICCameraFile.orientation`).
+    /// Pass `bakeOrientation: false` for Tier 2 volatile RAM previews to avoid a 15-30ms CPU pixel-rotation copy
+    /// (UIImageView rotates via GPU using `UIImage.Orientation` at zero cost).
     public static func decodeImage(
         from data: Data,
         maxPixelSize: Int? = nil,
-        fallbackEXIFOrientation: Int? = nil
+        fallbackEXIFOrientation: Int? = nil,
+        bakeOrientation: Bool = true
     ) -> UIImage? {
         let options: [CFString: Any] = [kCGImageSourceShouldCache: false]
         guard let source = CGImageSourceCreateWithData(data as CFData, options as CFDictionary) else {
@@ -413,7 +492,7 @@ public final class ImageThumbnailCache: @unchecked Sendable {
         if let maxPixelSize {
             // Use `Always: true` on already-fetched small JPEG buffers (e.g. Wi-Fi `DL*.JPG` 1600x1066)
             // so ImageIO never mistakenly returns a tiny 160x120 EXIF thumbnail instead of the 1440px preview,
-            // and apply orientation explicitly via `renderUprightImage` so we never miss or double-rotate!
+            // and apply orientation explicitly so we never miss or double-rotate!
             let thumbOptions: [CFString: Any] = [
                 kCGImageSourceCreateThumbnailFromImageAlways: true,
                 kCGImageSourceCreateThumbnailWithTransform: false,
@@ -421,14 +500,183 @@ public final class ImageThumbnailCache: @unchecked Sendable {
                 kCGImageSourceShouldCacheImmediately: true
             ]
             if let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary) {
-                return renderUprightImage(cgImage: cgImage, exifOrientation: effectiveOrientation)
+                return applyOrientation(cgImage: cgImage, exifOrientation: effectiveOrientation, bakePixels: bakeOrientation)
             }
         }
 
-        if let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil) {
-            return renderUprightImage(cgImage: cgImage, exifOrientation: effectiveOrientation)
+        if let cgImage = CGImageSourceCreateImageAtIndex(source, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary) {
+            return applyOrientation(cgImage: cgImage, exifOrientation: effectiveOrientation, bakePixels: bakeOrientation)
         }
         return UIImage(data: data)
+    }
+
+    // MARK: - Panasonic RW2 Direct Embedded JPEG (Tag 0x002E JpgFromRaw) Fast Extractor
+
+    private struct RW2EmbeddedJPEGInfo {
+        let offset: UInt64
+        let length: Int
+        let exifOrientation: Int
+    }
+
+    private static func parseRW2EmbeddedJPEGInfo(headerBytes bytes: [UInt8]) -> RW2EmbeddedJPEGInfo? {
+        let count = bytes.count
+        guard count >= 16 else { return nil }
+        let littleEndian: Bool
+        if bytes[0] == 0x49 && bytes[1] == 0x49 {
+            littleEndian = true
+        } else if bytes[0] == 0x4D && bytes[1] == 0x4D {
+            littleEndian = false
+        } else {
+            return nil
+        }
+
+        func readU16(_ offset: Int) -> UInt16 {
+            littleEndian
+                ? (UInt16(bytes[offset]) | (UInt16(bytes[offset + 1]) << 8))
+                : ((UInt16(bytes[offset]) << 8) | UInt16(bytes[offset + 1]))
+        }
+        func readU32(_ offset: Int) -> UInt32 {
+            if littleEndian {
+                return UInt32(bytes[offset])
+                    | (UInt32(bytes[offset + 1]) << 8)
+                    | (UInt32(bytes[offset + 2]) << 16)
+                    | (UInt32(bytes[offset + 3]) << 24)
+            } else {
+                return (UInt32(bytes[offset]) << 24)
+                    | (UInt32(bytes[offset + 1]) << 16)
+                    | (UInt32(bytes[offset + 2]) << 8)
+                    | UInt32(bytes[offset + 3])
+            }
+        }
+
+        // Panasonic RW2 TIFF magic is strictly 85 (0x0055)
+        guard readU16(2) == 85 else { return nil }
+        let ifd0Offset = Int(readU32(4))
+        guard ifd0Offset >= 8, ifd0Offset + 2 <= count else { return nil }
+        let entryCount = Int(readU16(ifd0Offset))
+        guard entryCount > 0, entryCount <= 512 else { return nil }
+
+        var orientation = 1
+        var jpgOffset: UInt64 = 0
+        var jpgLength = 0
+
+        for idx in 0..<entryCount {
+            let entryPos = ifd0Offset + 2 + idx * 12
+            guard entryPos + 12 <= count else { break }
+            let tag = readU16(entryPos)
+            if tag == 0x0112 {
+                let val = Int(readU16(entryPos + 8))
+                if (1...8).contains(val) {
+                    orientation = val
+                }
+            } else if tag == 0x002E { // Panasonic JpgFromRaw
+                let type = readU16(entryPos + 2)
+                if type == 1 || type == 7 { // BYTE or UNDEFINED
+                    let len = Int(readU32(entryPos + 4))
+                    let off = UInt64(readU32(entryPos + 8))
+                    if len >= 4096, len <= 16 * 1024 * 1024, off >= 16 {
+                        jpgOffset = off
+                        jpgLength = len
+                    }
+                }
+            }
+        }
+
+        guard jpgOffset > 0, jpgLength >= 4096 else { return nil }
+        return RW2EmbeddedJPEGInfo(offset: jpgOffset, length: jpgLength, exifOrientation: orientation)
+    }
+
+    private static func extractRW2FastListThumbnail(
+        fromFileURL url: URL,
+        maxPixelSize: Int
+    ) -> (image: UIImage, methodTag: String, exifOrientation: Int)? {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+
+        guard let header = try? handle.read(upToCount: 16384), header.count >= 16,
+              let info = parseRW2EmbeddedJPEGInfo(headerBytes: [UInt8](header)) else {
+            return nil
+        }
+
+        do {
+            try handle.seek(toOffset: info.offset)
+            let headLen = min(65536, info.length)
+            guard let headData = try handle.read(upToCount: headLen),
+                  headData.count >= 4,
+                  headData[headData.startIndex] == 0xFF,
+                  headData[headData.startIndex + 1] == 0xD8 else {
+                return nil
+            }
+
+            if let src = CGImageSourceCreateWithData(headData as CFData, [kCGImageSourceShouldCache: false] as CFDictionary) {
+                let detectedOrient = detectEXIFOrientation(from: src, rawData: headData)
+                let effectiveOrient = (info.exifOrientation != 1) ? info.exifOrientation : detectedOrient
+                let exifOnlyOptions: [CFString: Any] = [
+                    kCGImageSourceCreateThumbnailFromImageIfAbsent: false,
+                    kCGImageSourceCreateThumbnailWithTransform: false,
+                    kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+                    kCGImageSourceShouldCacheImmediately: true
+                ]
+                if let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, exifOnlyOptions as CFDictionary) {
+                    let upright = renderUprightImage(cgImage: cg, exifOrientation: effectiveOrient)
+                    return (upright, "rw2-exif64k", effectiveOrient)
+                }
+            }
+
+            // Fallback within Tag 0x002E: read remaining bytes of the embedded JPEG (~500KB) and hardware-downsample
+            if info.length <= 4 * 1024 * 1024 {
+                var fullJPEG = headData
+                let remaining = info.length - headData.count
+                if remaining > 0, let tail = try handle.read(upToCount: remaining) {
+                    fullJPEG.append(tail)
+                }
+                if let img = decodeImage(
+                    from: fullJPEG,
+                    maxPixelSize: maxPixelSize,
+                    fallbackEXIFOrientation: info.exifOrientation,
+                    bakeOrientation: true
+                ) {
+                    return (img, "rw2-002e-tn", info.exifOrientation)
+                }
+            }
+        } catch {
+            return nil
+        }
+        return nil
+    }
+
+    private static func extractRW2DirectPreview(fromFileURL url: URL, maxPixelSize: Int) -> UIImage? {
+        autoreleasepool {
+            guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+            defer { try? handle.close() }
+
+            guard let header = try? handle.read(upToCount: 16384), header.count >= 16,
+                  let info = parseRW2EmbeddedJPEGInfo(headerBytes: [UInt8](header)) else {
+                return nil
+            }
+
+            do {
+                try handle.seek(toOffset: info.offset)
+                guard let jpgData = try handle.read(upToCount: info.length),
+                      jpgData.count >= 4096,
+                      jpgData[jpgData.startIndex] == 0xFF,
+                      jpgData[jpgData.startIndex + 1] == 0xD8 else {
+                    return nil
+                }
+                guard let img = decodeImage(
+                    from: jpgData,
+                    maxPixelSize: maxPixelSize,
+                    fallbackEXIFOrientation: info.exifOrientation,
+                    bakeOrientation: false
+                ) else {
+                    return nil
+                }
+                let maxDim = max(img.cgImage?.width ?? Int(img.size.width), img.cgImage?.height ?? Int(img.size.height))
+                return maxDim >= 400 ? img : nil
+            } catch {
+                return nil
+            }
+        }
     }
 
     /// Extracts EXIF Orientation (`1...8`) from a `CGImageSource` + optional raw JPEG/TIFF header bytes.
@@ -547,7 +795,19 @@ public final class ImageThumbnailCache: @unchecked Sendable {
         return nil
     }
 
-    /// Renders a `CGImage` into a physically upright (`.up`) `UIImage` matching EXIF Orientation `1...8`.
+    private static func applyOrientation(cgImage: CGImage, exifOrientation: Int, bakePixels: Bool) -> UIImage {
+        let uiOrient = uiOrientation(fromEXIF: exifOrientation)
+        guard uiOrient != .up else {
+            return UIImage(cgImage: cgImage)
+        }
+        if !bakePixels {
+            // Zero-copy GPU orientation for volatile RAM previews (saves 15-30ms CPU + 50% peak RAM)
+            return UIImage(cgImage: cgImage, scale: 1.0, orientation: uiOrient)
+        }
+        return renderUprightImage(cgImage: cgImage, exifOrientation: exifOrientation)
+    }
+
+    /// Renders a `CGImage` into a physically upright (`.up`) 8-bit `UIImage` matching EXIF Orientation `1...8`.
     public static func renderUprightImage(cgImage: CGImage, exifOrientation: Int) -> UIImage {
         let uiOrient = uiOrientation(fromEXIF: exifOrientation)
         guard uiOrient != .up else {
@@ -557,6 +817,7 @@ public final class ImageThumbnailCache: @unchecked Sendable {
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1.0
         format.opaque = true
+        format.preferredRange = .standard
         let renderer = UIGraphicsImageRenderer(size: oriented.size, format: format)
         return renderer.image { _ in
             oriented.draw(in: CGRect(origin: .zero, size: oriented.size))
@@ -582,6 +843,7 @@ public final class ImageThumbnailCache: @unchecked Sendable {
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1.0
         format.opaque = true
+        format.preferredRange = .standard
         let renderer = UIGraphicsImageRenderer(size: outSize, format: format)
         return renderer.image { _ in
             image.draw(in: CGRect(origin: .zero, size: outSize))

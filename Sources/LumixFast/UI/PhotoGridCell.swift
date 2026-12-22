@@ -149,14 +149,20 @@ public final class PhotoGridCell: UICollectionViewCell {
 
     public override func prepareForReuse() {
         super.prepareForReuse()
-        loadTask?.cancel()
-        loadTask = nil
+        cancelPendingLoad()
         representedItemID = nil
         imageView.image = nil
         selectionDimView.isHidden = true
         selectionBadgeView.isHidden = true
         unselectedRingView.isHidden = true
         importedIconView.isHidden = true
+    }
+
+    /// Immediately cancels any in-flight thumbnail request when the cell scrolls out of the viewport,
+    /// freeing camera Wi-Fi sockets and USB I/O slots for currently visible cells.
+    public func cancelPendingLoad() {
+        loadTask?.cancel()
+        loadTask = nil
     }
 
     public func configure(
@@ -166,6 +172,7 @@ public final class PhotoGridCell: UICollectionViewCell {
         isItemSelected: Bool,
         source: (any CameraPhotoSource)?
     ) {
+        let isSameItem = (representedItemID == item.id)
         representedItemID = item.id
 
         formatBadge.text = item.format.badgeText
@@ -194,13 +201,21 @@ public final class PhotoGridCell: UICollectionViewCell {
             return
         }
 
+        // If reconfiguring the exact same cell for selection/import state while its image is already shown
+        // or actively loading (and not cancelled), avoid flashing blank or spawning a duplicate load task!
+        let hasActiveLoad = (loadTask != nil && !(loadTask?.isCancelled ?? true))
+        if isSameItem && (imageView.image != nil || hasActiveLoad) {
+            return
+        }
+
         imageView.image = nil
         loadTask?.cancel()
+        loadTask = nil
         guard let source else { return }
 
         let targetID = item.id
         let dedupKey = item.dedupKey
-        loadTask = Task { [weak self] in
+        loadTask = Task(priority: .userInitiated) { [weak self] in
             // Fast path 2 (~1ms local flash, ZERO camera Wi-Fi/USB I/O): Disk LRU cache of small list thumbs
             if let diskImage = await ImageThumbnailCache.shared.loadDiskListThumbnail(
                 forDedupKey: dedupKey,
@@ -208,10 +223,11 @@ public final class PhotoGridCell: UICollectionViewCell {
             ) {
                 guard !Task.isCancelled, let self, self.representedItemID == targetID else { return }
                 self.imageView.image = diskImage
+                self.loadTask = nil
                 return
             }
 
-            // Slow path: fetch Tier 1 list thumbnail from camera, then store compact upright JPEG in RAM + Disk LRU
+            // Slow path: fetch Tier 1 list thumbnail from camera (coalesced & prioritized at `.visibleThumbnail`)
             do {
                 let image = try await source.loadThumbnailImage(for: item, highPriority: true)
                 guard !Task.isCancelled else { return }
@@ -221,15 +237,18 @@ public final class PhotoGridCell: UICollectionViewCell {
                     dedupKey: dedupKey
                 )
                 guard let self, self.representedItemID == targetID else { return }
+                self.loadTask = nil
                 UIView.transition(
                     with: self.imageView,
-                    duration: 0.16,
+                    duration: 0.14,
                     options: [.transitionCrossDissolve, .allowUserInteraction]
                 ) {
                     self.imageView.image = image
                 }
             } catch {
-                // Keep placeholder quietly for scrolled-past cells
+                if let self, self.representedItemID == targetID {
+                    self.loadTask = nil
+                }
             }
         }
     }

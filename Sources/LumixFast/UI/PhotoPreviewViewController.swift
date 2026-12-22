@@ -6,6 +6,7 @@ final class PhotoPreviewPageViewController: UIViewController, UIScrollViewDelega
     let item: CameraPhotoItem
     let pageIndex: Int
     private let source: any CameraPhotoSource
+    var isActivePage: Bool
     var onSingleTap: (() -> Void)?
     var onPrimaryImageLoaded: (() -> Void)?
     var onThumbnailHealed: ((String) -> Void)?
@@ -40,12 +41,15 @@ final class PhotoPreviewPageViewController: UIViewController, UIScrollViewDelega
     }()
 
     nonisolated(unsafe) private var loadTask: Task<Void, Never>?
+    nonisolated(unsafe) private var placeholderTask: Task<Void, Never>?
     nonisolated(unsafe) private var spinnerDelayTask: Task<Void, Never>?
+    private var currentLoadPriority: CameraWorkPriority = .previewPrewarm
 
-    init(item: CameraPhotoItem, pageIndex: Int, source: any CameraPhotoSource) {
+    init(item: CameraPhotoItem, pageIndex: Int, source: any CameraPhotoSource, isActivePage: Bool) {
         self.item = item
         self.pageIndex = pageIndex
         self.source = source
+        self.isActivePage = isActivePage
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -56,6 +60,7 @@ final class PhotoPreviewPageViewController: UIViewController, UIScrollViewDelega
 
     deinit {
         loadTask?.cancel()
+        placeholderTask?.cancel()
         spinnerDelayTask?.cancel()
     }
 
@@ -102,7 +107,51 @@ final class PhotoPreviewPageViewController: UIViewController, UIScrollViewDelega
         singleTap.require(toFail: doubleTap)
         scrollView.addGestureRecognizer(singleTap)
 
-        loadPreviewImage()
+        loadPreviewImage(priority: isActivePage ? .activePreview : .previewPrewarm)
+    }
+
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        if !isPrimaryImageLoaded && loadTask == nil {
+            loadPreviewImage(priority: isActivePage ? .activePreview : .previewPrewarm)
+        }
+    }
+
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        // Immediately abort stale downloads for swiped-past pages instead of waiting for UIPageViewController deinit!
+        if !isActivePage || isBeingDismissed {
+            cancelPendingLoad()
+        }
+    }
+
+    /// Promotes this page to the #1 active foreground preview (joining & boosting any in-flight prewarm).
+    func activateAsCurrentPage() {
+        isActivePage = true
+        guard isViewLoaded else { return }
+        if isPrimaryImageLoaded {
+            onPrimaryImageLoaded?()
+            return
+        }
+        if loadTask == nil || currentLoadPriority < .activePreview {
+            loadPreviewImage(priority: .activePreview)
+        }
+    }
+
+    func deactivatePage() {
+        isActivePage = false
+        cancelPendingLoad()
+    }
+
+    func cancelPendingLoad() {
+        loadTask?.cancel()
+        loadTask = nil
+        placeholderTask?.cancel()
+        placeholderTask = nil
+        spinnerDelayTask?.cancel()
+        spinnerDelayTask = nil
+        spinner.stopAnimating()
+        spinnerGlass.isHidden = true
     }
 
     @objc private func handleSingleTap() {
@@ -132,40 +181,65 @@ final class PhotoPreviewPageViewController: UIViewController, UIScrollViewDelega
         }
     }
 
-    private func loadPreviewImage() {
+    private func loadPreviewImage(priority: CameraWorkPriority) {
         let thumbKey = "tn-\(item.dedupKey)"
         let previewKey = "lrg-\(item.dedupKey)"
 
         // Instant RAM hits on MainActor (0ms)
         if let cachedLarge = ImageThumbnailCache.shared.memoryImage(forKey: previewKey) {
+            cancelPendingLoad()
             imageView.image = cachedLarge
             isPrimaryImageLoaded = true
             onPrimaryImageLoaded?()
             return
         }
-        let cachedThumb = ImageThumbnailCache.shared.memoryImage(forKey: thumbKey)
-        if let cachedThumb {
-            imageView.image = cachedThumb
+        if imageView.image == nil {
+            if let cachedThumb = ImageThumbnailCache.shared.memoryImage(forKey: thumbKey) {
+                imageView.image = cachedThumb
+            } else {
+                // Disk LRU instant placeholder (~1ms) eliminates black flash when swiping to off-RAM photos!
+                let dedupKey = item.dedupKey
+                placeholderTask?.cancel()
+                placeholderTask = Task(priority: .userInitiated) { [weak self] in
+                    if let diskThumb = await ImageThumbnailCache.shared.loadDiskListThumbnail(
+                        forDedupKey: dedupKey,
+                        memoryKey: thumbKey
+                    ), !Task.isCancelled, let self, !self.isPrimaryImageLoaded, self.imageView.image == nil {
+                        self.imageView.image = diskThumb
+                    }
+                }
+            }
         }
 
-        // Delay spinner by 220ms: USB loads (~20-180ms) finish with ZERO spinner flash, feeling like native Photos!
+        // Delay spinner by 220ms ONLY for the active foreground page (USB ~20-180ms finishes with ZERO spinner flash!)
         spinnerDelayTask?.cancel()
-        spinnerDelayTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 220_000_000)
-            guard !Task.isCancelled, let self else { return }
-            self.spinnerGlass.isHidden = false
-            self.spinner.startAnimating()
+        if priority >= .activePreview {
+            spinnerDelayTask = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 220_000_000)
+                guard !Task.isCancelled, let self, self.isActivePage, !self.isPrimaryImageLoaded else { return }
+                self.spinnerGlass.isHidden = false
+                self.spinner.startAnimating()
+            }
+        } else {
+            spinner.stopAnimating()
+            spinnerGlass.isHidden = true
         }
 
-        loadTask = Task { [weak self] in
+        // Start the promoted task FIRST before cancelling any older lower-priority task so
+        // `InFlightImageCoalescer` keeps the active socket/USB read alive and seamlessly boosts it!
+        let previousTask = loadTask
+        currentLoadPriority = priority
+
+        let newTask = Task(priority: priority >= .activePreview ? .userInitiated : .utility) { [weak self] in
             guard let self else { return }
             do {
-                let img = try await self.source.loadPreviewImage(for: self.item)
+                let img = try await self.source.loadPreviewImage(for: self.item, priority: priority)
                 guard !Task.isCancelled else { return }
-                // Tier 2 preview stays in volatile RAM ONLY (never written to disk!)
+                // Tier 2 preview stays in volatile RAM ONLY (dedicated previewMemoryCache — never evicts grid thumbs!)
                 ImageThumbnailCache.shared.store(image: img, forKey: previewKey)
                 self.imageView.image = img
                 self.isPrimaryImageLoaded = true
+                self.loadTask = nil
 
                 // Self-heal portrait thumbnail orientation in RAM + Disk cache if camera's tiny DT thumb lacked EXIF orientation
                 let previewIsPortrait = img.size.height > img.size.width
@@ -188,13 +262,21 @@ final class PhotoPreviewPageViewController: UIViewController, UIScrollViewDelega
                 }
 
                 self.onPrimaryImageLoaded?()
+            } catch is CancellationError {
+                // Superseded by swipe or higher-priority demand
             } catch {
-                DebugLogger.shared.warn("Preview", "加载预览失败 (\(self.item.primaryFilename)): \(error.localizedDescription)")
+                if !Task.isCancelled {
+                    DebugLogger.shared.warn("Preview", "加载预览失败 (\(self.item.primaryFilename)): \(error.localizedDescription)")
+                }
             }
-            self.spinnerDelayTask?.cancel()
-            self.spinner.stopAnimating()
-            self.spinnerGlass.isHidden = true
+            if !Task.isCancelled {
+                self.spinnerDelayTask?.cancel()
+                self.spinner.stopAnimating()
+                self.spinnerGlass.isHidden = true
+            }
         }
+        loadTask = newTask
+        previousTask?.cancel()
     }
 }
 
@@ -214,6 +296,7 @@ public final class PhotoPreviewPagerViewController: UIViewController {
     private let onDismiss: (() -> Void)?
     private var hasNotifiedDismiss = false
     private var isPanelExpanded = false
+    private var lastSwipeDirection: Int = 1 // +1 forward, -1 backward
     private var neighborWarmTask: Task<Void, Never>?
 
     private let pageVC = UIPageViewController(
@@ -343,7 +426,7 @@ public final class PhotoPreviewPagerViewController: UIViewController {
         pageVC.dataSource = self
         pageVC.delegate = self
 
-        let initialPage = makePageViewController(at: currentIndex)
+        let initialPage = makePageViewController(at: currentIndex, isActive: true)
         pageVC.setViewControllers([initialPage], direction: .forward, animated: false)
 
         view.addSubview(topDimmingView)
@@ -418,8 +501,13 @@ public final class PhotoPreviewPagerViewController: UIViewController {
         refreshChrome()
     }
 
-    private func makePageViewController(at index: Int) -> PhotoPreviewPageViewController {
-        let page = PhotoPreviewPageViewController(item: items[index], pageIndex: index, source: source)
+    private func makePageViewController(at index: Int, isActive: Bool) -> PhotoPreviewPageViewController {
+        let page = PhotoPreviewPageViewController(
+            item: items[index],
+            pageIndex: index,
+            source: source,
+            isActivePage: isActive
+        )
         page.onSingleTap = { [weak self] in
             guard let self else { return }
             self.setPanelExpanded(!self.isPanelExpanded, animated: true)
@@ -499,27 +587,35 @@ public final class PhotoPreviewPagerViewController: UIViewController {
     private func notifyDismissOnce() {
         neighborWarmTask?.cancel()
         neighborWarmTask = nil
+        if let active = pageVC.viewControllers?.first as? PhotoPreviewPageViewController {
+            active.deactivatePage()
+        }
         guard !hasNotifiedDismiss else { return }
         hasNotifiedDismiss = true
         onDismiss?()
     }
 
-    /// Quietly pre-warms immediate neighbor previews (+1 / -1) into volatile RAM ONLY AFTER the active photo is rendered.
+    /// Quietly pre-warms neighbor previews in swipe-direction-first order (`+dir`, `-dir`, `+2*dir`)
+    /// at `.previewPrewarm` priority ONLY AFTER the currently displayed photo is rendered!
     private func prewarmAdjacentPreviews() {
         neighborWarmTask?.cancel()
+        let dir = (lastSwipeDirection >= 0) ? 1 : -1
+        let candidateIndices = [currentIndex + dir, currentIndex - dir, currentIndex + (2 * dir)]
         var targets: [CameraPhotoItem] = []
-        if currentIndex + 1 < items.count { targets.append(items[currentIndex + 1]) }
-        if currentIndex - 1 >= 0 { targets.append(items[currentIndex - 1]) }
+        var seen = Set<Int>()
+        for idx in candidateIndices where idx >= 0 && idx < items.count && seen.insert(idx).inserted {
+            targets.append(items[idx])
+        }
         guard !targets.isEmpty else { return }
 
         let src = source
         neighborWarmTask = Task(priority: .utility) {
-            try? await Task.sleep(nanoseconds: 120_000_000)
+            try? await Task.sleep(nanoseconds: 40_000_000)
             for neighbor in targets {
                 if Task.isCancelled { break }
                 let previewKey = "lrg-\(neighbor.dedupKey)"
                 if ImageThumbnailCache.shared.memoryImage(forKey: previewKey) != nil { continue }
-                if let img = try? await src.loadPreviewImage(for: neighbor), !Task.isCancelled {
+                if let img = try? await src.loadPreviewImage(for: neighbor, priority: .previewPrewarm), !Task.isCancelled {
                     ImageThumbnailCache.shared.store(image: img, forKey: previewKey)
                 }
             }
@@ -538,6 +634,10 @@ public final class PhotoPreviewPagerViewController: UIViewController {
     }
 
     @objc private func didTapImport() {
+        // Immediately yield all background neighbor prewarms so single-photo import claims 100% bandwidth!
+        neighborWarmTask?.cancel()
+        neighborWarmTask = nil
+
         let item = items[currentIndex]
         importButton.isEnabled = false
         LiquidGlass.configure(
@@ -560,6 +660,10 @@ public final class PhotoPreviewPagerViewController: UIViewController {
                 role: .prominent,
                 tint: ok ? .systemGreen : .systemBlue
             )
+            if let page = self.pageVC.viewControllers?.first as? PhotoPreviewPageViewController,
+               page.isPrimaryImageLoaded {
+                self.prewarmAdjacentPreviews()
+            }
         }
     }
 
@@ -621,7 +725,7 @@ extension PhotoPreviewPagerViewController: UIPageViewControllerDataSource, UIPag
     ) -> UIViewController? {
         guard let page = viewController as? PhotoPreviewPageViewController,
               page.pageIndex > 0 else { return nil }
-        return makePageViewController(at: page.pageIndex - 1)
+        return makePageViewController(at: page.pageIndex - 1, isActive: false)
     }
 
     public func pageViewController(
@@ -630,7 +734,18 @@ extension PhotoPreviewPagerViewController: UIPageViewControllerDataSource, UIPag
     ) -> UIViewController? {
         guard let page = viewController as? PhotoPreviewPageViewController,
               page.pageIndex + 1 < items.count else { return nil }
-        return makePageViewController(at: page.pageIndex + 1)
+        return makePageViewController(at: page.pageIndex + 1, isActive: false)
+    }
+
+    public func pageViewController(
+        _ pageViewController: UIPageViewController,
+        willTransitionTo pendingViewControllers: [UIViewController]
+    ) {
+        // The moment the user starts swiping toward a neighbor page, promote it to `.activePreview`
+        // BEFORE the swipe animation even completes (joining any in-flight prewarm seamlessly!).
+        if let target = pendingViewControllers.first as? PhotoPreviewPageViewController {
+            target.activateAsCurrentPage()
+        }
     }
 
     public func pageViewController(
@@ -640,9 +755,25 @@ extension PhotoPreviewPagerViewController: UIPageViewControllerDataSource, UIPag
         transitionCompleted completed: Bool
     ) {
         if completed, let page = pageViewController.viewControllers?.first as? PhotoPreviewPageViewController {
+            let oldIndex = currentIndex
+            if page.pageIndex != oldIndex {
+                lastSwipeDirection = (page.pageIndex > oldIndex) ? 1 : -1
+            }
+            currentIndex = page.pageIndex
+
+            // Deactivate departed pages first so stale sockets close immediately
+            for prev in previousViewControllers {
+                if let prevPage = prev as? PhotoPreviewPageViewController, prevPage !== page {
+                    prevPage.deactivatePage()
+                }
+            }
+
+            // Activate the newly visible page BEFORE cancelling `neighborWarmTask` so if the new page
+            // was already mid-prewarm, `InFlightImageCoalescer` keeps that download running uninterrupted!
+            page.activateAsCurrentPage()
             neighborWarmTask?.cancel()
             neighborWarmTask = nil
-            currentIndex = page.pageIndex
+
             refreshChrome()
             if page.isPrimaryImageLoaded {
                 prewarmAdjacentPreviews()
