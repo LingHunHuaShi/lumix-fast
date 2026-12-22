@@ -29,7 +29,7 @@ final class PhotoPreviewPageViewController: UIViewController, UIScrollViewDelega
         return iv
     }()
 
-    private let spinnerGlass = LiquidGlassView(tone: .darkClear, cornerRadius: 22, isCapsule: false, interactive: false)
+    private let spinnerGlass = GlassView(style: .regular, shape: .rounded(20), interactive: false)
 
     private let spinner: UIActivityIndicatorView = {
         let ai = UIActivityIndicatorView(style: .medium)
@@ -222,8 +222,11 @@ public final class PhotoPreviewPagerViewController: UIViewController {
         options: [.interPageSpacing: 16]
     )
 
+    private let topDimmingView = DimmingGradientView(edge: .top, color: .black, maxAlpha: 0.54)
+    private let bottomDimmingView = DimmingGradientView(edge: .bottom, color: .black, maxAlpha: 0.64)
+
     // Default-collapsed Liquid Glass pill floating unobtrusively at the bottom
-    private let collapsedPillGlass = LiquidGlassView(tone: .darkClear, cornerRadius: 19, isCapsule: true, interactive: true)
+    private let collapsedPillGlass = GlassView(style: .regular, shape: .capsule, interactive: true)
 
     private let collapsedPillButton: UIButton = {
         var cfg = UIButton.Configuration.plain()
@@ -238,7 +241,7 @@ public final class PhotoPreviewPagerViewController: UIViewController {
     }()
 
     // Expanded Liquid Glass HUD card
-    private let bottomGlass = LiquidGlassView(tone: .darkClear, cornerRadius: 26, isCapsule: false, interactive: false)
+    private let bottomGlass = GlassView(style: .regular, shape: .rounded(26), interactive: false)
 
     private let metadataLabel: UILabel = {
         let l = UILabel()
@@ -262,26 +265,25 @@ public final class PhotoPreviewPagerViewController: UIViewController {
     private let formatControl: UISegmentedControl = {
         let sc = UISegmentedControl(items: ImportFormatPreference.allCases.map(\.title))
         sc.overrideUserInterfaceStyle = .dark
-        LiquidGlassFactory.styleSegmentedControl(sc, compact: true)
         sc.translatesAutoresizingMaskIntoConstraints = false
         return sc
     }()
 
-    private let selectButton: LiquidGlassInteractiveButton = {
-        LiquidGlassFactory.makeGlassActionButton(
+    private let selectButton: UIButton = {
+        LiquidGlass.makeButton(
             title: "勾选",
             systemImage: "circle",
-            prominent: false,
-            accentColor: .white
+            role: .standard,
+            tint: .white
         )
     }()
 
-    private let importButton: LiquidGlassInteractiveButton = {
-        LiquidGlassFactory.makeGlassActionButton(
+    private let importButton: UIButton = {
+        LiquidGlass.makeButton(
             title: "导入这张",
             systemImage: "arrow.down.circle.fill",
-            prominent: true,
-            accentColor: .systemBlue
+            role: .prominent,
+            tint: .systemBlue
         )
     }()
 
@@ -325,7 +327,8 @@ public final class PhotoPreviewPagerViewController: UIViewController {
         super.viewDidLoad()
         view.backgroundColor = .black
         overrideUserInterfaceStyle = .dark
-        LiquidGlassFactory.configureTransparentNavigationBar(navigationController?.navigationBar)
+        navigationController?.overrideUserInterfaceStyle = .dark
+        LiquidGlass.configureNavigationBar(navigationController?.navigationBar)
 
         navigationItem.leftBarButtonItem = UIBarButtonItem(
             barButtonSystemItem: .close,
@@ -343,6 +346,8 @@ public final class PhotoPreviewPagerViewController: UIViewController {
         let initialPage = makePageViewController(at: currentIndex)
         pageVC.setViewControllers([initialPage], direction: .forward, animated: false)
 
+        view.addSubview(topDimmingView)
+        view.addSubview(bottomDimmingView)
         view.addSubview(bottomGlass)
         view.addSubview(collapsedPillGlass)
         collapsedPillGlass.contentView.addSubview(collapsedPillButton)
@@ -374,6 +379,16 @@ public final class PhotoPreviewPagerViewController: UIViewController {
             pageVC.view.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             pageVC.view.bottomAnchor.constraint(equalTo: view.bottomAnchor),
 
+            topDimmingView.topAnchor.constraint(equalTo: view.topAnchor),
+            topDimmingView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            topDimmingView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            topDimmingView.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 44),
+
+            bottomDimmingView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            bottomDimmingView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            bottomDimmingView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            bottomDimmingView.heightAnchor.constraint(equalToConstant: 180),
+
             collapsedPillGlass.centerXAnchor.constraint(equalTo: view.centerXAnchor),
             collapsedPillGlass.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -14),
             collapsedPillGlass.heightAnchor.constraint(equalToConstant: 38),
@@ -391,7 +406,7 @@ public final class PhotoPreviewPagerViewController: UIViewController {
             containerStack.leadingAnchor.constraint(equalTo: bottomGlass.contentView.leadingAnchor, constant: 16),
             containerStack.trailingAnchor.constraint(equalTo: bottomGlass.contentView.trailingAnchor, constant: -16),
             containerStack.bottomAnchor.constraint(equalTo: bottomGlass.contentView.bottomAnchor, constant: -14),
-            btnRow.heightAnchor.constraint(equalToConstant: 42)
+            btnRow.heightAnchor.constraint(equalToConstant: 44)
         ])
 
         collapsedPillButton.addTarget(self, action: #selector(didTapExpandPanel), for: .touchUpInside)
@@ -525,15 +540,26 @@ public final class PhotoPreviewPagerViewController: UIViewController {
     @objc private func didTapImport() {
         let item = items[currentIndex]
         importButton.isEnabled = false
-        importButton.applyTitle("正在导入...", systemImage: "arrow.down.circle")
+        LiquidGlass.configure(
+            importButton,
+            title: "正在导入...",
+            systemImage: "arrow.down.circle",
+            role: .prominent,
+            tint: .systemBlue
+        )
 
         let chosenPref = effectivePreference(for: item)
         Task { [weak self] in
             guard let self else { return }
             let ok = await self.onImportSingle(item, chosenPref)
             self.importButton.isEnabled = true
-            self.importButton.setAccent(color: ok ? .systemGreen : .systemBlue, prominent: true)
-            self.importButton.applyTitle(ok ? "已导入 ✓" : "重试导入", systemImage: ok ? "checkmark.circle.fill" : "arrow.down.circle.fill")
+            LiquidGlass.configure(
+                self.importButton,
+                title: ok ? "已导入 ✓" : "重试导入",
+                systemImage: ok ? "checkmark.circle.fill" : "arrow.down.circle.fill",
+                role: .prominent,
+                tint: ok ? .systemGreen : .systemBlue
+            )
         }
     }
 
@@ -569,15 +595,22 @@ public final class PhotoPreviewPagerViewController: UIViewController {
         pillCfg?.attributedTitle = pillAttr
         collapsedPillButton.configuration = pillCfg
 
-        selectButton.setAccent(color: selected ? .systemBlue : .white, prominent: selected)
-        selectButton.applyTitle(selected ? "已勾选" : "勾选", systemImage: selected ? "checkmark.circle.fill" : "circle")
+        LiquidGlass.configure(
+            selectButton,
+            title: selected ? "已勾选" : "勾选",
+            systemImage: selected ? "checkmark.circle.fill" : "circle",
+            role: selected ? .prominent : .standard,
+            tint: selected ? .systemBlue : .white
+        )
 
-        importButton.setAccent(color: .systemBlue, prominent: true)
-        if isPair {
-            importButton.applyTitle("导入 \(activePref.title)", systemImage: "arrow.down.circle.fill")
-        } else {
-            importButton.applyTitle("导入 \(item.format.badgeText)", systemImage: "arrow.down.circle.fill")
-        }
+        let importTitle = isPair ? "导入 \(activePref.title)" : "导入 \(item.format.badgeText)"
+        LiquidGlass.configure(
+            importButton,
+            title: importTitle,
+            systemImage: "arrow.down.circle.fill",
+            role: .prominent,
+            tint: .systemBlue
+        )
     }
 }
 

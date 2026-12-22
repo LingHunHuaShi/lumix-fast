@@ -8,13 +8,13 @@ public final class TransferBarView: UIView {
     public var onCancelTapped: (() -> Void)?
     public var onFormatPreferenceChanged: ((ImportFormatPreference) -> Void)?
 
-    private let glassView = LiquidGlassView(tone: .regular, cornerRadius: 26, interactive: false)
+    private let glassView = GlassView(style: .regular, shape: .rounded(24), interactive: false)
 
     // Idle / selection state stack
     private let idleStack: UIStackView = {
         let s = UIStackView()
         s.axis = .vertical
-        s.spacing = 9
+        s.spacing = 10
         s.translatesAutoresizingMaskIntoConstraints = false
         return s
     }()
@@ -29,18 +29,17 @@ public final class TransferBarView: UIView {
     private let formatControl: UISegmentedControl = {
         let sc = UISegmentedControl(items: ImportFormatPreference.allCases.map(\.title))
         sc.selectedSegmentIndex = 0
-        LiquidGlassFactory.styleSegmentedControl(sc, compact: true)
         return sc
     }()
 
-    private let importButton: LiquidGlassInteractiveButton = {
-        let btn = LiquidGlassFactory.makeGlassActionButton(
+    private let importButton: UIButton = {
+        let btn = LiquidGlass.makeButton(
             title: "极速导入相册",
             systemImage: "arrow.down.circle.fill",
-            prominent: true,
-            accentColor: .systemBlue
+            role: .prominent,
+            tint: .systemBlue
         )
-        btn.heightAnchor.constraint(equalToConstant: 44).isActive = true
+        btn.heightAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
         return btn
     }()
 
@@ -86,14 +85,17 @@ public final class TransferBarView: UIView {
         return l
     }()
 
-    private let cancelButton: LiquidGlassInteractiveButton = {
-        LiquidGlassFactory.makeGlassActionButton(
+    private let cancelButton: UIButton = {
+        let btn = LiquidGlass.makeButton(
             title: "取消",
             systemImage: "xmark",
-            prominent: false,
-            accentColor: .systemRed,
-            mini: true
+            role: .standard,
+            tint: .systemRed,
+            compact: true
         )
+        btn.setContentHuggingPriority(.required, for: .horizontal)
+        btn.setContentCompressionResistancePriority(.required, for: .horizontal)
+        return btn
     }()
 
     public override init(frame: CGRect) {
@@ -178,7 +180,13 @@ public final class TransferBarView: UIView {
 
         let sizeText = ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file)
         summaryLabel.text = "已选 \(count) 张 · 预计 \(sizeText)"
-        importButton.applyTitle("导入 \(count) 张（\(preference.title)）", systemImage: "arrow.down.circle.fill")
+        LiquidGlass.configure(
+            importButton,
+            title: "导入 \(count) 张（\(preference.title)）",
+            systemImage: "arrow.down.circle.fill",
+            role: .prominent,
+            tint: .systemBlue
+        )
         importButton.isEnabled = count > 0
     }
 

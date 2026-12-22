@@ -1,7 +1,8 @@
 import UIKit
 
-/// Minimalist Liquid Glass UIKit gallery cell showing upright thumbnail (RAM -> Disk LRU -> Camera),
-/// translucent glass media badge (`RAW`, `RAW+J`, `JPG`), imported badge, and crisp selection halo.
+/// Crisp UIKit gallery cell showing upright thumbnail (RAM -> Disk LRU -> Camera),
+/// high-contrast media badge (`RAW`, `RAW+J`, `JPG`), imported indicator, and selection overlay.
+/// Keeps scrolling cells free of live glass effects per Apple's Liquid Glass HIG for 120Hz fluidity.
 @MainActor
 public final class PhotoGridCell: UICollectionViewCell {
     public static let reuseIdentifier = "PhotoGridCell"
@@ -10,22 +11,18 @@ public final class PhotoGridCell: UICollectionViewCell {
         let iv = UIImageView()
         iv.contentMode = .scaleAspectFill
         iv.clipsToBounds = true
-        iv.backgroundColor = UIColor.secondarySystemFill.withAlphaComponent(0.35)
+        iv.backgroundColor = .secondarySystemFill
         iv.translatesAutoresizingMaskIntoConstraints = false
         return iv
     }()
 
-    private let badgeGlass: UIVisualEffectView = {
-        let v = UIVisualEffectView(effect: LiquidGlassFactory.makeVisualEffect(tone: .darkClear, interactive: false))
-        v.layer.cornerRadius = 8
-        v.layer.cornerCurve = .continuous
-        v.clipsToBounds = true
-        v.translatesAutoresizingMaskIntoConstraints = false
-        return v
-    }()
-
-    private let badgeTintOverlay: UIView = {
+    private let badgePill: UIView = {
         let v = UIView()
+        v.layer.cornerRadius = 6
+        v.layer.cornerCurve = .continuous
+        v.layer.borderWidth = 0.5
+        v.layer.borderColor = UIColor.white.withAlphaComponent(0.22).cgColor
+        v.clipsToBounds = true
         v.isUserInteractionEnabled = false
         v.translatesAutoresizingMaskIntoConstraints = false
         return v
@@ -44,7 +41,7 @@ public final class PhotoGridCell: UICollectionViewCell {
         let config = UIImage.SymbolConfiguration(pointSize: 14, weight: .bold)
         let iv = UIImageView(image: UIImage(systemName: "checkmark.circle.fill", withConfiguration: config))
         iv.tintColor = .systemGreen
-        iv.backgroundColor = UIColor.black.withAlphaComponent(0.45)
+        iv.backgroundColor = UIColor.black.withAlphaComponent(0.52)
         iv.layer.cornerRadius = 9
         iv.layer.masksToBounds = true
         iv.isHidden = true
@@ -54,7 +51,7 @@ public final class PhotoGridCell: UICollectionViewCell {
 
     private let selectionDimView: UIView = {
         let view = UIView()
-        view.backgroundColor = UIColor.systemBlue.withAlphaComponent(0.18)
+        view.backgroundColor = UIColor.systemBlue.withAlphaComponent(0.20)
         view.layer.borderColor = UIColor.systemBlue.cgColor
         view.layer.borderWidth = 2.5
         view.layer.cornerRadius = 10
@@ -82,7 +79,7 @@ public final class PhotoGridCell: UICollectionViewCell {
         let iv = UIImageView(image: UIImage(systemName: "circle", withConfiguration: config))
         iv.tintColor = UIColor.white.withAlphaComponent(0.92)
         iv.layer.shadowColor = UIColor.black.cgColor
-        iv.layer.shadowOpacity = 0.4
+        iv.layer.shadowOpacity = 0.45
         iv.layer.shadowRadius = 2
         iv.layer.shadowOffset = .zero
         iv.isHidden = true
@@ -95,15 +92,14 @@ public final class PhotoGridCell: UICollectionViewCell {
 
     public override init(frame: CGRect) {
         super.init(frame: frame)
-        contentView.backgroundColor = UIColor.secondarySystemFill.withAlphaComponent(0.28)
+        contentView.backgroundColor = .secondarySystemFill
         contentView.layer.cornerRadius = 10
         contentView.layer.cornerCurve = .continuous
         contentView.clipsToBounds = true
 
         contentView.addSubview(imageView)
-        contentView.addSubview(badgeGlass)
-        badgeGlass.contentView.addSubview(badgeTintOverlay)
-        badgeGlass.contentView.addSubview(formatBadge)
+        contentView.addSubview(badgePill)
+        badgePill.addSubview(formatBadge)
         contentView.addSubview(importedIconView)
         contentView.addSubview(selectionDimView)
         contentView.addSubview(unselectedRingView)
@@ -115,19 +111,14 @@ public final class PhotoGridCell: UICollectionViewCell {
             imageView.trailingAnchor.constraint(equalTo: contentView.trailingAnchor),
             imageView.bottomAnchor.constraint(equalTo: contentView.bottomAnchor),
 
-            badgeGlass.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 5),
-            badgeGlass.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -5),
-            badgeGlass.heightAnchor.constraint(equalToConstant: 17),
+            badgePill.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 5),
+            badgePill.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -5),
+            badgePill.heightAnchor.constraint(equalToConstant: 17),
 
-            badgeTintOverlay.topAnchor.constraint(equalTo: badgeGlass.contentView.topAnchor),
-            badgeTintOverlay.leadingAnchor.constraint(equalTo: badgeGlass.contentView.leadingAnchor),
-            badgeTintOverlay.trailingAnchor.constraint(equalTo: badgeGlass.contentView.trailingAnchor),
-            badgeTintOverlay.bottomAnchor.constraint(equalTo: badgeGlass.contentView.bottomAnchor),
-
-            formatBadge.topAnchor.constraint(equalTo: badgeGlass.contentView.topAnchor),
-            formatBadge.bottomAnchor.constraint(equalTo: badgeGlass.contentView.bottomAnchor),
-            formatBadge.leadingAnchor.constraint(equalTo: badgeGlass.contentView.leadingAnchor, constant: 5),
-            formatBadge.trailingAnchor.constraint(equalTo: badgeGlass.contentView.trailingAnchor, constant: -5),
+            formatBadge.topAnchor.constraint(equalTo: badgePill.topAnchor),
+            formatBadge.bottomAnchor.constraint(equalTo: badgePill.bottomAnchor),
+            formatBadge.leadingAnchor.constraint(equalTo: badgePill.leadingAnchor, constant: 5),
+            formatBadge.trailingAnchor.constraint(equalTo: badgePill.trailingAnchor, constant: -5),
 
             importedIconView.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 5),
             importedIconView.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 5),
@@ -180,13 +171,13 @@ public final class PhotoGridCell: UICollectionViewCell {
         formatBadge.text = item.format.badgeText
         switch item.format {
         case .raw:
-            badgeTintOverlay.backgroundColor = UIColor.systemOrange.withAlphaComponent(0.58)
+            badgePill.backgroundColor = UIColor.systemOrange.withAlphaComponent(0.88)
         case .rawPlusJpg:
-            badgeTintOverlay.backgroundColor = UIColor.systemIndigo.withAlphaComponent(0.58)
+            badgePill.backgroundColor = UIColor.systemIndigo.withAlphaComponent(0.88)
         case .jpg:
-            badgeTintOverlay.backgroundColor = UIColor.black.withAlphaComponent(0.32)
+            badgePill.backgroundColor = UIColor.black.withAlphaComponent(0.66)
         case .video:
-            badgeTintOverlay.backgroundColor = UIColor.systemTeal.withAlphaComponent(0.58)
+            badgePill.backgroundColor = UIColor.systemTeal.withAlphaComponent(0.88)
         }
 
         importedIconView.isHidden = !isImported

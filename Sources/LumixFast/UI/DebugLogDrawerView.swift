@@ -1,13 +1,13 @@
 import UIKit
 
-/// Collapsible Liquid Glass in-app Debug Log drawer for on-device Wi-Fi & USB protocol troubleshooting.
+/// Collapsible adaptive Liquid Glass in-app Debug Log drawer for on-device Wi-Fi & USB troubleshooting.
 @MainActor
 public final class DebugLogDrawerView: UIView {
     private var isExpanded = false
     private var heightConstraint: NSLayoutConstraint?
     private var selectedFilterIndex = 0 // 0 = All, 1 = Warn+, 2 = Error
 
-    private let glassView = LiquidGlassView(tone: .darkClear, cornerRadius: 18, isCapsule: true, interactive: true)
+    private let glassView = GlassView(style: .regular, shape: .capsule, interactive: true)
 
     private let headerView: UIView = {
         let v = UIView()
@@ -18,16 +18,18 @@ public final class DebugLogDrawerView: UIView {
 
     private let separatorView: UIView = {
         let v = UIView()
-        v.backgroundColor = UIColor.white.withAlphaComponent(0.14)
+        v.backgroundColor = .separator
         v.isHidden = true
         v.translatesAutoresizingMaskIntoConstraints = false
         return v
     }()
 
     private let toggleButton: UIButton = {
-        let btn = UIButton(type: .system)
-        btn.titleLabel?.font = .monospacedSystemFont(ofSize: 12, weight: .semibold)
-        btn.setTitleColor(UIColor(red: 0.42, green: 0.96, blue: 0.65, alpha: 1.0), for: .normal)
+        var cfg = UIButton.Configuration.plain()
+        cfg.baseForegroundColor = .label
+        cfg.imagePadding = 6
+        cfg.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: 2, bottom: 6, trailing: 6)
+        let btn = UIButton(configuration: cfg)
         btn.contentHorizontalAlignment = .left
         btn.translatesAutoresizingMaskIntoConstraints = false
         return btn
@@ -36,8 +38,6 @@ public final class DebugLogDrawerView: UIView {
     private let filterControl: UISegmentedControl = {
         let sc = UISegmentedControl(items: ["ALL", "WRN", "ERR"])
         sc.selectedSegmentIndex = 0
-        sc.overrideUserInterfaceStyle = .dark
-        LiquidGlassFactory.styleSegmentedControl(sc, compact: true)
         sc.translatesAutoresizingMaskIntoConstraints = false
         sc.isHidden = true
         return sc
@@ -46,8 +46,8 @@ public final class DebugLogDrawerView: UIView {
     private let copyButton: UIButton = {
         let btn = UIButton(type: .system)
         btn.setTitle("复制", for: .normal)
-        btn.titleLabel?.font = .systemFont(ofSize: 12, weight: .semibold)
-        btn.setTitleColor(.systemCyan, for: .normal)
+        btn.titleLabel?.font = .systemFont(ofSize: 12.5, weight: .semibold)
+        btn.setTitleColor(.systemBlue, for: .normal)
         btn.translatesAutoresizingMaskIntoConstraints = false
         btn.isHidden = true
         return btn
@@ -56,8 +56,8 @@ public final class DebugLogDrawerView: UIView {
     private let clearButton: UIButton = {
         let btn = UIButton(type: .system)
         btn.setTitle("清空", for: .normal)
-        btn.titleLabel?.font = .systemFont(ofSize: 12, weight: .semibold)
-        btn.setTitleColor(.systemPink, for: .normal)
+        btn.titleLabel?.font = .systemFont(ofSize: 12.5, weight: .semibold)
+        btn.setTitleColor(.systemRed, for: .normal)
         btn.translatesAutoresizingMaskIntoConstraints = false
         btn.isHidden = true
         return btn
@@ -67,10 +67,12 @@ public final class DebugLogDrawerView: UIView {
         let tv = UITextView()
         tv.isEditable = false
         tv.isSelectable = true
-        tv.backgroundColor = UIColor.black.withAlphaComponent(0.32)
-        tv.textColor = UIColor(white: 0.94, alpha: 1.0)
+        tv.backgroundColor = UIColor.secondarySystemFill.withAlphaComponent(0.35)
+        tv.textColor = .label
         tv.font = .monospacedSystemFont(ofSize: 10.5, weight: .regular)
-        tv.textContainerInset = UIEdgeInsets(top: 8, left: 12, bottom: 10, right: 12)
+        tv.layer.cornerRadius = 12
+        tv.layer.cornerCurve = .continuous
+        tv.textContainerInset = UIEdgeInsets(top: 8, left: 10, bottom: 10, right: 10)
         tv.translatesAutoresizingMaskIntoConstraints = false
         tv.isHidden = true
         return tv
@@ -81,7 +83,6 @@ public final class DebugLogDrawerView: UIView {
     public override init(frame: CGRect) {
         super.init(frame: frame)
         translatesAutoresizingMaskIntoConstraints = false
-        overrideUserInterfaceStyle = .dark
         setupLayout()
         setupActions()
         updateHeaderTitle()
@@ -115,9 +116,8 @@ public final class DebugLogDrawerView: UIView {
 
     public func setExpanded(_ expanded: Bool, animated: Bool) {
         isExpanded = expanded
-        heightConstraint?.constant = expanded ? 260 : 36
-        glassView.isCapsule = !expanded
-        glassView.cornerRadiusValue = expanded ? 24 : 18
+        heightConstraint?.constant = expanded ? 268 : 38
+        glassView.shape = expanded ? .rounded(22) : .capsule
         separatorView.isHidden = !expanded
         filterControl.isHidden = !expanded
         copyButton.isHidden = !expanded
@@ -156,7 +156,7 @@ public final class DebugLogDrawerView: UIView {
         headerView.addSubview(copyButton)
         headerView.addSubview(clearButton)
 
-        let hc = heightAnchor.constraint(equalToConstant: 36)
+        let hc = heightAnchor.constraint(equalToConstant: 38)
         heightConstraint = hc
 
         NSLayoutConstraint.activate([
@@ -169,11 +169,11 @@ public final class DebugLogDrawerView: UIView {
             headerView.topAnchor.constraint(equalTo: glassView.contentView.topAnchor),
             headerView.leadingAnchor.constraint(equalTo: glassView.contentView.leadingAnchor),
             headerView.trailingAnchor.constraint(equalTo: glassView.contentView.trailingAnchor),
-            headerView.heightAnchor.constraint(equalToConstant: 36),
+            headerView.heightAnchor.constraint(equalToConstant: 38),
 
             separatorView.topAnchor.constraint(equalTo: headerView.bottomAnchor),
-            separatorView.leadingAnchor.constraint(equalTo: glassView.contentView.leadingAnchor),
-            separatorView.trailingAnchor.constraint(equalTo: glassView.contentView.trailingAnchor),
+            separatorView.leadingAnchor.constraint(equalTo: glassView.contentView.leadingAnchor, constant: 12),
+            separatorView.trailingAnchor.constraint(equalTo: glassView.contentView.trailingAnchor, constant: -12),
             separatorView.heightAnchor.constraint(equalToConstant: 0.5),
 
             toggleButton.leadingAnchor.constraint(equalTo: headerView.leadingAnchor, constant: 14),
@@ -188,14 +188,14 @@ public final class DebugLogDrawerView: UIView {
             filterControl.trailingAnchor.constraint(equalTo: copyButton.leadingAnchor, constant: -10),
             filterControl.centerYAnchor.constraint(equalTo: headerView.centerYAnchor),
             filterControl.heightAnchor.constraint(equalToConstant: 24),
-            filterControl.widthAnchor.constraint(equalToConstant: 122),
+            filterControl.widthAnchor.constraint(equalToConstant: 120),
 
             toggleButton.trailingAnchor.constraint(lessThanOrEqualTo: filterControl.leadingAnchor, constant: -8),
 
-            textView.topAnchor.constraint(equalTo: separatorView.bottomAnchor),
-            textView.leadingAnchor.constraint(equalTo: glassView.contentView.leadingAnchor),
-            textView.trailingAnchor.constraint(equalTo: glassView.contentView.trailingAnchor),
-            textView.bottomAnchor.constraint(equalTo: glassView.contentView.bottomAnchor)
+            textView.topAnchor.constraint(equalTo: separatorView.bottomAnchor, constant: 8),
+            textView.leadingAnchor.constraint(equalTo: glassView.contentView.leadingAnchor, constant: 10),
+            textView.trailingAnchor.constraint(equalTo: glassView.contentView.trailingAnchor, constant: -10),
+            textView.bottomAnchor.constraint(equalTo: glassView.contentView.bottomAnchor, constant: -10)
         ])
     }
 
@@ -238,8 +238,16 @@ public final class DebugLogDrawerView: UIView {
 
     private func updateHeaderTitle() {
         let count = DebugLogger.shared.allEntries().count
-        let arrow = isExpanded ? "▼" : "▲"
-        toggleButton.setTitle("\(arrow) Debug 日志 (\(count))", for: .normal)
+        let symbolName = isExpanded ? "chevron.down" : "chevron.up"
+        var cfg = toggleButton.configuration ?? .plain()
+        cfg.image = UIImage(
+            systemName: symbolName,
+            withConfiguration: UIImage.SymbolConfiguration(pointSize: 10.5, weight: .semibold)
+        )
+        var title = AttributedString("Debug 日志 (\(count))")
+        title.font = .monospacedSystemFont(ofSize: 12, weight: .semibold)
+        cfg.attributedTitle = title
+        toggleButton.configuration = cfg
     }
 
     private func reloadLogs() {

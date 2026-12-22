@@ -33,6 +33,7 @@ public final class MainGalleryViewController: UIViewController {
     private var importPreference: ImportFormatPreference = .originalAll
     private var isSelectionMode = false
     private var isTransferring = false
+    private var isTransferBarShown = false
     private var latestState: CameraConnectionState = .disconnected(reason: nil)
     private var catalogLoading: CatalogLoadingProgress = .idle
     private var cachedDiskUsageBytes: Int64 = 0
@@ -43,9 +44,11 @@ public final class MainGalleryViewController: UIViewController {
 
     // MARK: - Liquid Glass UI Hierarchy
 
-    private let backdropView = LiquidGlassBackdropView()
+    private let backdropView = AmbientBackdropView()
+    private let topScrim = ScrollEdgeScrimView(edge: .top)
+    private let bottomScrim = ScrollEdgeScrimView(edge: .bottom)
 
-    // Floating top Liquid Glass island stack (photos scroll & refract underneath!)
+    // Pinned top chrome floating over the top scroll-edge mask (no glass-on-glass wrappers).
     private let floatingHeaderStack: UIStackView = {
         let s = UIStackView()
         s.axis = .vertical
@@ -54,21 +57,19 @@ public final class MainGalleryViewController: UIViewController {
         return s
     }()
 
-    private let linkGlass = LiquidGlassView(tone: .regular, cornerRadius: 19, isCapsule: true, interactive: true)
     private let linkSegmentControl: UISegmentedControl = {
         let sc = UISegmentedControl(items: CameraLinkType.allCases.map(\.shortLabel))
         sc.selectedSegmentIndex = 0
-        LiquidGlassFactory.styleSegmentedControl(sc)
         sc.translatesAutoresizingMaskIntoConstraints = false
         return sc
     }()
 
-    private let statusGlass = LiquidGlassView(tone: .regular, cornerRadius: 20, isCapsule: false, interactive: false)
+    private let statusGlass = GlassView(style: .regular, shape: .rounded(18), interactive: false)
 
     private let statusDot: UIView = {
         let v = UIView()
         v.backgroundColor = .systemGray
-        v.layer.cornerRadius = 5
+        v.layer.cornerRadius = 4.5
         v.layer.shadowRadius = 4
         v.layer.shadowOffset = .zero
         v.layer.shadowOpacity = 0.0
@@ -89,27 +90,25 @@ public final class MainGalleryViewController: UIViewController {
         let sc = UISegmentedControl(items: ["SD1", "SD2"])
         sc.selectedSegmentIndex = 0
         sc.isHidden = true
-        LiquidGlassFactory.styleSegmentedControl(sc, compact: true)
         sc.translatesAutoresizingMaskIntoConstraints = false
         return sc
     }()
 
-    private let connectButton: LiquidGlassInteractiveButton = {
-        LiquidGlassFactory.makeGlassActionButton(
+    private let connectButton: UIButton = {
+        let b = LiquidGlass.makeButton(
             title: "连接",
-            systemImage: nil,
-            prominent: true,
-            accentColor: .systemBlue,
-            mini: true
+            role: .prominent,
+            tint: .systemBlue,
+            compact: true
         )
+        b.setContentHuggingPriority(.required, for: .horizontal)
+        b.setContentCompressionResistancePriority(.required, for: .horizontal)
+        return b
     }()
-
-    private let controlsGlass = LiquidGlassView(tone: .regular, cornerRadius: 20, isCapsule: false, interactive: false)
 
     private let filterControl: UISegmentedControl = {
         let sc = UISegmentedControl(items: PhotoFilter.allCases.map(\.title))
         sc.selectedSegmentIndex = 0
-        LiquidGlassFactory.styleSegmentedControl(sc, compact: true)
         sc.translatesAutoresizingMaskIntoConstraints = false
         return sc
     }()
@@ -139,26 +138,37 @@ public final class MainGalleryViewController: UIViewController {
     }()
 
     private let selectUnimportedButton: UIButton = {
-        var cfg = UIButton.Configuration.tinted()
-        cfg.cornerStyle = .capsule
-        cfg.buttonSize = .mini
-        cfg.title = "仅选未传"
-        return UIButton(configuration: cfg)
+        let b = LiquidGlass.makeButton(
+            title: "仅选未传",
+            role: .standard,
+            tint: .systemBlue,
+            compact: true
+        )
+        b.setContentCompressionResistancePriority(.required, for: .horizontal)
+        return b
     }()
 
     private let selectAllButton: UIButton = {
-        var cfg = UIButton.Configuration.gray()
-        cfg.cornerStyle = .capsule
-        cfg.buttonSize = .mini
-        cfg.title = "全选"
-        return UIButton(configuration: cfg)
+        let b = LiquidGlass.makeButton(
+            title: "全选",
+            role: .standard,
+            tint: .label,
+            compact: true
+        )
+        b.setContentCompressionResistancePriority(.required, for: .horizontal)
+        return b
     }()
 
     private let clearSelectionButton: UIButton = {
         var cfg = UIButton.Configuration.plain()
         cfg.buttonSize = .mini
-        cfg.title = "清空"
-        return UIButton(configuration: cfg)
+        cfg.baseForegroundColor = .secondaryLabel
+        var attr = AttributedString("清空")
+        attr.font = .systemFont(ofSize: 12.5, weight: .medium)
+        cfg.attributedTitle = attr
+        let b = UIButton(configuration: cfg)
+        b.setContentCompressionResistancePriority(.required, for: .horizontal)
+        return b
     }()
 
     private var collectionView: UICollectionView!
@@ -171,7 +181,7 @@ public final class MainGalleryViewController: UIViewController {
         return v
     }()
 
-    private let emptyCardGlass = LiquidGlassView(tone: .regular, cornerRadius: 28, isCapsule: false, interactive: false)
+    private let emptyCardGlass = GlassView(style: .regular, shape: .rounded(28), interactive: false)
 
     private let emptyLoadingSpinner: UIActivityIndicatorView = {
         let ai = UIActivityIndicatorView(style: .large)
@@ -182,7 +192,7 @@ public final class MainGalleryViewController: UIViewController {
     }()
 
     private let emptyIconView: UIImageView = {
-        let cfg = UIImage.SymbolConfiguration(pointSize: 42, weight: .light)
+        let cfg = UIImage.SymbolConfiguration(pointSize: 40, weight: .medium)
         let iv = UIImageView(image: UIImage(systemName: "camera.aperture", withConfiguration: cfg))
         iv.tintColor = .systemBlue
         iv.translatesAutoresizingMaskIntoConstraints = false
@@ -191,7 +201,7 @@ public final class MainGalleryViewController: UIViewController {
 
     private let emptyTitleLabel: UILabel = {
         let l = UILabel()
-        l.font = .systemFont(ofSize: 17.5, weight: .semibold)
+        l.font = .systemFont(ofSize: 18, weight: .semibold)
         l.textColor = .label
         l.textAlignment = .center
         l.translatesAutoresizingMaskIntoConstraints = false
@@ -208,14 +218,14 @@ public final class MainGalleryViewController: UIViewController {
         return l
     }()
 
-    private let emptyCTAButton: LiquidGlassInteractiveButton = {
-        let b = LiquidGlassFactory.makeGlassActionButton(
+    private let emptyCTAButton: UIButton = {
+        let b = LiquidGlass.makeButton(
             title: "连接 Lumix S5M2",
-            systemImage: "bolt.horizontal.fill",
-            prominent: true,
-            accentColor: .systemBlue
+            systemImage: "wifi",
+            role: .prominent,
+            tint: .systemBlue
         )
-        b.heightAnchor.constraint(equalToConstant: 44).isActive = true
+        b.heightAnchor.constraint(greaterThanOrEqualToConstant: 46).isActive = true
         return b
     }()
 
@@ -227,7 +237,7 @@ public final class MainGalleryViewController: UIViewController {
     public override func viewDidLoad() {
         super.viewDidLoad()
         title = "LumixFast"
-        view.backgroundColor = .clear
+        view.backgroundColor = .systemBackground
 
         setupNavigationBar()
         setupCollectionView()
@@ -245,15 +255,21 @@ public final class MainGalleryViewController: UIViewController {
 
     public override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
-        // Keep full-bleed photo grid starting cleanly below floating Liquid Glass header
-        // while allowing scrolling photos to glide & refract right underneath the floating glass!
-        let headerBottom = floatingHeaderStack.frame.maxY
-        let topInset = max(0, headerBottom - view.safeAreaInsets.top + 8)
-        if abs(collectionView.contentInset.top - topInset) > 0.5 {
+        // Start the photo grid cleanly below the pinned header, while allowing scrolled photos
+        // to slide underneath the frosted ScrollEdgeScrimView masks at top & bottom.
+        let topInset = max(0, floatingHeaderStack.frame.maxY - view.safeAreaInsets.top + 10)
+        let bottomAnchorY = isTransferBarShown ? transferBar.frame.minY : debugDrawer.frame.minY
+        let bottomInset = max(56, view.bounds.height - bottomAnchorY - view.safeAreaInsets.bottom + 14)
+
+        let topChanged = abs(collectionView.contentInset.top - topInset) > 0.5
+        let bottomChanged = abs(collectionView.contentInset.bottom - bottomInset) > 0.5
+        if topChanged || bottomChanged {
             let wasAtTop = collectionView.contentOffset.y <= -collectionView.adjustedContentInset.top + 2
             collectionView.contentInset.top = topInset
+            collectionView.contentInset.bottom = bottomInset
             collectionView.verticalScrollIndicatorInsets.top = topInset
-            if wasAtTop {
+            collectionView.verticalScrollIndicatorInsets.bottom = bottomInset
+            if topChanged && wasAtTop {
                 collectionView.contentOffset.y = -collectionView.adjustedContentInset.top
             }
         }
@@ -262,7 +278,7 @@ public final class MainGalleryViewController: UIViewController {
     // MARK: - Setup
 
     private func setupNavigationBar() {
-        LiquidGlassFactory.configureTransparentNavigationBar(navigationController?.navigationBar)
+        LiquidGlass.configureNavigationBar(navigationController?.navigationBar)
         rebuildSettingsMenu()
         updateNavRightButtons()
     }
@@ -411,7 +427,7 @@ public final class MainGalleryViewController: UIViewController {
 
             let section = NSCollectionLayoutSection(group: group)
             section.interGroupSpacing = spacing
-            section.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 8, bottom: 200, trailing: 8)
+            section.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 8, bottom: 16, trailing: 8)
             return section
         }
 
@@ -423,6 +439,7 @@ public final class MainGalleryViewController: UIViewController {
         collectionView.prefetchDataSource = self
         collectionView.alwaysBounceVertical = true
         collectionView.refreshControl = refreshControl
+        LiquidGlass.hideSystemTopEdgeEffect(of: collectionView)
         refreshControl.addTarget(self, action: #selector(didPullRefresh), for: .valueChanged)
 
         let longPress = UILongPressGestureRecognizer(target: self, action: #selector(handleLongPress(_:)))
@@ -452,20 +469,28 @@ public final class MainGalleryViewController: UIViewController {
     }
 
     private func setupLayout() {
-        // Full-bleed optical backdrop + full-bleed photo grid underneath floating Liquid Glass islands
+        // Layering:
+        // 1. Ambient backdrop & full-bleed photo grid
+        // 2. Empty state card (hidden when photos exist)
+        // 3. Top & bottom frosted scroll-edge masks so photos never clash with pinned controls
+        // 4. Native Liquid Glass controls (header stack, transfer dock, debug drawer)
         view.addSubview(backdropView)
         view.addSubview(collectionView)
         view.addSubview(emptyStateView)
+        view.addSubview(topScrim)
+        view.addSubview(bottomScrim)
         view.addSubview(floatingHeaderStack)
         view.addSubview(transferBar)
         view.addSubview(debugDrawer)
 
-        linkGlass.contentView.addSubview(linkSegmentControl)
-
-        statusGlass.contentView.addSubview(statusDot)
-        statusGlass.contentView.addSubview(statusLabel)
-        statusGlass.contentView.addSubview(sdSlotControl)
-        statusGlass.contentView.addSubview(connectButton)
+        let statusRow = UIStackView(arrangedSubviews: [statusDot, statusLabel, sdSlotControl, connectButton])
+        statusRow.axis = .horizontal
+        statusRow.alignment = .center
+        statusRow.spacing = 8
+        statusRow.translatesAutoresizingMaskIntoConstraints = false
+        statusLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        statusLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        statusGlass.contentView.addSubview(statusRow)
 
         let spacer = UIView()
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
@@ -476,21 +501,16 @@ public final class MainGalleryViewController: UIViewController {
         quickActionStack.addArrangedSubview(selectAllButton)
         quickActionStack.addArrangedSubview(clearSelectionButton)
 
-        let controlsInner = UIStackView(arrangedSubviews: [filterControl, quickActionStack])
-        controlsInner.axis = .vertical
-        controlsInner.spacing = 6
-        controlsInner.translatesAutoresizingMaskIntoConstraints = false
-        controlsGlass.contentView.addSubview(controlsInner)
-
-        floatingHeaderStack.addArrangedSubview(linkGlass)
+        floatingHeaderStack.addArrangedSubview(linkSegmentControl)
         floatingHeaderStack.addArrangedSubview(statusGlass)
-        floatingHeaderStack.addArrangedSubview(controlsGlass)
+        floatingHeaderStack.addArrangedSubview(filterControl)
+        floatingHeaderStack.addArrangedSubview(quickActionStack)
 
         let emptyStack = UIStackView(arrangedSubviews: [emptyLoadingSpinner, emptyIconView, emptyTitleLabel, emptySubtitleLabel, emptyCTAButton])
         emptyStack.axis = .vertical
         emptyStack.alignment = .center
         emptyStack.spacing = 12
-        emptyStack.setCustomSpacing(20, after: emptySubtitleLabel)
+        emptyStack.setCustomSpacing(22, after: emptySubtitleLabel)
         emptyStack.translatesAutoresizingMaskIntoConstraints = false
         emptyCardGlass.contentView.addSubview(emptyStack)
         emptyStateView.addSubview(emptyCardGlass)
@@ -508,38 +528,32 @@ public final class MainGalleryViewController: UIViewController {
             collectionView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             collectionView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
 
+            topScrim.topAnchor.constraint(equalTo: view.topAnchor),
+            topScrim.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            topScrim.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            topScrim.bottomAnchor.constraint(equalTo: floatingHeaderStack.bottomAnchor, constant: 28),
+
+            bottomScrim.topAnchor.constraint(equalTo: debugDrawer.topAnchor, constant: -36),
+            bottomScrim.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            bottomScrim.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            bottomScrim.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+
             floatingHeaderStack.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 4),
-            floatingHeaderStack.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 12),
-            floatingHeaderStack.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -12),
+            floatingHeaderStack.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 14),
+            floatingHeaderStack.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -14),
 
-            linkSegmentControl.topAnchor.constraint(equalTo: linkGlass.contentView.topAnchor, constant: 4),
-            linkSegmentControl.leadingAnchor.constraint(equalTo: linkGlass.contentView.leadingAnchor, constant: 4),
-            linkSegmentControl.trailingAnchor.constraint(equalTo: linkGlass.contentView.trailingAnchor, constant: -4),
-            linkSegmentControl.bottomAnchor.constraint(equalTo: linkGlass.contentView.bottomAnchor, constant: -4),
+            statusDot.widthAnchor.constraint(equalToConstant: 9),
+            statusDot.heightAnchor.constraint(equalToConstant: 9),
 
-            statusDot.leadingAnchor.constraint(equalTo: statusGlass.contentView.leadingAnchor, constant: 14),
-            statusDot.centerYAnchor.constraint(equalTo: statusGlass.contentView.centerYAnchor),
-            statusDot.widthAnchor.constraint(equalToConstant: 10),
-            statusDot.heightAnchor.constraint(equalToConstant: 10),
-
-            connectButton.trailingAnchor.constraint(equalTo: statusGlass.contentView.trailingAnchor, constant: -10),
-            connectButton.centerYAnchor.constraint(equalTo: statusGlass.contentView.centerYAnchor),
-
-            sdSlotControl.trailingAnchor.constraint(equalTo: connectButton.leadingAnchor, constant: -8),
-            sdSlotControl.centerYAnchor.constraint(equalTo: statusGlass.contentView.centerYAnchor),
-            sdSlotControl.widthAnchor.constraint(equalToConstant: 84),
+            sdSlotControl.widthAnchor.constraint(equalToConstant: 82),
             sdSlotControl.heightAnchor.constraint(equalToConstant: 26),
 
-            statusLabel.leadingAnchor.constraint(equalTo: statusDot.trailingAnchor, constant: 9),
-            statusLabel.trailingAnchor.constraint(lessThanOrEqualTo: sdSlotControl.leadingAnchor, constant: -8),
-            statusLabel.topAnchor.constraint(equalTo: statusGlass.contentView.topAnchor, constant: 11),
-            statusLabel.bottomAnchor.constraint(equalTo: statusGlass.contentView.bottomAnchor, constant: -11),
+            statusRow.topAnchor.constraint(equalTo: statusGlass.contentView.topAnchor, constant: 9),
+            statusRow.leadingAnchor.constraint(equalTo: statusGlass.contentView.leadingAnchor, constant: 12),
+            statusRow.trailingAnchor.constraint(equalTo: statusGlass.contentView.trailingAnchor, constant: -10),
+            statusRow.bottomAnchor.constraint(equalTo: statusGlass.contentView.bottomAnchor, constant: -9),
 
-            controlsInner.topAnchor.constraint(equalTo: controlsGlass.contentView.topAnchor, constant: 8),
-            controlsInner.leadingAnchor.constraint(equalTo: controlsGlass.contentView.leadingAnchor, constant: 10),
-            controlsInner.trailingAnchor.constraint(equalTo: controlsGlass.contentView.trailingAnchor, constant: -10),
-            controlsInner.bottomAnchor.constraint(equalTo: controlsGlass.contentView.bottomAnchor, constant: -8),
-            quickActionStack.heightAnchor.constraint(equalToConstant: 28),
+            quickActionStack.heightAnchor.constraint(equalToConstant: 30),
 
             emptyStateView.topAnchor.constraint(equalTo: floatingHeaderStack.bottomAnchor, constant: 12),
             emptyStateView.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 20),
@@ -547,23 +561,23 @@ public final class MainGalleryViewController: UIViewController {
             emptyStateView.bottomAnchor.constraint(equalTo: debugDrawer.topAnchor, constant: -16),
 
             emptyCardGlass.centerXAnchor.constraint(equalTo: emptyStateView.centerXAnchor),
-            emptyCardGlass.centerYAnchor.constraint(equalTo: emptyStateView.centerYAnchor, constant: -10),
+            emptyCardGlass.centerYAnchor.constraint(equalTo: emptyStateView.centerYAnchor, constant: -8),
             emptyCardGlass.leadingAnchor.constraint(greaterThanOrEqualTo: emptyStateView.leadingAnchor),
             emptyCardGlass.trailingAnchor.constraint(lessThanOrEqualTo: emptyStateView.trailingAnchor),
             emptyCardGlass.widthAnchor.constraint(lessThanOrEqualToConstant: 360),
 
-            emptyStack.topAnchor.constraint(equalTo: emptyCardGlass.contentView.topAnchor, constant: 26),
-            emptyStack.leadingAnchor.constraint(equalTo: emptyCardGlass.contentView.leadingAnchor, constant: 22),
-            emptyStack.trailingAnchor.constraint(equalTo: emptyCardGlass.contentView.trailingAnchor, constant: -22),
-            emptyStack.bottomAnchor.constraint(equalTo: emptyCardGlass.contentView.bottomAnchor, constant: -24),
-            emptyCTAButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 200),
+            emptyStack.topAnchor.constraint(equalTo: emptyCardGlass.contentView.topAnchor, constant: 28),
+            emptyStack.leadingAnchor.constraint(equalTo: emptyCardGlass.contentView.leadingAnchor, constant: 24),
+            emptyStack.trailingAnchor.constraint(equalTo: emptyCardGlass.contentView.trailingAnchor, constant: -24),
+            emptyStack.bottomAnchor.constraint(equalTo: emptyCardGlass.contentView.bottomAnchor, constant: -26),
+            emptyCTAButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 220),
 
-            debugDrawer.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 12),
-            debugDrawer.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -12),
+            debugDrawer.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 14),
+            debugDrawer.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -14),
             debugDrawer.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -6),
 
-            transferBar.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 12),
-            transferBar.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -12),
+            transferBar.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 14),
+            transferBar.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -14),
             transferBar.bottomAnchor.constraint(equalTo: debugDrawer.topAnchor, constant: -10)
         ])
     }
@@ -820,7 +834,7 @@ public final class MainGalleryViewController: UIViewController {
         guard !chosen.isEmpty, !isTransferring else { return }
 
         isTransferring = true
-        transferBar.isHidden = false
+        setTransferBarVisible(true)
         UIApplication.shared.isIdleTimerDisabled = true
 
         let pref = importPreference
@@ -895,8 +909,13 @@ public final class MainGalleryViewController: UIViewController {
         case .connected(let status):
             setStatusDotColor(.systemGreen, glowing: true)
             let isVol = (activeLink == .usbStorage)
-            connectButton.setAccent(color: isVol ? .systemBlue : .secondaryLabel, prominent: isVol)
-            connectButton.applyTitle(isVol ? "换目录" : "断开")
+            LiquidGlass.configure(
+                connectButton,
+                title: isVol ? "换目录" : "断开",
+                role: isVol ? .prominent : .standard,
+                tint: isVol ? .systemBlue : .label,
+                compact: true
+            )
             if (activeLink == .wifi || activeLink == .usbPTP), (status.sd1Inserted || status.sd2Inserted) {
                 sdSlotControl.isHidden = !(status.sd1Inserted && status.sd2Inserted)
                 if let cur = status.currentSlot {
@@ -907,23 +926,25 @@ public final class MainGalleryViewController: UIViewController {
             }
         case .discovering, .connecting, .reconnecting:
             setStatusDotColor(.systemOrange, glowing: true)
-            connectButton.setAccent(color: .systemOrange, prominent: true)
-            connectButton.applyTitle("连接中")
+            LiquidGlass.configure(connectButton, title: "连接中", role: .prominent, tint: .systemOrange, compact: true)
             sdSlotControl.isHidden = true
         case .awaitingCameraApproval:
             setStatusDotColor(.systemYellow, glowing: true)
-            connectButton.setAccent(color: .systemOrange, prominent: true)
-            connectButton.applyTitle("等待确认")
+            LiquidGlass.configure(connectButton, title: "等待确认", role: .prominent, tint: .systemOrange, compact: true)
             sdSlotControl.isHidden = true
         case .error:
             setStatusDotColor(.systemRed, glowing: true)
-            connectButton.setAccent(color: .systemBlue, prominent: true)
-            connectButton.applyTitle("重试")
+            LiquidGlass.configure(connectButton, title: "重试", role: .prominent, tint: .systemBlue, compact: true)
             sdSlotControl.isHidden = true
         case .disconnected:
             setStatusDotColor(.systemGray, glowing: false)
-            connectButton.setAccent(color: .systemBlue, prominent: true)
-            connectButton.applyTitle(activeLink == .usbStorage ? "选目录" : "连接")
+            LiquidGlass.configure(
+                connectButton,
+                title: activeLink == .usbStorage ? "选目录" : "连接",
+                role: .prominent,
+                tint: .systemBlue,
+                compact: true
+            )
             sdSlotControl.isHidden = true
         }
     }
@@ -1020,38 +1041,88 @@ public final class MainGalleryViewController: UIViewController {
         emptyIconView.isHidden = false
         emptyCTAButton.isHidden = false
 
-        let symCfg = UIImage.SymbolConfiguration(pointSize: 42, weight: .light)
+        let symCfg = UIImage.SymbolConfiguration(pointSize: 40, weight: .medium)
         switch activeLink {
         case .wifi:
             emptyIconView.image = UIImage(systemName: "wifi", withConfiguration: symCfg)
             emptyTitleLabel.text = "Wi-Fi 5GHz 极速直连"
             emptySubtitleLabel.text = "1. 在 S5M2 开启 Wi-Fi（建议 5GHz 频段）\n2. 在 iPhone 系统设置中连上 S5M2 热点\n3. 点击下方按钮连接（默认 \(wifiSource.configuredHost)）"
-            emptyCTAButton.applyTitle(latestState.isConnected ? "刷新相机照片" : "连接 Lumix S5M2", systemImage: "wifi")
+            LiquidGlass.configure(
+                emptyCTAButton,
+                title: latestState.isConnected ? "刷新相机照片" : "连接 Lumix S5M2",
+                systemImage: "wifi",
+                role: .prominent,
+                tint: .systemBlue
+            )
         case .usbPTP:
             emptyIconView.image = UIImage(systemName: "cable.connector", withConfiguration: symCfg)
             emptyTitleLabel.text = "USB-C 自动发现 (相机 / 读卡器)"
             emptySubtitleLabel.text = "推荐：S5M2 设「USB 模式 = PC(Storage)」且「USB 供电 = 关(OFF)」，用 USB 3.0/10Gbps 线直连；或直接插 USB-C SD 读卡器。\n若未自动识别，请切右侧「USB 选目录」极速直读。"
-            emptyCTAButton.applyTitle("扫描 USB 设备", systemImage: "cable.connector")
+            LiquidGlass.configure(
+                emptyCTAButton,
+                title: "扫描 USB 设备",
+                systemImage: "cable.connector",
+                role: .prominent,
+                tint: .systemBlue
+            )
         case .usbStorage:
             emptyIconView.image = UIImage(systemName: "externaldrive.connected.to.line.below", withConfiguration: symCfg)
             emptyTitleLabel.text = "USB-C 外置存储极速直读"
             emptySubtitleLabel.text = "支持 USB-C UHS-II 读卡器（实测 150–260 MB/s，双卡自由切换）或 S5M2 PC(Storage) 挂载卷。\n点击下方按钮选择 LUMIX / SD 卡卷或 DCIM 目录即可秒传，绝不修改原卡文件。"
-            emptyCTAButton.applyTitle("选择 SD 卡 / LUMIX 目录", systemImage: "folder.fill")
+            LiquidGlass.configure(
+                emptyCTAButton,
+                title: "选择 SD 卡 / LUMIX 目录",
+                systemImage: "folder.fill",
+                role: .prominent,
+                tint: .systemBlue
+            )
         }
     }
 
     private func refreshTransferBar() {
+        let hasSelection = !selectedIDs.isEmpty
+        clearSelectionButton.isEnabled = hasSelection
+        clearSelectionButton.alpha = hasSelection ? 1.0 : 0.4
+
         if isTransferring {
-            transferBar.isHidden = false
+            setTransferBarVisible(true)
             return
         }
         let selectedItems = filteredItems.filter { selectedIDs.contains($0.id) }
         if selectedItems.isEmpty {
-            transferBar.isHidden = true
+            setTransferBarVisible(false)
         } else {
             let bytes = selectedItems.reduce(Int64(0)) { $0 + $1.totalBytes(for: importPreference) }
             transferBar.updateSelection(count: selectedItems.count, totalBytes: bytes, preference: importPreference)
+            setTransferBarVisible(true)
+        }
+    }
+
+    private func setTransferBarVisible(_ visible: Bool) {
+        guard isTransferBarShown != visible else { return }
+        isTransferBarShown = visible
+        if visible, transferBar.isHidden {
             transferBar.isHidden = false
+            transferBar.alpha = 0
+            transferBar.transform = CGAffineTransform(translationX: 0, y: 24).scaledBy(x: 0.96, y: 0.96)
+        }
+        view.setNeedsLayout()
+        UIView.animate(
+            withDuration: 0.38,
+            delay: 0,
+            usingSpringWithDamping: 0.84,
+            initialSpringVelocity: 0.3,
+            options: [.allowUserInteraction, .beginFromCurrentState]
+        ) {
+            self.transferBar.alpha = visible ? 1 : 0
+            self.transferBar.transform = visible
+                ? .identity
+                : CGAffineTransform(translationX: 0, y: 24).scaledBy(x: 0.96, y: 0.96)
+            self.view.layoutIfNeeded()
+        } completion: { _ in
+            guard !self.isTransferBarShown else { return }
+            self.transferBar.isHidden = true
+            self.transferBar.transform = .identity
         }
     }
 
@@ -1152,14 +1223,15 @@ public final class MainGalleryViewController: UIViewController {
     }
 
     private func showToast(_ message: String) {
-        let toastGlass = LiquidGlassView(tone: .darkClear, cornerRadius: 18, isCapsule: true, interactive: false)
+        let toastGlass = GlassView(style: .regular, shape: .capsule)
+        toastGlass.isUserInteractionEnabled = false
         toastGlass.alpha = 0
         toastGlass.transform = CGAffineTransform(translationX: 0, y: -10).scaledBy(x: 0.94, y: 0.94)
 
         let label = UILabel()
         label.text = message
-        label.font = .systemFont(ofSize: 13, weight: .semibold)
-        label.textColor = .white
+        label.font = .systemFont(ofSize: 13.5, weight: .semibold)
+        label.textColor = .label
         label.numberOfLines = 2
         label.textAlignment = .center
         label.translatesAutoresizingMaskIntoConstraints = false
