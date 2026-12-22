@@ -58,7 +58,7 @@
 
 <br />
 
-> 📺 **完整版 60 秒 1080p 60fps 立体声宣传片**：[`docs/assets/lumixfast-promo.mp4`](docs/assets/lumixfast-promo.mp4)（含定制电子配乐与相机快门 / Liquid Glass 交互音效）
+> 📺 **完整版 60 秒 1080p 60fps 立体声宣传片**：[`docs/assets/lumixfast-promo.mp4`](docs/assets/lumixfast-promo.mp4)（含中文 AI 解说、120 BPM 现代电子 BGM 与快门 / Liquid Glass 交互音效）
 
 <details>
 <summary>🖼️ 点击展开高清宣传片封面与完整下载链接</summary>

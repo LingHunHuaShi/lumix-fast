@@ -58,7 +58,7 @@ Every `RAW + JPG` shot on modern full-frame Panasonic Lumix bodies (such as the 
 
 <br />
 
-> 📺 **Watch the full 60-second 1080p 60fps promo film (with stereo soundtrack & SFX)**: [`docs/assets/lumixfast-promo.mp4`](docs/assets/lumixfast-promo.mp4)
+> 📺 **Watch the full 60-second 1080p 60fps promo film (with AI voiceover, 120 BPM soundtrack & SFX)**: [`docs/assets/lumixfast-promo.mp4`](docs/assets/lumixfast-promo.mp4)
 
 <details>
 <summary>🖼️ Expand full HD video poster & direct link</summary>
