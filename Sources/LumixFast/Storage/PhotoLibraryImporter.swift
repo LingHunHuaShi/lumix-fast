@@ -81,6 +81,7 @@ private actor PhotosAlbumResolver {
 /// while preserving EXIF, capture date, and original filenames.
 public final class PhotoLibraryImporter: Sendable {
     public static let shared = PhotoLibraryImporter()
+    public static let didImportAssetNotification = Notification.Name("com.lumixfast.didImportAsset")
     private static let albumTargetDefaultsKey = "com.lumixfast.importAlbumTarget"
 
     private let albumResolver = PhotosAlbumResolver()
@@ -100,6 +101,29 @@ public final class PhotoLibraryImporter: Sendable {
             UserDefaults.standard.set(newValue.rawValue, forKey: Self.albumTargetDefaultsKey)
             DebugLogger.shared.info("Photos", "目标相册已切换为: \(newValue.displayTitle)")
         }
+    }
+
+    /// Requests `.readWrite` access for browsing and managing imported photos in the Library tab.
+    public func requestReadWriteAuthorization() async -> PHAuthorizationStatus {
+        let current = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        if current == .notDetermined {
+            return await PHPhotoLibrary.requestAuthorization(for: .readWrite)
+        }
+        return current
+    }
+
+    /// Case-insensitive lookup for an existing user album (e.g., `LumixFast` or `LUMIX Lab`).
+    public static func findAlbum(named albumName: String) -> PHAssetCollection? {
+        let fetchResult = PHAssetCollection.fetchAssetCollections(with: .album, subtype: .any, options: nil)
+        var match: PHAssetCollection?
+        fetchResult.enumerateObjects { collection, _, stop in
+            if let title = collection.localizedTitle,
+               title.caseInsensitiveCompare(albumName) == .orderedSame {
+                match = collection
+                stop.pointee = true
+            }
+        }
+        return match
     }
 
     /// Requests `.readWrite` access when a custom album is enabled (required by PhotoKit to find/create albums),
@@ -146,6 +170,10 @@ public final class PhotoLibraryImporter: Sendable {
         }
 
         let creationDate = files.item.captureDate
+        final class CreatedAssetBox: @unchecked Sendable {
+            var localIdentifier: String?
+        }
+        let createdBox = CreatedAssetBox()
 
         try await PHPhotoLibrary.shared().performChanges {
             let request = PHAssetCreationRequest.forAsset()
@@ -185,8 +213,18 @@ public final class PhotoLibraryImporter: Sendable {
                 request.addResource(with: .video, fileURL: videoURL, options: options)
             }
 
-            if let targetAlbum, let placeholder = request.placeholderForCreatedAsset {
-                PHAssetCollectionChangeRequest(for: targetAlbum)?.addAssets([placeholder] as NSFastEnumeration)
+            if let placeholder = request.placeholderForCreatedAsset {
+                createdBox.localIdentifier = placeholder.localIdentifier
+                if let targetAlbum {
+                    PHAssetCollectionChangeRequest(for: targetAlbum)?.addAssets([placeholder] as NSFastEnumeration)
+                }
+            }
+        }
+
+        if let assetID = createdBox.localIdentifier {
+            await ImportHistoryStore.shared.recordAssetIdentifier(assetID)
+            await MainActor.run {
+                NotificationCenter.default.post(name: Self.didImportAssetNotification, object: assetID)
             }
         }
 
