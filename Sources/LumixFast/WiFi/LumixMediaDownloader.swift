@@ -265,17 +265,19 @@ public final class LumixMediaDownloader: NSObject, @unchecked Sendable {
             : URLSessionTask.defaultPriority
         taskLock.withLock {
             if isPreview {
-                for id in activePreviewDataTasks.keys {
-                    if activePreviewDataTasks[id]?.key == key {
-                        activePreviewDataTasks[id]?.priority = max(activePreviewDataTasks[id]!.priority, priority)
-                        activePreviewDataTasks[id]?.task.priority = targetSessionPriority
+                for id in Array(activePreviewDataTasks.keys) {
+                    if var entry = activePreviewDataTasks[id], entry.key == key {
+                        entry.priority = max(entry.priority, priority)
+                        entry.task.priority = targetSessionPriority
+                        activePreviewDataTasks[id] = entry
                     }
                 }
             } else {
-                for id in activeThumbDataTasks.keys {
-                    if activeThumbDataTasks[id]?.key == key {
-                        activeThumbDataTasks[id]?.priority = max(activeThumbDataTasks[id]!.priority, priority)
-                        activeThumbDataTasks[id]?.task.priority = targetSessionPriority
+                for id in Array(activeThumbDataTasks.keys) {
+                    if var entry = activeThumbDataTasks[id], entry.key == key {
+                        entry.priority = max(entry.priority, priority)
+                        entry.task.priority = targetSessionPriority
+                        activeThumbDataTasks[id] = entry
                     }
                 }
             }
