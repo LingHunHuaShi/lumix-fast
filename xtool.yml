@@ -2,3 +2,4 @@ version: 1
 bundleID: com.lumixfast.app
 product: LumixFast
 infoPath: Resources/Info.plist
+iconPath: Resources/AppIcon.png
