@@ -1,0 +1,1342 @@
+import CoreGraphics
+import CryptoKit
+import Darwin
+import Foundation
+@preconcurrency import Network
+@preconcurrency import NetworkExtension
+@preconcurrency import Security
+import UIKit
+
+/// Unified LUMIX Lab `CameraPhotoSource` combining:
+/// 1. `CoreBluetooth` auto-pairing, credential decryption, 5GHz band toggle, and remote Wi-Fi AP activation (`1FE71B85`).
+/// 2. Dual-track Wi-Fi hotspot join: tries `NEHotspotConfigurationManager` first (paid cert = 1-tap system popup),
+///    and gracefully falls back under free sideload / LiveContainer to live `NWPathMonitor` + `:443` auto-detection
+///    paired with embedded step-by-step UI guidance.
+/// 3. HTTPS `:443` JSON REST catalog streaming, dual SD slot switching (S5M2/G9II/GH7/S1II), letterbox-trimmed
+///    thumbnails, full-screen previews, and 4 MiB `Range` chunked downloads integrated with `PriorityDemandController`.
+public final class LumixLabWiFiSource: CameraPhotoSource, @unchecked Sendable {
+    public let linkType: CameraLinkType = .wifi
+    public var optimalTransferConcurrency: Int { 1 }
+
+    public var onStateChange: (@Sendable (CameraConnectionState) -> Void)?
+    public var onItemsUpdated: (@Sendable ([CameraPhotoItem]) -> Void)?
+    public var onLoadingProgress: (@Sendable (CatalogLoadingProgress) -> Void)?
+    public var onWorkflowStateChange: (@Sendable (LumixLabWorkflowState) -> Void)?
+
+    public let bleManager: LumixLabBLEManager
+
+    private let httpsClient = LumixLabHTTPSClient()
+    private let demandController = PriorityDemandController()
+    private let thumbPool: PriorityPermitPool
+    private let previewPool: PriorityPermitPool
+    private let transferPool: PriorityPermitPool
+    private let thumbCoalescer = InFlightImageCoalescer()
+    private let previewCoalescer = InFlightImageCoalescer()
+    private let stateLock = NSLock()
+    private let clientUUID: UUID
+
+    private var _state: CameraConnectionState = .disconnected(reason: "请通过蓝牙配对或连接 Lumix 相机")
+    private var _workflowState: LumixLabWorkflowState = .unpaired
+    private var _latestDeviceStatus: CameraDeviceStatus?
+    private var _currentSlot: SDSlot = .sd1
+    private var _activeHost: String = LumixLabConstants.defaultHotspotHost
+    private var _activeCredentials: LumixLabWiFiCredentials?
+    private var _appliedHotspotSSID: String?
+    private var _cachedCatalogItems: [CameraPhotoItem] = []
+    private var _labItemsByID: [String: LumixLabGalleryItem] = [:]
+    private var _catalogStreamTask: Task<Void, Never>?
+    private var _hotspotMonitorTask: Task<Void, Never>?
+    private var _pathMonitor: NWPathMonitor?
+    private let pathMonitorQueue = DispatchQueue(label: "com.lumixfast.lab.wifi.path")
+    private var _pendingJoinContinuation: CheckedContinuation<Void, Error>?
+    private var _isConnectingWiFi = false
+    private var _isFinishingHotspotJoin = false
+    private var _legacyPreviewToken: UUID?
+    private var _fgObserver: (any NSObjectProtocol)?
+
+    public var cachedCatalogItems: [CameraPhotoItem] {
+        stateLock.withLock { _cachedCatalogItems }
+    }
+
+    public var currentWorkflowState: LumixLabWorkflowState {
+        stateLock.withLock { _workflowState }
+    }
+
+    public var currentState: CameraConnectionState {
+        get async {
+            stateLock.withLock { _state }
+        }
+    }
+
+    @MainActor
+    public init() {
+        let uuid = LumixLabStore.persistentClientUUID()
+        self.clientUUID = uuid
+        self.bleManager = LumixLabBLEManager(clientUUID: uuid)
+        self.thumbPool = PriorityPermitPool(value: 2, demandController: demandController)
+        self.previewPool = PriorityPermitPool(value: 1, demandController: demandController)
+        self.transferPool = PriorityPermitPool(value: 1, demandController: demandController)
+
+        wireBLECallbacks()
+        installForegroundObserver()
+
+        if let paired = bleManager.pairedCamera {
+            _workflowState = .waitingForPairedCamera(cameraName: paired.displayName)
+            _state = .disconnected(reason: "等待 \(paired.displayName) 蓝牙自动连接...")
+        } else {
+            _workflowState = .unpaired
+            _state = .disconnected(reason: "点击“扫描附近相机”完成首次蓝牙配对")
+        }
+    }
+
+    deinit {
+        if let _fgObserver { NotificationCenter.default.removeObserver(_fgObserver) }
+        _catalogStreamTask?.cancel()
+        _hotspotMonitorTask?.cancel()
+        _pathMonitor?.cancel()
+    }
+
+    // MARK: - BLE Lifecycle & UI Actions
+
+    @MainActor
+    public func startBLEIfNeeded() {
+        bleManager.startIfNeeded()
+    }
+
+    @MainActor
+    public func startScanning() {
+        bleManager.startManualScan()
+    }
+
+    @MainActor
+    public func stopScanning() {
+        bleManager.stopManualScan()
+    }
+
+    @MainActor
+    public func pairWithCamera(id: UUID) {
+        bleManager.pairWithDiscoveredCamera(id: id)
+    }
+
+    @MainActor
+    public func reconnectBLE() {
+        bleManager.reconnectPairedCamera()
+    }
+
+    @MainActor
+    public func unpairCamera() {
+        cancelWiFiSetupInternal(releaseAP: false)
+        httpsClient.reset()
+        bleManager.unpairCamera()
+        clearCatalogCache()
+        updateWorkflow(.unpaired)
+        updateState(.disconnected(reason: "已解除蓝牙绑定，请重新扫描配对"))
+    }
+
+    @MainActor
+    public func setWiFiFrequencyBand(_ band: LumixLabFrequencyBand) async throws {
+        try await bleManager.setWiFiFrequencyBand(band)
+    }
+
+    /// Triggered when the user taps "我已连上，立即检测" or returns to foreground from Settings / Control Center.
+    @MainActor
+    public func probeHotspotNow() {
+        guard case .awaitingHotspotJoin(let creds, _, _) = currentWorkflowState else { return }
+        Task { [weak self] in
+            guard let self else { return }
+            if let host = await self.detectCameraHost(
+                expectedFingerprint: creds.certificateFingerprint,
+                attempts: 2,
+                perAttemptTimeout: 1.5
+            ) {
+                await self.finishHotspotJoin(host: host, credentials: creds)
+            }
+        }
+    }
+
+    /// Cancels an in-progress BLE pairing/handshake or Wi-Fi AP activation / hotspot join wait.
+    @MainActor
+    public func cancelWiFiSetup() {
+        cancelWiFiSetupInternal(releaseAP: true)
+        if !bleManager.isReady {
+            bleManager.cancelActiveConnection()
+        }
+        if let telemetry = bleManager.telemetry, bleManager.isReady {
+            let hasOnce = bleManager.pairedCamera?.hasConnectedWiFiOnce ?? false
+            updateWorkflow(.bleReady(telemetry: telemetry, hasConnectedWiFiOnce: hasOnce))
+            updateState(.disconnected(reason: "蓝牙已连接（\(telemetry.displayName)），点击“连接”开启机内 Wi-Fi"))
+        } else if let paired = bleManager.pairedCamera {
+            updateWorkflow(.waitingForPairedCamera(cameraName: paired.displayName))
+            updateState(.disconnected(reason: "等待 \(paired.displayName) 蓝牙上线..."))
+        } else {
+            updateWorkflow(.unpaired)
+            updateState(.disconnected(reason: "请先配对一台支持 LUMIX Lab 的相机"))
+        }
+    }
+
+    // MARK: - CameraPhotoSource Connection Lifecycle
+
+    public func connect() async throws {
+        let alreadyConnected = stateLock.withLock { _state.isConnected }
+        if alreadyConnected { return }
+
+        let (bleReady, cameraName, pairedExists, hasOnce) = await MainActor.run {
+            (
+                bleManager.isReady,
+                bleManager.telemetry?.displayName ?? bleManager.pairedCamera?.displayName ?? "LUMIX 相机",
+                bleManager.pairedCamera != nil,
+                bleManager.pairedCamera?.hasConnectedWiFiOnce ?? false
+            )
+        }
+
+        guard bleReady else {
+            if pairedExists {
+                await MainActor.run { bleManager.reconnectPairedCamera() }
+                throw CameraSourceError.protocolError("相机蓝牙尚未连上，请确认相机已开机且官方 LUMIX Lab 未在后台占用蓝牙")
+            } else {
+                await MainActor.run { bleManager.startManualScan() }
+                throw CameraSourceError.protocolError("请先在下方扫描并配对一台支持 LUMIX Lab 的相机")
+            }
+        }
+
+        stateLock.withLock { _isConnectingWiFi = true }
+        defer { stateLock.withLock { _isConnectingWiFi = false } }
+
+        do {
+            // 1. Read Wi-Fi credentials & TLS certificate fingerprint over BLE
+            updateWorkflow(.readingCredentials(cameraName: cameraName))
+            updateState(.connecting(detail: "蓝牙读取 \(cameraName) Wi-Fi 凭据..."))
+            let creds = try await bleManager.readWiFiCredentials()
+            stateLock.withLock { _activeCredentials = creds }
+
+            // 2. Ask camera to enable its internal Wi-Fi AP via ACTION_MODE=0x01
+            updateWorkflow(.startingCameraAP(cameraName: cameraName, ssid: creds.ssid))
+            updateState(.connecting(detail: "蓝牙正在开启相机 Wi-Fi 热点..."))
+            try await bleManager.enableCameraWiFiAP(timeoutSeconds: 12)
+
+            // 3. Try system auto-join via NEHotspotConfigurationManager first (paid cert = 1-tap popup)
+            updateWorkflow(.joiningHotspotAuto(ssid: creds.ssid))
+            updateState(.connecting(detail: "正在请求加入相机热点 \(creds.ssid)..."))
+
+            let autoJoined = await trySystemAutoJoinHotspot(credentials: creds)
+            if autoJoined {
+                if let host = await detectCameraHost(
+                    expectedFingerprint: creds.certificateFingerprint,
+                    attempts: 10,
+                    perAttemptTimeout: 1.5
+                ) {
+                    try await authenticateAndComplete(host: host, credentials: creds)
+                    return
+                }
+            }
+
+            // 4. Dual-track fallback (free sideload / LiveContainer without HotspotConfiguration entitlement):
+            //    Wait while live-probing 192.168.54.1:443 so iOS Auto-Join (outdoors) or Control Center switch (indoors)
+            //    immediately authenticates and opens the gallery!
+            let isFirstTime = !hasOnce
+            let notice = isFirstTime
+                ? "检测到免费签名/LiveContainer 环境：首次请在系统 Wi-Fi 粘贴密码连接，之后 iOS 会记住密码"
+                : "蓝牙已开启相机热点：户外请原地等待 3–6 秒自动连入；室内请下拉控制中心点选 \(creds.ssid)"
+            updateWorkflow(.awaitingHotspotJoin(credentials: creds, isFirstTime: isFirstTime, autoJoinNotice: notice))
+            updateState(.awaitingCameraApproval(prompt: "相机热点 \(creds.ssid) 已开启，等待手机连入..."))
+
+            try await waitForManualOrAutoHotspotJoin(credentials: creds)
+        } catch is CancellationError {
+            await MainActor.run { bleManager.releaseCameraWiFiAP() }
+            throw CameraSourceError.cancelled
+        } catch {
+            await MainActor.run { bleManager.releaseCameraWiFiAP() }
+            let hint = recoveryHint(for: error)
+            updateWorkflow(.failed(message: error.localizedDescription, recoveryHint: hint, canRetryWiFi: true))
+            updateState(.error(error.localizedDescription))
+            throw error
+        }
+    }
+
+    public func disconnect() async {
+        cancelCatalogStream()
+        thumbCoalescer.cancelAll(below: .activeTransfer)
+        previewCoalescer.cancelAll(below: .activeTransfer)
+        setPreviewPriorityActive(false)
+        stopHotspotMonitoring()
+
+        let wasConnected = stateLock.withLock { _state.isConnected }
+        let appliedSSID = stateLock.withLock { () -> String? in
+            let s = _appliedHotspotSSID
+            _appliedHotspotSSID = nil
+            return s
+        }
+
+        if wasConnected {
+            do {
+                try await httpsClient.sendCommand("wifioff")
+                DebugLogger.shared.info("LabWiFi", "已向相机发送 wifioff 关闭机内 Wi-Fi 热点")
+            } catch {
+                DebugLogger.shared.warn("LabWiFi", "发送 wifioff 失败（可能已断开）: \(error.localizedDescription)")
+            }
+        } else {
+            await MainActor.run { bleManager.releaseCameraWiFiAP() }
+        }
+
+        httpsClient.reset()
+        if let appliedSSID {
+            NEHotspotConfigurationManager.shared.removeConfiguration(forSSID: appliedSSID)
+        }
+
+        clearCatalogCache()
+        onLoadingProgress?(.idle)
+
+        await MainActor.run {
+            if let telemetry = bleManager.telemetry, bleManager.isReady {
+                let hasOnce = bleManager.pairedCamera?.hasConnectedWiFiOnce ?? false
+                updateWorkflow(.bleReady(telemetry: telemetry, hasConnectedWiFiOnce: hasOnce))
+                updateState(.disconnected(reason: "已关闭相机 Wi-Fi（蓝牙仍保持在线，可一键重连）"))
+            } else if let paired = bleManager.pairedCamera {
+                updateWorkflow(.waitingForPairedCamera(cameraName: paired.displayName))
+                updateState(.disconnected(reason: "已断开 Wi-Fi，等待 \(paired.displayName) 蓝牙上线..."))
+            } else {
+                updateWorkflow(.unpaired)
+                updateState(.disconnected(reason: "已断开连接"))
+            }
+        }
+    }
+
+    // MARK: - Catalog & Dual SD Slot Switching
+
+    public func refreshPhotoList() async throws -> [CameraPhotoItem] {
+        guard httpsClient.isAuthenticated else {
+            throw CameraSourceError.notConnected
+        }
+
+        cancelCatalogStream()
+        onLoadingProgress?(
+            CatalogLoadingProgress(isLoading: true, loadedCount: 0, totalCount: nil, message: "正在读取相机相册目录...")
+        )
+
+        let slot = stateLock.withLock { _currentSlot }
+        let slotName = (slot == .sd1) ? "SD1" : "SD2"
+        do {
+            try await httpsClient.setCurrentSD(slotName)
+            DebugLogger.shared.info("LabWiFi", "已确认当前存储卡槽: \(slotName)")
+        } catch {
+            DebugLogger.shared.warn("LabWiFi", "setCurrentSD(\(slotName)) 警告（单卡槽或已就绪时可忽略）: \(error.localizedDescription)")
+        }
+
+        let totalCount = try await httpsClient.fetchCount()
+        DebugLogger.shared.info("LabWiFi", "当前卡槽照片总数: \(totalCount)")
+
+        updateDeviceTotalCount(totalCount)
+
+        guard totalCount > 0 else {
+            stateLock.withLock {
+                _cachedCatalogItems = []
+                _labItemsByID = [:]
+            }
+            onItemsUpdated?([])
+            onLoadingProgress?(.idle)
+            return []
+        }
+
+        onLoadingProgress?(
+            CatalogLoadingProgress(isLoading: true, loadedCount: 0, totalCount: totalCount, message: "正在拉取最新照片...")
+        )
+
+        let firstPageSize = 20
+        let firstStart = max(0, totalCount - firstPageSize)
+        let firstLimit = totalCount - firstStart
+        let rawFirstPage = try await httpsClient.fetchGalleryInfo(startIndex: firstStart, limit: firstLimit)
+        let sortedFirst = Self.sortedNewestFirst(rawFirstPage)
+
+        var labMap: [String: LumixLabGalleryItem] = [:]
+        var photoItems: [CameraPhotoItem] = []
+        photoItems.reserveCapacity(sortedFirst.count)
+        for raw in sortedFirst {
+            let converted = raw.toCameraPhotoItem()
+            labMap[converted.id] = raw
+            photoItems.append(converted)
+        }
+
+        stateLock.withLock {
+            _cachedCatalogItems = photoItems
+            _labItemsByID = labMap
+        }
+        onItemsUpdated?(photoItems)
+
+        if firstStart > 0 {
+            onLoadingProgress?(
+                CatalogLoadingProgress(isLoading: true, loadedCount: photoItems.count, totalCount: totalCount, message: nil)
+            )
+            let seedItems = photoItems
+            let seedMap = labMap
+            let task = Task<Void, Never> { [weak self] in
+                await self?.streamRemainingPages(
+                    initialCursor: firstStart,
+                    totalCount: totalCount,
+                    seedItems: seedItems,
+                    seedMap: seedMap
+                )
+            }
+            stateLock.withLock { _catalogStreamTask = task }
+        } else {
+            onLoadingProgress?(.idle)
+        }
+
+        return photoItems
+    }
+
+    public func switchSDSlot(_ slot: SDSlot) async throws {
+        guard httpsClient.isAuthenticated else {
+            throw CameraSourceError.notConnected
+        }
+        cancelCatalogStream()
+        let slotName = (slot == .sd1) ? "SD1" : "SD2"
+        try await httpsClient.setCurrentSD(slotName)
+
+        let updatedStatus = stateLock.withLock { () -> CameraDeviceStatus? in
+            _currentSlot = slot
+            _cachedCatalogItems = []
+            _labItemsByID = [:]
+            guard let prev = _latestDeviceStatus else { return nil }
+            let next = CameraDeviceStatus(
+                linkType: prev.linkType,
+                modelName: prev.modelName,
+                friendlyName: prev.friendlyName,
+                firmwareVersion: prev.firmwareVersion,
+                batteryText: prev.batteryText,
+                currentSlot: slot,
+                sd1Inserted: prev.sd1Inserted,
+                sd2Inserted: prev.sd2Inserted,
+                totalContentCount: nil,
+                endpointDescription: prev.endpointDescription
+            )
+            _latestDeviceStatus = next
+            return next
+        }
+        if let updatedStatus {
+            updateState(.connected(updatedStatus))
+            updateWorkflow(.connected(updatedStatus))
+        }
+    }
+
+    // MARK: - Thumbnails, Previews & Original Downloads
+
+    public func loadThumbnailData(for item: CameraPhotoItem, highPriority: Bool) async throws -> Data {
+        let priority: CameraWorkPriority = highPriority ? .visibleThumbnail : .thumbnailPrefetch
+        let imageID = resolveImageID(for: item)
+        try await thumbPool.acquire(priority: priority, key: "lab-tn-\(item.id)")
+        defer { thumbPool.release() }
+        demandController.beginActivity(priority: priority)
+        defer { demandController.endActivity(priority: priority) }
+        // Category 1 = grid thumbnail; MUST pass burstID = nil for main gallery grid items!
+        return try await httpsClient.fetchThumbnail(imageID: imageID, category: 1, burstID: nil)
+    }
+
+    public func loadPreviewData(for item: CameraPhotoItem) async throws -> Data {
+        let imageID = resolveImageID(for: item)
+        try await previewPool.acquire(priority: .activePreview, key: "lab-pv-\(item.id)")
+        defer { previewPool.release() }
+        demandController.beginActivity(priority: .activePreview)
+        defer { demandController.endActivity(priority: .activePreview) }
+        do {
+            // Category 0 = high-resolution preview JPEG
+            return try await httpsClient.fetchThumbnail(imageID: imageID, category: 0, burstID: nil)
+        } catch {
+            // Fallback to standard thumbnail if camera lacks category 0 for this item
+            return try await httpsClient.fetchThumbnail(imageID: imageID, category: 1, burstID: nil)
+        }
+    }
+
+    public func loadThumbnailImage(for item: CameraPhotoItem, highPriority: Bool) async throws -> UIImage {
+        let priority: CameraWorkPriority = highPriority ? .visibleThumbnail : .thumbnailPrefetch
+        let coalescerKey = "lab-tn-\(item.id)"
+        return try await thumbCoalescer.load(
+            key: coalescerKey,
+            priority: priority,
+            onPromote: { [weak self] boosted in
+                self?.thumbPool.promote(key: coalescerKey, to: boosted)
+            }
+        ) { [weak self] in
+            guard let self else { throw CameraSourceError.cancelled }
+            let data = try await self.loadThumbnailData(for: item, highPriority: highPriority)
+            let img = await Task.detached(priority: highPriority ? .userInitiated : .utility) {
+                guard let decoded = ImageThumbnailCache.decodeImage(
+                    from: data,
+                    maxPixelSize: ThumbnailTier.listMaxPixelSize
+                ) else {
+                    return nil as UIImage?
+                }
+                return Self.trimLetterboxIfNeeded(decoded)
+            }.value
+            guard let img else { throw CameraSourceError.resourceUnavailable(item.primaryFilename) }
+            return img
+        }
+    }
+
+    public func loadPreviewImage(for item: CameraPhotoItem, priority: CameraWorkPriority) async throws -> UIImage {
+        let coalescerKey = "lab-pv-\(item.id)"
+        return try await previewCoalescer.load(
+            key: coalescerKey,
+            priority: priority,
+            onPromote: { [weak self] boosted in
+                self?.previewPool.promote(key: coalescerKey, to: boosted)
+            }
+        ) { [weak self] in
+            guard let self else { throw CameraSourceError.cancelled }
+            let data = try await self.loadPreviewData(for: item)
+            let img = await Task.detached(priority: priority >= .activePreview ? .userInitiated : .utility) {
+                ImageThumbnailCache.decodeImage(
+                    from: data,
+                    maxPixelSize: ThumbnailTier.previewMaxPixelSize,
+                    bakeOrientation: false
+                )
+            }.value
+            guard let img else { throw CameraSourceError.resourceUnavailable(item.primaryFilename) }
+            return img
+        }
+    }
+
+    public func setPreviewPriorityActive(_ active: Bool) {
+        let tokenToEnd: UUID? = stateLock.withLock {
+            if active {
+                if _legacyPreviewToken == nil {
+                    _legacyPreviewToken = demandController.beginDemand(.preview)
+                }
+                return nil
+            } else {
+                let t = _legacyPreviewToken
+                _legacyPreviewToken = nil
+                return t
+            }
+        }
+        if let tokenToEnd {
+            demandController.endDemand(tokenToEnd)
+        }
+    }
+
+    @discardableResult
+    public func beginDemand(_ kind: CameraDemandKind) -> UUID {
+        let token = demandController.beginDemand(kind)
+        if kind == .transfer {
+            thumbCoalescer.cancelAll(below: .activeTransfer)
+            previewCoalescer.cancelAll(below: .activeTransfer)
+        } else if kind == .preview {
+            thumbCoalescer.cancelAll(below: .activePreview)
+        } else if kind == .scrolling {
+            thumbCoalescer.cancelAll(below: .visibleThumbnail)
+        }
+        return token
+    }
+
+    public func endDemand(_ token: UUID) {
+        demandController.endDemand(token)
+    }
+
+    public func downloadOriginalFiles(
+        for item: CameraPhotoItem,
+        preference: ImportFormatPreference,
+        onBytesProgress: (@Sendable (Int64) -> Void)?
+    ) async throws -> DownloadedPhotoFiles {
+        guard httpsClient.isAuthenticated else {
+            throw CameraSourceError.notConnected
+        }
+
+        let imageID = resolveImageID(for: item)
+        let rawMeta = stateLock.withLock { _labItemsByID[item.id] }
+        let kind = rawMeta?.mediaType ?? inferMediaType(from: item)
+
+        try await transferPool.acquire(priority: .activeTransfer, key: "lab-dl-\(item.id)")
+        defer { transferPool.release() }
+        demandController.beginActivity(priority: .activeTransfer)
+        defer { demandController.endActivity(priority: .activeTransfer) }
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("LumixFastLabDownloads", isDirectory: true)
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+
+        var jpgURL: URL?
+        var jpgName: String?
+        var rawURL: URL?
+        var rawName: String?
+        var videoURL: URL?
+        var videoName: String?
+
+        let wantJPG: Bool
+        let wantRAW: Bool
+        switch preference {
+        case .originalAll:
+            wantJPG = item.jpgResource != nil
+            wantRAW = item.rawResource != nil
+        case .jpgOnly:
+            wantJPG = item.jpgResource != nil
+            wantRAW = (item.jpgResource == nil) && (item.rawResource != nil)
+        case .rawOnly:
+            wantRAW = item.rawResource != nil
+            wantJPG = (item.rawResource == nil) && (item.jpgResource != nil)
+        }
+
+        do {
+            if wantJPG, let res = item.jpgResource {
+                let targetType: LumixLabMediaType = (kind == .heif || kind == .rawPlusHEIF) ? .heif : .jpeg
+                let dest = tempDir.appendingPathComponent(res.filename)
+                let expected = res.fileSize > 0 ? res.fileSize : nil
+                _ = try await httpsClient.downloadImageToFile(
+                    imageID: imageID,
+                    mediaType: targetType,
+                    imageSize: .original,
+                    burstID: nil,
+                    expectedSize: expected,
+                    destination: dest,
+                    onBytesProgress: onBytesProgress
+                )
+                jpgURL = dest
+                jpgName = res.filename
+            }
+
+            if wantRAW, let res = item.rawResource {
+                let dest = tempDir.appendingPathComponent(res.filename)
+                let expected = res.fileSize > 0 ? res.fileSize : nil
+                _ = try await httpsClient.downloadImageToFile(
+                    imageID: imageID,
+                    mediaType: .raw,
+                    imageSize: .original,
+                    burstID: nil,
+                    expectedSize: expected,
+                    destination: dest,
+                    onBytesProgress: onBytesProgress
+                )
+                rawURL = dest
+                rawName = res.filename
+            }
+
+            if jpgURL == nil && rawURL == nil, let res = item.videoResource {
+                let targetType: LumixLabMediaType = (kind == .mp4) ? .mp4 : .mov
+                let dest = tempDir.appendingPathComponent(res.filename)
+                let expected = res.fileSize > 0 ? res.fileSize : nil
+                _ = try await httpsClient.downloadImageToFile(
+                    imageID: imageID,
+                    mediaType: targetType,
+                    imageSize: .original,
+                    burstID: nil,
+                    expectedSize: expected,
+                    destination: dest,
+                    onBytesProgress: onBytesProgress
+                )
+                videoURL = dest
+                videoName = res.filename
+            }
+        } catch {
+            try? FileManager.default.removeItem(at: tempDir)
+            throw error
+        }
+
+        guard jpgURL != nil || rawURL != nil || videoURL != nil else {
+            try? FileManager.default.removeItem(at: tempDir)
+            throw CameraSourceError.resourceUnavailable(item.primaryFilename)
+        }
+
+        return DownloadedPhotoFiles(
+            item: item,
+            jpgFileURL: jpgURL,
+            jpgOriginalFilename: jpgName,
+            rawFileURL: rawURL,
+            rawOriginalFilename: rawName,
+            videoFileURL: videoURL,
+            videoOriginalFilename: videoName,
+            areTemporaryFiles: true
+        )
+    }
+
+    // MARK: - BLE Callback Wiring
+
+    @MainActor
+    private func wireBLECallbacks() {
+        bleManager.onStateChanged = { [weak self] bleState in
+            guard let self else { return }
+            let isConnectedWiFi = self.stateLock.withLock { self._state.isConnected || self._isConnectingWiFi }
+            // Do not stomp active Wi-Fi workflow UI when BLE merely refreshes telemetry or flickers.
+            if isConnectedWiFi {
+                if case .ready(let tel) = bleState {
+                    self.updateConnectedSlotFlags(from: tel)
+                }
+                return
+            }
+
+            switch bleState {
+            case .bluetoothUnavailable(let reason):
+                self.updateWorkflow(.bluetoothUnavailable(reason: reason))
+                self.updateState(.disconnected(reason: reason))
+            case .idle:
+                self.updateWorkflow(.unpaired)
+                self.updateState(.disconnected(reason: "点击“扫描附近相机”完成首次蓝牙配对"))
+            case .scanning:
+                self.updateWorkflow(.scanning(discovered: self.bleManager.discoveredCameras))
+                self.updateState(.discovering)
+            case .waitingForCamera(let name):
+                self.updateWorkflow(.waitingForPairedCamera(cameraName: name))
+                self.updateState(.disconnected(reason: "等待 \(name) 蓝牙自动上线..."))
+            case .connecting(let name, let isFirst):
+                self.updateWorkflow(.bleConnecting(cameraName: name, isFirstPairing: isFirst))
+                self.updateState(.connecting(detail: "正在连接 \(name) 蓝牙..."))
+            case .handshaking(let name, let isFirst):
+                self.updateWorkflow(.bleHandshaking(cameraName: name, isFirstPairing: isFirst))
+                if isFirst {
+                    self.updateState(.awaitingCameraApproval(prompt: "请在 \(name) 相机屏幕上点击“是”确认蓝牙配对"))
+                } else {
+                    self.updateState(.connecting(detail: "正在与 \(name) 蓝牙握手..."))
+                }
+            case .ready(let telemetry):
+                let hasOnce = self.bleManager.pairedCamera?.hasConnectedWiFiOnce ?? false
+                self.updateWorkflow(.bleReady(telemetry: telemetry, hasConnectedWiFiOnce: hasOnce))
+                self.updateState(.disconnected(reason: "蓝牙已就绪（\(telemetry.displayName)），点击“连接”自动开启机内 Wi-Fi"))
+            }
+        }
+
+        bleManager.onDiscoveredCamerasChanged = { [weak self] cameras in
+            guard let self else { return }
+            if case .scanning = self.bleManager.bleState {
+                self.updateWorkflow(.scanning(discovered: cameras))
+            }
+        }
+
+        bleManager.onTelemetryUpdated = { [weak self] telemetry in
+            guard let self else { return }
+            let isWiFiLive = self.stateLock.withLock { self._state.isConnected || self._isConnectingWiFi }
+            if isWiFiLive {
+                self.updateConnectedSlotFlags(from: telemetry)
+            } else if case .ready = self.bleManager.bleState {
+                let hasOnce = self.bleManager.pairedCamera?.hasConnectedWiFiOnce ?? false
+                self.updateWorkflow(.bleReady(telemetry: telemetry, hasConnectedWiFiOnce: hasOnce))
+            }
+        }
+    }
+
+    private func installForegroundObserver() {
+        _fgObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if case .awaitingHotspotJoin = self.currentWorkflowState {
+                    DebugLogger.shared.info("LabWiFi", "App 回到前台，立即检测相机热点是否已连通")
+                    self.probeHotspotNow()
+                }
+            }
+        }
+    }
+
+    // MARK: - Dual-Track Hotspot Joining & Gateway Probing
+
+    private func trySystemAutoJoinHotspot(credentials: LumixLabWiFiCredentials) async -> Bool {
+        let config = NEHotspotConfiguration(
+            ssid: credentials.ssid,
+            passphrase: credentials.password,
+            isWEP: false
+        )
+        config.joinOnce = true
+
+        do {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                NEHotspotConfigurationManager.shared.apply(config) { error in
+                    if let error {
+                        continuation.resume(throwing: error)
+                    } else {
+                        continuation.resume()
+                    }
+                }
+            }
+            stateLock.withLock { _appliedHotspotSSID = credentials.ssid }
+            DebugLogger.shared.info("Hotspot", "系统 NEHotspotConfiguration 自动加入热点成功: \(credentials.ssid)")
+            return true
+        } catch {
+            let nsErr = error as NSError
+            DebugLogger.shared.warn(
+                "Hotspot",
+                "系统自动加热点不可用，切换为自动监测+引导流程 (domain=\(nsErr.domain) code=\(nsErr.code): \(nsErr.localizedDescription))"
+            )
+            return false
+        }
+    }
+
+    private func waitForManualOrAutoHotspotJoin(credentials: LumixLabWiFiCredentials) async throws {
+        stopHotspotMonitoring()
+
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                stateLock.withLock {
+                    _pendingJoinContinuation = continuation
+                    _isFinishingHotspotJoin = false
+                }
+
+                // 1. Observe network path changes so switching Wi-Fi triggers an instant probe
+                let monitor = NWPathMonitor()
+                monitor.pathUpdateHandler = { [weak self] path in
+                    guard path.status == .satisfied, let self else { return }
+                    Task { [weak self] in
+                        guard let self else { return }
+                        if let host = await self.detectCameraHost(
+                            expectedFingerprint: credentials.certificateFingerprint,
+                            attempts: 1,
+                            perAttemptTimeout: 1.5
+                        ) {
+                            await self.finishHotspotJoin(host: host, credentials: credentials)
+                        }
+                    }
+                }
+                monitor.start(queue: pathMonitorQueue)
+                stateLock.withLock { _pathMonitor = monitor }
+
+                // 2. Periodic TLS-verified :443 probe (handles iOS Auto-Join outdoors & Control Center indoors,
+                //    while safely ignoring home routers / corporate gateways whose TLS certificate differs!)
+                let task = Task<Void, Never> { [weak self] in
+                    guard let self else { return }
+                    let deadline = Date().addingTimeInterval(180)
+                    while !Task.isCancelled && Date() < deadline {
+                        if let host = await self.detectCameraHost(
+                            expectedFingerprint: credentials.certificateFingerprint,
+                            attempts: 1,
+                            perAttemptTimeout: 1.5
+                        ) {
+                            await self.finishHotspotJoin(host: host, credentials: credentials)
+                            return
+                        }
+                        try? await Task.sleep(nanoseconds: 1_200_000_000)
+                    }
+                    if !Task.isCancelled {
+                        self.resolvePendingJoin(with: .failure(CameraSourceError.protocolError("等待手机连入相机热点超时（3 分钟），请重试")))
+                    }
+                }
+                stateLock.withLock { _hotspotMonitorTask = task }
+            }
+        } onCancel: {
+            self.stopHotspotMonitoring()
+            self.resolvePendingJoin(with: .failure(CancellationError()))
+        }
+    }
+
+    private func finishHotspotJoin(host: String, credentials: LumixLabWiFiCredentials) async {
+        // Atomic single-winner claim so concurrent NWPathMonitor / timer / foreground probes never race /auth.
+        let claimed = stateLock.withLock { () -> Bool in
+            guard _pendingJoinContinuation != nil, !_isFinishingHotspotJoin else { return false }
+            _isFinishingHotspotJoin = true
+            return true
+        }
+        guard claimed else { return }
+        defer { stateLock.withLock { _isFinishingHotspotJoin = false } }
+        stopHotspotMonitoring()
+
+        do {
+            try await authenticateAndComplete(host: host, credentials: credentials)
+            resolvePendingJoin(with: .success(()))
+        } catch {
+            resolvePendingJoin(with: .failure(error))
+        }
+    }
+
+    private func authenticateAndComplete(host: String, credentials: LumixLabWiFiCredentials) async throws {
+        updateWorkflow(.authenticatingHTTPS(host: host, ssid: credentials.ssid))
+        updateState(.connecting(detail: "已连入 \(credentials.ssid)，正在验证证书并鉴权..."))
+
+        try httpsClient.configure(host: host, pinnedFingerprint: credentials.certificateFingerprint)
+        let friendlyName = await MainActor.run { LumixLabConstants.clientFriendlyName }
+        _ = try await httpsClient.authenticate(
+            appInfo: LumixLabConstants.appInfoText,
+            uuid: clientUUID,
+            friendlyName: friendlyName
+        )
+
+        let telemetry = await MainActor.run { () -> LumixLabCameraTelemetry in
+            bleManager.markWiFiConnectedOnce(ssid: credentials.ssid)
+            return bleManager.telemetry ?? LumixLabCameraTelemetry(displayName: credentials.ssid)
+        }
+
+        let initialSlot: SDSlot = telemetry.sd1Inserted ? .sd1 : (telemetry.sd2Inserted ? .sd2 : .sd1)
+        let status = CameraDeviceStatus(
+            linkType: .wifi,
+            modelName: telemetry.modelName ?? telemetry.displayName,
+            friendlyName: telemetry.displayName,
+            firmwareVersion: telemetry.firmwareVersion,
+            batteryText: nil,
+            currentSlot: initialSlot,
+            sd1Inserted: telemetry.sd1Inserted,
+            sd2Inserted: telemetry.sd2Inserted,
+            totalContentCount: nil,
+            endpointDescription: "\(host) (蓝牙+HTTPS)"
+        )
+
+        stateLock.withLock {
+            _activeHost = host
+            _currentSlot = initialSlot
+            _latestDeviceStatus = status
+        }
+
+        startConnectedLinkMonitor()
+        updateWorkflow(.connected(status))
+        updateState(.connected(status))
+        DebugLogger.shared.info("LabWiFi", "LUMIX Lab 蓝牙+Wi-Fi 全链路建连成功 (\(status.friendlyName) @ \(host))")
+    }
+
+    private func startConnectedLinkMonitor() {
+        stateLock.withLock {
+            _pathMonitor?.cancel()
+            _pathMonitor = nil
+        }
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self] path in
+            guard path.status != .satisfied, let self else { return }
+            let connected = self.stateLock.withLock { self._state.isConnected }
+            guard connected else { return }
+            DebugLogger.shared.warn("LabWiFi", "系统网络路径已断开，相机 Wi-Fi 连接中断")
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.httpsClient.reset()
+                self.cancelCatalogStream()
+                if let telemetry = self.bleManager.telemetry, self.bleManager.isReady {
+                    let hasOnce = self.bleManager.pairedCamera?.hasConnectedWiFiOnce ?? false
+                    self.updateWorkflow(.bleReady(telemetry: telemetry, hasConnectedWiFiOnce: hasOnce))
+                }
+                self.updateState(.disconnected(reason: "相机 Wi-Fi 已断开，点击“连接”重新开启热点"))
+            }
+        }
+        monitor.start(queue: pathMonitorQueue)
+        stateLock.withLock { _pathMonitor = monitor }
+    }
+
+    private func cancelWiFiSetupInternal(releaseAP: Bool) {
+        stopHotspotMonitoring()
+        resolvePendingJoin(with: .failure(CancellationError()))
+        if releaseAP {
+            Task { @MainActor [weak self] in
+                self?.bleManager.releaseCameraWiFiAP()
+            }
+        }
+    }
+
+    private func stopHotspotMonitoring() {
+        let (task, monitor) = stateLock.withLock { () -> (Task<Void, Never>?, NWPathMonitor?) in
+            let t = _hotspotMonitorTask
+            _hotspotMonitorTask = nil
+            let m = _pathMonitor
+            _pathMonitor = nil
+            return (t, m)
+        }
+        task?.cancel()
+        monitor?.cancel()
+    }
+
+    private func resolvePendingJoin(with result: Result<Void, Error>) {
+        let cont = stateLock.withLock { () -> CheckedContinuation<Void, Error>? in
+            let c = _pendingJoinContinuation
+            _pendingJoinContinuation = nil
+            return c
+        }
+        guard let cont else { return }
+        switch result {
+        case .success:
+            cont.resume()
+        case .failure(let error):
+            cont.resume(throwing: error)
+        }
+    }
+
+    // MARK: - Background Catalog Streaming
+
+    private func streamRemainingPages(
+        initialCursor: Int,
+        totalCount: Int,
+        seedItems: [CameraPhotoItem],
+        seedMap: [String: LumixLabGalleryItem]
+    ) async {
+        var cursor = initialCursor
+        var items = seedItems
+        var map = seedMap
+        let pageSize = 24
+
+        while cursor > 0 && !Task.isCancelled {
+            do {
+                try await demandController.waitUntilCatalogBackgroundReady(quietMillis: 220)
+                let start = max(0, cursor - pageSize)
+                let limit = cursor - start
+                guard limit > 0 else { break }
+
+                let page = try await httpsClient.fetchGalleryInfo(startIndex: start, limit: limit)
+                try Task.checkCancellation()
+                cursor = start
+
+                let sorted = Self.sortedNewestFirst(page)
+                var added = false
+                for raw in sorted {
+                    let converted = raw.toCameraPhotoItem()
+                    if map[converted.id] == nil {
+                        map[converted.id] = raw
+                        items.append(converted)
+                        added = true
+                    }
+                }
+                if added {
+                    let snapshot = items
+                    let mapSnapshot = map
+                    stateLock.withLock {
+                        _cachedCatalogItems = snapshot
+                        _labItemsByID = mapSnapshot
+                    }
+                    onItemsUpdated?(snapshot)
+                    onLoadingProgress?(
+                        CatalogLoadingProgress(isLoading: cursor > 0, loadedCount: snapshot.count, totalCount: totalCount, message: nil)
+                    )
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                DebugLogger.shared.warn("LabWiFi", "后台分页加载中断: \(error.localizedDescription)")
+                break
+            }
+        }
+        onLoadingProgress?(.idle)
+    }
+
+    private func cancelCatalogStream() {
+        let task = stateLock.withLock { () -> Task<Void, Never>? in
+            let t = _catalogStreamTask
+            _catalogStreamTask = nil
+            return t
+        }
+        task?.cancel()
+    }
+
+    private func clearCatalogCache() {
+        stateLock.withLock {
+            _cachedCatalogItems = []
+            _labItemsByID = [:]
+            _latestDeviceStatus = nil
+        }
+    }
+
+    // MARK: - TLS-Verified Camera HTTPS (:443) Probing
+
+    private final class OnceFlag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var done = false
+        func trySet() -> Bool {
+            lock.withLock {
+                if done { return false }
+                done = true
+                return true
+            }
+        }
+    }
+
+    private func detectCameraHost(
+        expectedFingerprint: Data,
+        attempts: Int,
+        perAttemptTimeout: TimeInterval
+    ) async -> String? {
+        var candidates = [LumixLabConstants.defaultHotspotHost]
+        for host in Self.en0GatewayCandidates() where !candidates.contains(host) {
+            candidates.append(host)
+        }
+        for attempt in 0..<attempts {
+            if Task.isCancelled { return nil }
+            for candidate in candidates {
+                if Task.isCancelled { return nil }
+                if await Self.canReachCameraHTTPS(
+                    host: candidate,
+                    expectedFingerprint: expectedFingerprint,
+                    timeout: perAttemptTimeout
+                ) {
+                    return candidate
+                }
+            }
+            if attempt + 1 < attempts {
+                try? await Task.sleep(nanoseconds: 500_000_000)
+            }
+        }
+        return nil
+    }
+
+    /// Probes TCP + TLS on `:443` and verifies that the peer's leaf certificate SHA-256 matches
+    /// the fingerprint read from the camera over BLE (`CER_FINGER_PRINT`).
+    /// This guarantees that home routers or VPN gateways listening on `:443` (e.g. `192.168.1.1`)
+    /// are silently ignored while waiting for the user to join the camera hotspot.
+    private static func canReachCameraHTTPS(
+        host: String,
+        expectedFingerprint: Data,
+        timeout: TimeInterval
+    ) async -> Bool {
+        guard expectedFingerprint.count == 32,
+              let port = NWEndpoint.Port(rawValue: 443) else {
+            return false
+        }
+
+        let queue = DispatchQueue(label: "com.lumixfast.lab.probe")
+        let tlsOptions = NWProtocolTLS.Options()
+        sec_protocol_options_set_verify_block(
+            tlsOptions.securityProtocolOptions,
+            { _, secTrust, completion in
+                let trust = sec_trust_copy_ref(secTrust).takeRetainedValue()
+                guard let chain = SecTrustCopyCertificateChain(trust) as? [SecCertificate],
+                      let leaf = chain.first else {
+                    completion(false)
+                    return
+                }
+                let der = SecCertificateCopyData(leaf) as Data
+                let digest = Data(SHA256.hash(data: der))
+                completion(digest == expectedFingerprint)
+            },
+            queue
+        )
+
+        let params = NWParameters(tls: tlsOptions, tcp: NWProtocolTCP.Options())
+        params.prohibitedInterfaceTypes = [.cellular]
+        let connection = NWConnection(host: NWEndpoint.Host(host), port: port, using: params)
+        let once = OnceFlag()
+
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                connection.stateUpdateHandler = { state in
+                    switch state {
+                    case .ready:
+                        if once.trySet() {
+                            connection.cancel()
+                            continuation.resume(returning: true)
+                        }
+                    case .failed, .cancelled:
+                        if once.trySet() {
+                            connection.cancel()
+                            continuation.resume(returning: false)
+                        }
+                    default:
+                        break
+                    }
+                }
+                connection.start(queue: queue)
+                queue.asyncAfter(deadline: .now() + timeout) {
+                    if once.trySet() {
+                        connection.cancel()
+                        continuation.resume(returning: false)
+                    }
+                }
+            }
+        } onCancel: {
+            connection.cancel()
+        }
+    }
+
+    private static func en0GatewayCandidates() -> [String] {
+        var addresses: [String] = []
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return addresses }
+        defer { freeifaddrs(first) }
+
+        var ptr: UnsafeMutablePointer<ifaddrs>? = first
+        while let current = ptr {
+            let iface = current.pointee
+            let name = String(cString: iface.ifa_name)
+            if name == "en0", let addr = iface.ifa_addr, addr.pointee.sa_family == UInt8(AF_INET) {
+                var hostBuf = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                if getnameinfo(addr, socklen_t(addr.pointee.sa_len), &hostBuf, socklen_t(hostBuf.count), nil, 0, NI_NUMERICHOST) == 0 {
+                    let ip = String(cString: hostBuf)
+                    let parts = ip.split(separator: ".")
+                    if parts.count == 4 {
+                        let gw = "\(parts[0]).\(parts[1]).\(parts[2]).1"
+                        if !addresses.contains(gw) {
+                            addresses.append(gw)
+                        }
+                    }
+                }
+            }
+            ptr = iface.ifa_next
+        }
+        return addresses
+    }
+
+    // MARK: - Helpers
+
+    private func resolveImageID(for item: CameraPhotoItem) -> String {
+        if let raw = stateLock.withLock({ _labItemsByID[item.id]?.imageID }) {
+            return raw
+        }
+        if item.id.hasPrefix("lab:") {
+            return String(item.id.dropFirst(4))
+        }
+        return item.thumbnailResource?.itemIdentifier ?? item.id
+    }
+
+    private func inferMediaType(from item: CameraPhotoItem) -> LumixLabMediaType {
+        switch item.format {
+        case .raw: return .raw
+        case .jpg: return .jpeg
+        case .rawPlusJpg: return .rawPlusJPEG
+        case .video:
+            return item.primaryFilename.uppercased().hasSuffix(".MP4") ? .mp4 : .mov
+        }
+    }
+
+    private func updateDeviceTotalCount(_ total: Int) {
+        let updated = stateLock.withLock { () -> CameraDeviceStatus? in
+            guard let prev = _latestDeviceStatus else { return nil }
+            let next = CameraDeviceStatus(
+                linkType: prev.linkType,
+                modelName: prev.modelName,
+                friendlyName: prev.friendlyName,
+                firmwareVersion: prev.firmwareVersion,
+                batteryText: prev.batteryText,
+                currentSlot: prev.currentSlot,
+                sd1Inserted: prev.sd1Inserted,
+                sd2Inserted: prev.sd2Inserted,
+                totalContentCount: total,
+                endpointDescription: prev.endpointDescription
+            )
+            _latestDeviceStatus = next
+            return next
+        }
+        if let updated {
+            updateState(.connected(updated))
+        }
+    }
+
+    private func updateConnectedSlotFlags(from telemetry: LumixLabCameraTelemetry) {
+        let updated = stateLock.withLock { () -> CameraDeviceStatus? in
+            guard let prev = _latestDeviceStatus else { return nil }
+            let next = CameraDeviceStatus(
+                linkType: prev.linkType,
+                modelName: telemetry.modelName ?? prev.modelName,
+                friendlyName: telemetry.displayName,
+                firmwareVersion: telemetry.firmwareVersion ?? prev.firmwareVersion,
+                batteryText: prev.batteryText,
+                currentSlot: prev.currentSlot,
+                sd1Inserted: telemetry.sd1Inserted,
+                sd2Inserted: telemetry.sd2Inserted,
+                totalContentCount: prev.totalContentCount,
+                endpointDescription: prev.endpointDescription
+            )
+            _latestDeviceStatus = next
+            return next
+        }
+        if let updated, stateLock.withLock({ _state.isConnected }) {
+            updateState(.connected(updated))
+        }
+    }
+
+    private func updateState(_ next: CameraConnectionState) {
+        stateLock.withLock { _state = next }
+        onStateChange?(next)
+    }
+
+    private func updateWorkflow(_ next: LumixLabWorkflowState) {
+        stateLock.withLock { _workflowState = next }
+        onWorkflowStateChange?(next)
+    }
+
+    private func recoveryHint(for error: Error) -> String {
+        if let bleErr = error as? LumixLabBLEError {
+            switch bleErr {
+            case .actionModeRejected, .apActivationTimedOut:
+                return "请确保相机处于拍摄待机界面（退出菜单、回放或录像状态）后重试。"
+            case .missingService:
+                return "如果这是 S5 / GH6 等旧代际机型，请点击下方切换到“手动直连”模式。"
+            default:
+                return "请确认相机已开机，且未在后台连接官方 LUMIX Lab。"
+            }
+        }
+        if let httpErr = error as? LumixLabHTTPError {
+            switch httpErr {
+            case .transport:
+                return "如开启了 VPN / 代理（包括 SideStore 的 LocalDevVPN），请先暂时关闭 VPN 后重试。"
+            case .certificateMismatch:
+                return "请点击“取消”并重新通过蓝牙拉起相机热点，以刷新最新 TLS 证书指纹。"
+            default:
+                return "请确认手机已连在相机热点上且未开启全局代理，然后重试。"
+            }
+        }
+        return "如开启了 VPN / 代理请先关闭；若相机正在菜单界面，请退出到拍摄画面后重试。"
+    }
+
+    private static func sortedNewestFirst(_ items: [LumixLabGalleryItem]) -> [LumixLabGalleryItem] {
+        items.reversed()
+    }
+
+    /// Trims baked 4:3 black letterbox bars that Panasonic `media/gallery/thumbnail` adds around 3:2 / 16:9 photos.
+    private static func trimLetterboxIfNeeded(_ image: UIImage) -> UIImage {
+        guard let cg = image.cgImage else { return image }
+        let width = cg.width
+        let height = cg.height
+        guard width >= 24, height >= 24 else { return image }
+
+        let bpp = 4
+        let bpr = width * bpp
+        var pixels = [UInt8](repeating: 0, count: height * bpr)
+        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        guard let cs = CGColorSpace(name: CGColorSpace.sRGB),
+              let ctx = CGContext(
+                  data: &pixels,
+                  width: width,
+                  height: height,
+                  bitsPerComponent: 8,
+                  bytesPerRow: bpr,
+                  space: cs,
+                  bitmapInfo: bitmapInfo
+              ) else {
+            return image
+        }
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: width, height: height))
+
+        func isDarkRow(_ y: Int) -> Bool {
+            let start = y * bpr
+            var nonDark = 0
+            let limit = max(1, width / 50)
+            for x in 0..<width {
+                let off = start + x * bpp
+                if max(pixels[off], pixels[off + 1], pixels[off + 2]) > 24 {
+                    nonDark += 1
+                    if nonDark > limit { return false }
+                }
+            }
+            return true
+        }
+
+        func isDarkCol(_ x: Int) -> Bool {
+            var nonDark = 0
+            let limit = max(1, height / 50)
+            for y in 0..<height {
+                let off = y * bpr + x * bpp
+                if max(pixels[off], pixels[off + 1], pixels[off + 2]) > 24 {
+                    nonDark += 1
+                    if nonDark > limit { return false }
+                }
+            }
+            return true
+        }
+
+        let minBar = max(2, min(width, height) / 60)
+        let maxV = height * 25 / 100
+        var top = 0
+        while top < maxV && isDarkRow(top) { top += 1 }
+        var bottom = 0
+        while bottom < maxV && isDarkRow(height - 1 - bottom) { bottom += 1 }
+        let cropTop = (top >= minBar && bottom >= minBar && top < maxV && bottom < maxV && (height - top - bottom) >= height / 2) ? top : 0
+        let cropBottom = (cropTop > 0) ? bottom : 0
+
+        let maxH = width * 25 / 100
+        var left = 0
+        while left < maxH && isDarkCol(left) { left += 1 }
+        var right = 0
+        while right < maxH && isDarkCol(width - 1 - right) { right += 1 }
+        let cropLeft = (left >= minBar && right >= minBar && left < maxH && right < maxH && (width - left - right) >= width / 2) ? left : 0
+        let cropRight = (cropLeft > 0) ? right : 0
+
+        guard cropTop > 0 || cropBottom > 0 || cropLeft > 0 || cropRight > 0 else {
+            return image
+        }
+        let rect = CGRect(
+            x: cropLeft,
+            y: cropTop,
+            width: width - cropLeft - cropRight,
+            height: height - cropTop - cropBottom
+        )
+        guard let cropped = cg.cropping(to: rect) else { return image }
+        return UIImage(cgImage: cropped, scale: image.scale, orientation: image.imageOrientation)
+    }
+}
