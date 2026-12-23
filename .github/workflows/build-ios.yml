@@ -84,6 +84,9 @@ jobs:
 
           APP_PATH="build/Build/Products/Release-iphoneos/LumixFast.app"
           test -d "$APP_PATH"
+          test -f "$APP_PATH/Assets.car"
+          ls -la "$APP_PATH"/AppIcon*.png
+          /usr/libexec/PlistBuddy -c "Print :CFBundleIcons" "$APP_PATH/Info.plist"
           mkdir -p dist/Payload
           cp -R "$APP_PATH" dist/Payload/
           (cd dist && zip -r -9 "../${IPA_NAME}" Payload)
