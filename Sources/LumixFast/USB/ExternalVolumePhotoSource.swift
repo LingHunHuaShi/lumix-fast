@@ -32,6 +32,10 @@ public final class ExternalVolumePhotoSource: CameraPhotoSource, @unchecked Send
     private var _hasSecurityScope = false
     private var _items: [CameraPhotoItem] = []
 
+    public var cachedCatalogItems: [CameraPhotoItem] {
+        lock.withLock { _items }
+    }
+
     public var currentState: CameraConnectionState {
         get async {
             lock.withLock { _state }
