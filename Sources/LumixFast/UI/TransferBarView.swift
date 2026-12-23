@@ -1,12 +1,14 @@
 import UIKit
 
-/// Floating Liquid Glass bottom dock handling both selection actions (format preference + 1-tap import)
-/// and real-time high-speed transfer progress (MB/s + file count + cancel).
+/// Compact floating Liquid Glass bottom dock handling both selection actions (native iOS format
+/// popup menu + 1-tap import) and real-time high-speed transfer progress (MB/s + file count + cancel).
 @MainActor
 public final class TransferBarView: UIView {
     public var onImportTapped: (() -> Void)?
     public var onCancelTapped: (() -> Void)?
     public var onFormatPreferenceChanged: ((ImportFormatPreference) -> Void)?
+
+    private var currentPreference: ImportFormatPreference = .originalAll
 
     private let glassView = GlassView(style: .regular, shape: .rounded(24), interactive: false)
 
@@ -21,15 +23,27 @@ public final class TransferBarView: UIView {
 
     private let summaryLabel: UILabel = {
         let l = UILabel()
-        l.font = .systemFont(ofSize: 13, weight: .semibold)
+        l.font = .monospacedDigitSystemFont(ofSize: 13.5, weight: .semibold)
         l.textColor = .label
+        l.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        l.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         return l
     }()
 
-    private let formatControl: UISegmentedControl = {
-        let sc = UISegmentedControl(items: ImportFormatPreference.allCases.map(\.title))
-        sc.selectedSegmentIndex = 0
-        return sc
+    /// Native iOS Pop-Up button for selecting import format (`原片全部` / `仅 JPG` / `仅 RAW`).
+    private let formatPopupButton: UIButton = {
+        var cfg = UIButton.Configuration.tinted()
+        cfg.cornerStyle = .capsule
+        cfg.buttonSize = .mini
+        cfg.baseForegroundColor = .systemBlue
+        cfg.baseBackgroundColor = .systemBlue
+        cfg.indicator = .popup
+        let btn = UIButton(configuration: cfg)
+        btn.showsMenuAsPrimaryAction = true
+        btn.changesSelectionAsPrimaryAction = true
+        btn.setContentHuggingPriority(.required, for: .horizontal)
+        btn.setContentCompressionResistancePriority(.required, for: .horizontal)
+        return btn
     }()
 
     private let importButton: UIButton = {
@@ -103,6 +117,7 @@ public final class TransferBarView: UIView {
         translatesAutoresizingMaskIntoConstraints = false
         setupLayout()
         setupActions()
+        rebuildFormatMenu()
     }
 
     @available(*, unavailable)
@@ -113,10 +128,11 @@ public final class TransferBarView: UIView {
     private func setupLayout() {
         addSubview(glassView)
 
-        let topRow = UIStackView(arrangedSubviews: [summaryLabel])
+        let topRow = UIStackView(arrangedSubviews: [summaryLabel, formatPopupButton])
         topRow.axis = .horizontal
+        topRow.alignment = .center
+        topRow.spacing = 8
         idleStack.addArrangedSubview(topRow)
-        idleStack.addArrangedSubview(formatControl)
         idleStack.addArrangedSubview(importButton)
 
         let activeTop = UIStackView(arrangedSubviews: [progressTitleLabel, speedLabel])
@@ -141,22 +157,35 @@ public final class TransferBarView: UIView {
             glassView.trailingAnchor.constraint(equalTo: trailingAnchor),
             glassView.bottomAnchor.constraint(equalTo: bottomAnchor),
 
-            idleStack.topAnchor.constraint(equalTo: glassView.contentView.topAnchor, constant: 14),
+            idleStack.topAnchor.constraint(equalTo: glassView.contentView.topAnchor, constant: 12),
             idleStack.leadingAnchor.constraint(equalTo: glassView.contentView.leadingAnchor, constant: 16),
             idleStack.trailingAnchor.constraint(equalTo: glassView.contentView.trailingAnchor, constant: -16),
-            idleStack.bottomAnchor.constraint(equalTo: glassView.contentView.bottomAnchor, constant: -14),
+            idleStack.bottomAnchor.constraint(equalTo: glassView.contentView.bottomAnchor, constant: -12),
 
-            activeStack.topAnchor.constraint(equalTo: glassView.contentView.topAnchor, constant: 14),
+            activeStack.topAnchor.constraint(equalTo: glassView.contentView.topAnchor, constant: 12),
             activeStack.leadingAnchor.constraint(equalTo: glassView.contentView.leadingAnchor, constant: 16),
             activeStack.trailingAnchor.constraint(equalTo: glassView.contentView.trailingAnchor, constant: -16),
-            activeStack.bottomAnchor.constraint(equalTo: glassView.contentView.bottomAnchor, constant: -14)
+            activeStack.bottomAnchor.constraint(equalTo: glassView.contentView.bottomAnchor, constant: -12)
         ])
     }
 
     private func setupActions() {
         importButton.addTarget(self, action: #selector(didTapImport), for: .touchUpInside)
         cancelButton.addTarget(self, action: #selector(didTapCancel), for: .touchUpInside)
-        formatControl.addTarget(self, action: #selector(didChangeFormat), for: .valueChanged)
+    }
+
+    private func rebuildFormatMenu() {
+        let actions = ImportFormatPreference.allCases.map { pref in
+            UIAction(
+                title: pref.title,
+                state: (pref == currentPreference) ? .on : .off
+            ) { [weak self] _ in
+                guard let self else { return }
+                self.currentPreference = pref
+                self.onFormatPreferenceChanged?(pref)
+            }
+        }
+        formatPopupButton.menu = UIMenu(title: "导入格式", children: actions)
     }
 
     @objc private func didTapImport() {
@@ -167,16 +196,13 @@ public final class TransferBarView: UIView {
         onCancelTapped?()
     }
 
-    @objc private func didChangeFormat() {
-        if let pref = ImportFormatPreference(rawValue: formatControl.selectedSegmentIndex) {
-            onFormatPreferenceChanged?(pref)
-        }
-    }
-
     public func updateSelection(count: Int, totalBytes: Int64, preference: ImportFormatPreference) {
         idleStack.isHidden = false
         activeStack.isHidden = true
-        formatControl.selectedSegmentIndex = preference.rawValue
+        if currentPreference != preference {
+            currentPreference = preference
+            rebuildFormatMenu()
+        }
 
         let sizeText = ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file)
         summaryLabel.text = "已选 \(count) 张 · 预计 \(sizeText)"

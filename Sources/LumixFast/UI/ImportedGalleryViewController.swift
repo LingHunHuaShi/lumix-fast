@@ -1,8 +1,9 @@
 import Photos
 import UIKit
 
-/// LUMIX Lab-inspired Library page displaying photos already imported from the camera into the iPhone,
-/// grouped by shooting date, with top-right `RAW` / `RAW+JPG` badges, format filters, and full-screen EXIF preview.
+/// Native iOS Photos-style **相册** tab displaying imported camera photos grouped by shooting date,
+/// with top-right `RAW` / `RAW+JPG` badges, full-screen EXIF preview, and native Navigation Bar
+/// popup menus for source scope and format filtering (zero stacked top segmented bars).
 @MainActor
 public final class ImportedGalleryViewController: UIViewController {
     private struct DateSection: Hashable {
@@ -11,8 +12,8 @@ public final class ImportedGalleryViewController: UIViewController {
         let items: [ImportedPhotoItem]
     }
 
-    /// Optional callback invoked when the user taps "去相机页导入" from the empty state.
-    public var onRequestSwitchToCameraTab: (() -> Void)?
+    /// Invoked when the user taps "去传输页导入" from the empty state.
+    public var onRequestSwitchToTransferTab: (() -> Void)?
 
     // MARK: - State
 
@@ -37,77 +38,24 @@ public final class ImportedGalleryViewController: UIViewController {
     private let haptic = UISelectionFeedbackGenerator()
     private let notificationHaptic = UINotificationFeedbackGenerator()
 
-    // MARK: - Liquid Glass UI Hierarchy
-
-    private let backdropView = AmbientBackdropView()
-    private let topScrim = ScrollEdgeScrimView(edge: .top)
-    private let bottomScrim = ScrollEdgeScrimView(edge: .bottom)
-
-    private let floatingHeaderStack: UIStackView = {
-        let s = UIStackView()
-        s.axis = .vertical
-        s.spacing = 8
-        s.translatesAutoresizingMaskIntoConstraints = false
-        return s
-    }()
-
-    private let filterControl: UISegmentedControl = {
-        let sc = UISegmentedControl(items: ImportedPhotoFilter.allCases.map(\.title))
-        sc.selectedSegmentIndex = 0
-        sc.translatesAutoresizingMaskIntoConstraints = false
-        return sc
-    }()
-
-    private let summaryRow: UIStackView = {
-        let s = UIStackView()
-        s.axis = .horizontal
-        s.alignment = .center
-        s.spacing = 8
-        s.translatesAutoresizingMaskIntoConstraints = false
-        return s
-    }()
-
-    private let loadingSpinner: UIActivityIndicatorView = {
-        let ai = UIActivityIndicatorView(style: .medium)
-        ai.transform = CGAffineTransform(scaleX: 0.72, y: 0.72)
-        ai.hidesWhenStopped = true
-        ai.isHidden = true
-        return ai
-    }()
-
-    private let summaryLabel: UILabel = {
-        let l = UILabel()
-        l.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
-        l.textColor = .secondaryLabel
-        return l
-    }()
-
-    private let scopeBadgeLabel: UILabel = {
-        let l = UILabel()
-        l.font = .systemFont(ofSize: 11.5, weight: .semibold)
-        l.textColor = .systemBlue
-        l.setContentHuggingPriority(.required, for: .horizontal)
-        return l
-    }()
+    // MARK: - Native UI Hierarchy
 
     private var collectionView: UICollectionView!
     private var dataSource: UICollectionViewDiffableDataSource<String, String>!
     private let refreshControl = UIRefreshControl()
 
-    // Empty / permission state card
+    // Clean native empty / permission state view
     private let emptyStateView: UIView = {
         let v = UIView()
+        v.isHidden = true
         v.translatesAutoresizingMaskIntoConstraints = false
         return v
     }()
 
-    private let emptyCardGlass = GlassView(style: .regular, shape: .rounded(28), interactive: false)
-
     private let emptyIconView: UIImageView = {
-        let cfg = UIImage.SymbolConfiguration(pointSize: 40, weight: .medium)
-        let iv = UIImageView(image: UIImage(systemName: "photo.stack", withConfiguration: cfg))
-        iv.tintColor = .systemBlue
-        iv.translatesAutoresizingMaskIntoConstraints = false
+        let cfg = UIImage.SymbolConfiguration(pointSize: 42, weight: .regular)
+        let iv = UIImageView(image: UIImage(systemName: "photo.on.rectangle.angled", withConfiguration: cfg))
+        iv.tintColor = .secondaryLabel
         return iv
     }()
 
@@ -121,7 +69,7 @@ public final class ImportedGalleryViewController: UIViewController {
 
     private let emptySubtitleLabel: UILabel = {
         let l = UILabel()
-        l.font = .systemFont(ofSize: 13.5, weight: .regular)
+        l.font = .systemFont(ofSize: 14, weight: .regular)
         l.textColor = .secondaryLabel
         l.textAlignment = .center
         l.numberOfLines = 0
@@ -129,8 +77,8 @@ public final class ImportedGalleryViewController: UIViewController {
     }()
 
     private let emptyPrimaryButton: UIButton = {
-        let b = LiquidGlass.makeButton(title: "去相机页导入", systemImage: "camera.fill", role: .prominent, tint: .systemBlue)
-        b.heightAnchor.constraint(greaterThanOrEqualToConstant: 46).isActive = true
+        let b = LiquidGlass.makeButton(title: "去传输页导入", systemImage: "arrow.down.circle.fill", role: .prominent, tint: .systemBlue)
+        b.heightAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
         return b
     }()
 
@@ -145,7 +93,7 @@ public final class ImportedGalleryViewController: UIViewController {
 
     private let selectionCountLabel: UILabel = {
         let l = UILabel()
-        l.font = .monospacedDigitSystemFont(ofSize: 13, weight: .semibold)
+        l.font = .monospacedDigitSystemFont(ofSize: 13.5, weight: .semibold)
         l.textColor = .label
         return l
     }()
@@ -195,13 +143,14 @@ public final class ImportedGalleryViewController: UIViewController {
 
     public override func viewDidLoad() {
         super.viewDidLoad()
-        title = activeScope.title
+        navigationItem.largeTitleDisplayMode = .always
         view.backgroundColor = .systemBackground
 
-        setupNavigationBar()
+        updateNavigationTitle()
         setupCollectionView()
         setupLayout()
         setupBindings()
+        rebuildNavigationMenus()
 
         importObserver = NotificationCenter.default.addObserver(
             forName: PhotoLibraryImporter.didImportAssetNotification,
@@ -235,8 +184,6 @@ public final class ImportedGalleryViewController: UIViewController {
         }
     }
 
-    /// Defers PhotoKit reloads when the Imported tab is off-screen so batch transfers on the Camera tab
-    /// never trigger expensive background `PHAssetResource` scans, and debounces rapid updates when visible.
     private func scheduleExternalLibraryReload() {
         guard isViewLoaded, view.window != nil else {
             needsReloadOnAppear = true
@@ -253,33 +200,27 @@ public final class ImportedGalleryViewController: UIViewController {
 
     public override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
-        let topInset = max(0, floatingHeaderStack.frame.maxY - view.safeAreaInsets.top + 10)
-        let bottomInset: CGFloat = isActionBarShown ? 82 : 16
-
-        let topChanged = abs(collectionView.contentInset.top - topInset) > 0.5
-        let bottomChanged = abs(collectionView.contentInset.bottom - bottomInset) > 0.5
-        if topChanged || bottomChanged {
-            let wasAtTop = collectionView.contentOffset.y <= -collectionView.adjustedContentInset.top + 2
-            collectionView.contentInset.top = topInset
+        let bottomInset: CGFloat = isActionBarShown ? 84 : 16
+        if abs(collectionView.contentInset.bottom - bottomInset) > 0.5 {
             collectionView.contentInset.bottom = bottomInset
-            collectionView.verticalScrollIndicatorInsets.top = topInset
             collectionView.verticalScrollIndicatorInsets.bottom = bottomInset
-            if topChanged && wasAtTop {
-                collectionView.contentOffset.y = -collectionView.adjustedContentInset.top
-            }
         }
     }
 
-    // MARK: - Setup
+    // MARK: - Setup & Native Navigation Menus
 
-    private func setupNavigationBar() {
-        LiquidGlass.configureNavigationBar(navigationController?.navigationBar)
-        rebuildScopeMenu()
-        updateNavRightButtons()
+    private func updateNavigationTitle() {
+        switch activeScope {
+        case .allImported:
+            title = "相册"
+        default:
+            title = activeScope.title
+        }
     }
 
-    private func rebuildScopeMenu() {
-        let actions = ImportedPhotoScope.allCases.map { scope in
+    private func rebuildNavigationMenus() {
+        // Left bar item: Source Scope pull-down Popup Menu
+        let scopeActions = ImportedPhotoScope.allCases.map { scope in
             UIAction(
                 title: scope.title,
                 subtitle: scope.subtitle,
@@ -288,45 +229,63 @@ public final class ImportedGalleryViewController: UIViewController {
             ) { [weak self] _ in
                 guard let self, self.activeScope != scope else { return }
                 self.activeScope = scope
-                self.title = scope.title
+                self.updateNavigationTitle()
                 self.selectedIDs.removeAll()
                 self.isSelectionMode = false
-                self.rebuildScopeMenu()
-                self.updateNavRightButtons()
+                self.rebuildNavigationMenus()
                 self.refreshSelectionActionBar()
                 self.reloadLibrary()
             }
         }
-
-        let menu = UIMenu(title: "图库来源", children: actions)
         navigationItem.leftBarButtonItem = UIBarButtonItem(
             image: UIImage(systemName: "square.stack"),
-            menu: menu
+            menu: UIMenu(title: "图库来源", children: scopeActions)
         )
-        scopeBadgeLabel.text = activeScope.title
-    }
 
-    private func updateNavRightButtons() {
+        // Right bar items: Select/Done + Native Format Filter Popup Menu
         let selectBtn = UIBarButtonItem(
             title: isSelectionMode ? "完成" : "选择",
             style: isSelectionMode ? .done : .plain,
             target: self,
             action: #selector(didTapToggleSelectionMode)
         )
-        let refreshBtn = UIBarButtonItem(
-            image: UIImage(systemName: "arrow.clockwise"),
-            style: .plain,
-            target: self,
-            action: #selector(didTapRefresh)
+
+        let filterActions = ImportedPhotoFilter.allCases.map { filter in
+            UIAction(
+                title: filter.title,
+                state: (filter == activeFilter) ? .on : .off
+            ) { [weak self] _ in
+                guard let self, self.activeFilter != filter else { return }
+                self.activeFilter = filter
+                self.applyFilterAndReload()
+                self.rebuildNavigationMenus()
+            }
+        }
+        let filterSection = UIMenu(title: "格式筛选", options: .displayInline, children: filterActions)
+        let refreshSection = UIMenu(title: "", options: .displayInline, children: [
+            UIAction(title: "刷新相册", image: UIImage(systemName: "arrow.clockwise")) { [weak self] _ in
+                self?.reloadLibrary()
+            }
+        ])
+
+        let isFiltered = (activeFilter != .all)
+        let filterIcon = isFiltered
+            ? "line.3.horizontal.decrease.circle.fill"
+            : "line.3.horizontal.decrease.circle"
+        let filterBtn = UIBarButtonItem(
+            image: UIImage(systemName: filterIcon),
+            menu: UIMenu(children: [filterSection, refreshSection])
         )
-        navigationItem.rightBarButtonItems = [selectBtn, refreshBtn]
+        filterBtn.tintColor = isFiltered ? .systemBlue : nil
+
+        navigationItem.rightBarButtonItems = [selectBtn, filterBtn]
     }
 
     private func setupCollectionView() {
         let layout = UICollectionViewCompositionalLayout { _, env in
             let width = env.container.effectiveContentSize.width
             let columns: Int = width >= 410 ? 4 : 3
-            let spacing: CGFloat = 5
+            let spacing: CGFloat = 3
             let fraction = 1.0 / CGFloat(columns)
 
             let itemSize = NSCollectionLayoutSize(
@@ -344,11 +303,11 @@ public final class ImportedGalleryViewController: UIViewController {
 
             let section = NSCollectionLayoutSection(group: group)
             section.interGroupSpacing = spacing
-            section.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 8, bottom: 16, trailing: 8)
+            section.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 3, bottom: 16, trailing: 3)
 
             let headerSize = NSCollectionLayoutSize(
                 widthDimension: .fractionalWidth(1.0),
-                heightDimension: .absolute(30)
+                heightDimension: .absolute(32)
             )
             let header = NSCollectionLayoutBoundarySupplementaryItem(
                 layoutSize: headerSize,
@@ -371,7 +330,6 @@ public final class ImportedGalleryViewController: UIViewController {
         collectionView.delegate = self
         collectionView.alwaysBounceVertical = true
         collectionView.refreshControl = refreshControl
-        LiquidGlass.hideSystemTopEdgeEffect(of: collectionView)
         refreshControl.addTarget(self, action: #selector(didPullRefresh), for: .valueChanged)
 
         let longPress = UILongPressGestureRecognizer(target: self, action: #selector(handleLongPress(_:)))
@@ -410,29 +368,18 @@ public final class ImportedGalleryViewController: UIViewController {
                 return UICollectionReusableView()
             }
             let section = self.sections[indexPath.section]
-            header.configure(title: section.title, count: section.items.count)
+            let subtitleSuffix = (indexPath.section == 0 && self.activeFilter != .all)
+                ? " · 筛选:\(self.activeFilter.title)"
+                : ""
+            header.configure(title: section.title + subtitleSuffix, count: section.items.count)
             return header
         }
     }
 
     private func setupLayout() {
-        view.addSubview(backdropView)
         view.addSubview(collectionView)
         view.addSubview(emptyStateView)
-        view.addSubview(topScrim)
-        view.addSubview(bottomScrim)
-        view.addSubview(floatingHeaderStack)
         view.addSubview(selectionActionGlass)
-
-        let spacer = UIView()
-        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        summaryRow.addArrangedSubview(loadingSpinner)
-        summaryRow.addArrangedSubview(summaryLabel)
-        summaryRow.addArrangedSubview(spacer)
-        summaryRow.addArrangedSubview(scopeBadgeLabel)
-
-        floatingHeaderStack.addArrangedSubview(filterControl)
-        floatingHeaderStack.addArrangedSubview(summaryRow)
 
         let emptyStack = UIStackView(arrangedSubviews: [
             emptyIconView,
@@ -443,11 +390,10 @@ public final class ImportedGalleryViewController: UIViewController {
         ])
         emptyStack.axis = .vertical
         emptyStack.alignment = .center
-        emptyStack.spacing = 12
+        emptyStack.spacing = 10
         emptyStack.setCustomSpacing(20, after: emptySubtitleLabel)
         emptyStack.translatesAutoresizingMaskIntoConstraints = false
-        emptyCardGlass.contentView.addSubview(emptyStack)
-        emptyStateView.addSubview(emptyCardGlass)
+        emptyStateView.addSubview(emptyStack)
 
         let actionSpacer = UIView()
         actionSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
@@ -460,47 +406,21 @@ public final class ImportedGalleryViewController: UIViewController {
         selectionActionGlass.isHidden = true
 
         NSLayoutConstraint.activate([
-            backdropView.topAnchor.constraint(equalTo: view.topAnchor),
-            backdropView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            backdropView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            backdropView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
-
             collectionView.topAnchor.constraint(equalTo: view.topAnchor),
             collectionView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             collectionView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             collectionView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
 
-            topScrim.topAnchor.constraint(equalTo: view.topAnchor),
-            topScrim.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            topScrim.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            topScrim.bottomAnchor.constraint(equalTo: floatingHeaderStack.bottomAnchor, constant: 28),
+            emptyStateView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
+            emptyStateView.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 28),
+            emptyStateView.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -28),
+            emptyStateView.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor),
 
-            bottomScrim.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -32),
-            bottomScrim.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            bottomScrim.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            bottomScrim.bottomAnchor.constraint(equalTo: view.bottomAnchor),
-
-            floatingHeaderStack.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 4),
-            floatingHeaderStack.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 14),
-            floatingHeaderStack.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -14),
-            summaryRow.heightAnchor.constraint(equalToConstant: 24),
-
-            emptyStateView.topAnchor.constraint(equalTo: floatingHeaderStack.bottomAnchor, constant: 12),
-            emptyStateView.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 20),
-            emptyStateView.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -20),
-            emptyStateView.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -16),
-
-            emptyCardGlass.centerXAnchor.constraint(equalTo: emptyStateView.centerXAnchor),
-            emptyCardGlass.centerYAnchor.constraint(equalTo: emptyStateView.centerYAnchor, constant: -12),
-            emptyCardGlass.leadingAnchor.constraint(greaterThanOrEqualTo: emptyStateView.leadingAnchor),
-            emptyCardGlass.trailingAnchor.constraint(lessThanOrEqualTo: emptyStateView.trailingAnchor),
-            emptyCardGlass.widthAnchor.constraint(lessThanOrEqualToConstant: 360),
-
-            emptyStack.topAnchor.constraint(equalTo: emptyCardGlass.contentView.topAnchor, constant: 28),
-            emptyStack.leadingAnchor.constraint(equalTo: emptyCardGlass.contentView.leadingAnchor, constant: 24),
-            emptyStack.trailingAnchor.constraint(equalTo: emptyCardGlass.contentView.trailingAnchor, constant: -24),
-            emptyStack.bottomAnchor.constraint(equalTo: emptyCardGlass.contentView.bottomAnchor, constant: -26),
-            emptyPrimaryButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 210),
+            emptyStack.centerXAnchor.constraint(equalTo: emptyStateView.centerXAnchor),
+            emptyStack.centerYAnchor.constraint(equalTo: emptyStateView.centerYAnchor, constant: -16),
+            emptyStack.leadingAnchor.constraint(greaterThanOrEqualTo: emptyStateView.leadingAnchor),
+            emptyStack.trailingAnchor.constraint(lessThanOrEqualTo: emptyStateView.trailingAnchor),
+            emptyPrimaryButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 196),
 
             selectionActionGlass.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
             selectionActionGlass.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
@@ -514,7 +434,6 @@ public final class ImportedGalleryViewController: UIViewController {
     }
 
     private func setupBindings() {
-        filterControl.addTarget(self, action: #selector(didChangeFilter), for: .valueChanged)
         emptyPrimaryButton.addTarget(self, action: #selector(didTapEmptyPrimary), for: .touchUpInside)
         emptySecondaryButton.addTarget(self, action: #selector(didTapEmptySecondary), for: .touchUpInside)
         batchShareButton.addTarget(self, action: #selector(didTapBatchShare), for: .touchUpInside)
@@ -559,15 +478,11 @@ public final class ImportedGalleryViewController: UIViewController {
             return
         }
         loadTask?.cancel()
-        loadingSpinner.isHidden = false
-        loadingSpinner.startAnimating()
 
         let scope = activeScope
         loadTask = Task { [weak self] in
             let items = await ImportedPhotosRepository.loadItems(scope: scope)
             guard !Task.isCancelled, let self else { return }
-            self.loadingSpinner.stopAnimating()
-            self.loadingSpinner.isHidden = true
             self.refreshControl.endRefreshing()
             self.allItems = items
             self.itemsByID = Dictionary(uniqueKeysWithValues: items.map { ($0.id, $0) })
@@ -590,10 +505,6 @@ public final class ImportedGalleryViewController: UIViewController {
                 return item.format == .jpg
             }
         }
-
-        let rawCount = allItems.filter { $0.format == .raw }.count
-        let pairCount = allItems.filter { $0.format == .rawPlusJpg }.count
-        summaryLabel.text = "共 \(filteredItems.count) 张 · RAW \(rawCount) · RAW+J \(pairCount)"
 
         sections = groupByDate(filteredItems)
 
@@ -650,13 +561,13 @@ public final class ImportedGalleryViewController: UIViewController {
     }
 
     private func updateEmptyStateUI() {
-        let symCfg = UIImage.SymbolConfiguration(pointSize: 40, weight: .medium)
+        let symCfg = UIImage.SymbolConfiguration(pointSize: 42, weight: .regular)
 
         if authStatus == .notDetermined {
             emptyStateView.isHidden = false
             emptyIconView.image = UIImage(systemName: "photo.badge.checkmark", withConfiguration: symCfg)
             emptyTitleLabel.text = "访问手机相册"
-            emptySubtitleLabel.text = "允许访问系统相册后，即可像 LUMIX Lab 一样浏览已从相机导入的照片，并自动标记 RAW 与 RAW+JPG 原片。"
+            emptySubtitleLabel.text = "允许访问系统相册后，即可浏览已从相机导入的照片，并自动标记 RAW 与 RAW+JPG 原片。"
             LiquidGlass.configure(emptyPrimaryButton, title: "允许访问相册", systemImage: "checkmark.shield.fill", role: .prominent, tint: .systemBlue)
             emptySecondaryButton.isHidden = true
             return
@@ -681,14 +592,14 @@ public final class ImportedGalleryViewController: UIViewController {
         if !allItems.isEmpty && activeFilter != .all {
             emptyIconView.image = UIImage(systemName: "line.3.horizontal.decrease.circle", withConfiguration: symCfg)
             emptyTitleLabel.text = "当前筛选下没有「\(activeFilter.title)」照片"
-            emptySubtitleLabel.text = "当前「\(activeScope.title)」中共有 \(allItems.count) 张照片，点击下方按钮显示全部格式。"
+            emptySubtitleLabel.text = "当前「\(activeScope.title)」中共有 \(allItems.count) 张照片，点击下方恢复显示全部。"
             LiquidGlass.configure(emptyPrimaryButton, title: "显示全部照片", systemImage: "photo.stack", role: .prominent, tint: .systemBlue)
             emptySecondaryButton.isHidden = true
         } else {
-            emptyIconView.image = UIImage(systemName: "photo.stack", withConfiguration: symCfg)
+            emptyIconView.image = UIImage(systemName: "photo.on.rectangle.angled", withConfiguration: symCfg)
             emptyTitleLabel.text = "暂无已导入照片"
-            emptySubtitleLabel.text = "从「相机」页通过 Wi-Fi 或 USB-C 导入到手机的照片（含 LumixFast 与 LUMIX Lab 相册）都会自动汇总在这里，并在右上角标记 RAW / RAW+JPG。"
-            LiquidGlass.configure(emptyPrimaryButton, title: "去相机页导入", systemImage: "camera.fill", role: .prominent, tint: .systemBlue)
+            emptySubtitleLabel.text = "从「传输」页通过 Wi-Fi 或 USB-C 导入的照片（含 LumixFast 与 LUMIX Lab 相册）会自动汇总在这里。"
+            LiquidGlass.configure(emptyPrimaryButton, title: "去传输页导入", systemImage: "arrow.down.circle.fill", role: .prominent, tint: .systemBlue)
             emptySecondaryButton.isHidden = (activeScope == .systemAllPhotos)
         }
     }
@@ -728,7 +639,7 @@ public final class ImportedGalleryViewController: UIViewController {
         let width = max(view.bounds.width, 375)
         let columns: CGFloat = width >= 410 ? 4 : 3
         let scale = max(view.window?.screen.scale ?? 3.0, 2.0)
-        let side = ((width - 16 - (columns - 1) * 5) / columns) * scale
+        let side = ((width - 6 - (columns - 1) * 3) / columns) * scale
         return CGSize(width: side, height: side)
     }
 
@@ -749,25 +660,14 @@ public final class ImportedGalleryViewController: UIViewController {
 
     // MARK: - Actions
 
-    @objc private func didChangeFilter() {
-        if let next = ImportedPhotoFilter(rawValue: filterControl.selectedSegmentIndex) {
-            activeFilter = next
-            applyFilterAndReload()
-        }
-    }
-
     @objc private func didTapToggleSelectionMode() {
         isSelectionMode.toggle()
         if !isSelectionMode {
             selectedIDs.removeAll()
         }
-        updateNavRightButtons()
+        rebuildNavigationMenus()
         reconfigureVisibleCells()
         refreshSelectionActionBar()
-    }
-
-    @objc private func didTapRefresh() {
-        reloadLibrary()
     }
 
     @objc private func didPullRefresh() {
@@ -781,7 +681,7 @@ public final class ImportedGalleryViewController: UIViewController {
               let itemID = dataSource.itemIdentifier(for: indexPath) else { return }
         if !isSelectionMode {
             isSelectionMode = true
-            updateNavRightButtons()
+            rebuildNavigationMenus()
         }
         selectedIDs.insert(itemID)
         haptic.selectionChanged()
@@ -802,17 +702,17 @@ public final class ImportedGalleryViewController: UIViewController {
         }
         if !allItems.isEmpty && activeFilter != .all {
             activeFilter = .all
-            filterControl.selectedSegmentIndex = 0
             applyFilterAndReload()
+            rebuildNavigationMenus()
             return
         }
-        onRequestSwitchToCameraTab?()
+        onRequestSwitchToTransferTab?()
     }
 
     @objc private func didTapEmptySecondary() {
         activeScope = .systemAllPhotos
-        title = activeScope.title
-        rebuildScopeMenu()
+        updateNavigationTitle()
+        rebuildNavigationMenus()
         reloadLibrary()
     }
 
@@ -855,7 +755,7 @@ public final class ImportedGalleryViewController: UIViewController {
                 self.notificationHaptic.notificationOccurred(.success)
                 self.selectedIDs.subtract(deletedIDs)
                 self.isSelectionMode = false
-                self.updateNavRightButtons()
+                self.rebuildNavigationMenus()
                 self.reloadLibrary()
             } catch {
                 // Cancelled or failed
