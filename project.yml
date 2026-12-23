@@ -34,6 +34,10 @@ targets:
       - sdk: ImageIO.framework
       - sdk: UniformTypeIdentifiers.framework
       - sdk: CryptoKit.framework
+      - sdk: CoreBluetooth.framework
+      - sdk: NetworkExtension.framework
+      - sdk: Network.framework
+      - sdk: Security.framework
 schemes:
   LumixFast:
     build:

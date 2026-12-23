@@ -19,6 +19,8 @@
 		<key>NSAllowsLocalNetworking</key>
 		<true/>
 	</dict>
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>LumixFast 需要蓝牙权限以配对松下 Lumix 相机、自动读取 Wi-Fi 凭据并远程开启机内 5GHz 热点传输照片。</string>
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_http._tcp</string>
