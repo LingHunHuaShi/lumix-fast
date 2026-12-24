@@ -33,7 +33,7 @@ public final class USBPTPCameraSource: NSObject, CameraPhotoSource, @unchecked S
     private var directURLNilCount = 0
     private var loggedThumbCount = 0
 
-    private var _state: CameraConnectionState = .disconnected(reason: "插上 USB-C 读卡器或 PC(Storage) 模式的 Lumix 相机后点击扫描")
+    private var _state: CameraConnectionState = .disconnected(reason: L10n.tr("source.usb_ptp.initial_disconnected"))
     private var browser: ICDeviceBrowser?
     private var discoveredDevices: [ICCameraDevice] = []
     private var activeDevice: ICCameraDevice?
@@ -93,7 +93,7 @@ public final class USBPTPCameraSource: NSObject, CameraPhotoSource, @unchecked S
         }
 
         if finalAuth == .denied || finalAuth == .restricted {
-            let msg = "未获得外接相机/存储访问权限，请在 iOS 设置中允许权限，或切到“USB 选目录”直接读取 SD 卡"
+            let msg = L10n.tr("error.usb.permission_denied")
             updateState(.error(msg))
             throw CameraSourceError.protocolError(msg)
         }
@@ -116,7 +116,7 @@ public final class USBPTPCameraSource: NSObject, CameraPhotoSource, @unchecked S
                     return p
                 }
                 if let pending {
-                    let msg = "未自动发现 USB 相机/读卡器。请确认相机已设 PC(Storage)+关闭 USB 供电，或切到右侧“USB 选目录”直读"
+                    let msg = L10n.tr("error.usb.not_found")
                     self.updateState(.disconnected(reason: msg))
                     pending.resume(throwing: CameraSourceError.protocolError(msg))
                 }
@@ -157,7 +157,7 @@ public final class USBPTPCameraSource: NSObject, CameraPhotoSource, @unchecked S
         }
         br?.stop()
         onLoadingProgress?(.idle)
-        updateState(.disconnected(reason: "已断开 USB 自动连接"))
+        updateState(.disconnected(reason: L10n.tr("source.usb_ptp.disconnected")))
     }
 
     public func switchSDSlot(_ slot: SDSlot) async throws {
@@ -185,7 +185,7 @@ public final class USBPTPCameraSource: NSObject, CameraPhotoSource, @unchecked S
         }
 
         guard let target else {
-            throw CameraSourceError.unsupportedOperation("当前 USB 连接仅发现 1 个卷，如需切换另一张 SD 卡请在机身切换或使用读卡器")
+            throw CameraSourceError.unsupportedOperation(L10n.tr("error.usb.single_volume"))
         }
         DebugLogger.shared.info("USBAuto", "USB 自动切换卡槽 -> \(slot.rawValue) (\(target.name ?? "LUMIX"))")
         let rebuilt = rebuildPhotoItems()
@@ -649,7 +649,7 @@ public final class USBPTPCameraSource: NSObject, CameraPhotoSource, @unchecked S
                         return
                     }
                     guard let saved = savedNameOrPath, !saved.isEmpty else {
-                        continuation.resume(throwing: CameraSourceError.downloadFailed("USB 下载未返回文件名"))
+                        continuation.resume(throwing: CameraSourceError.downloadFailed(L10n.tr("error.usb.no_filename")))
                         return
                     }
                     // Defensive path resolution across iOS versions (filename vs full path)
@@ -662,7 +662,7 @@ public final class USBPTPCameraSource: NSObject, CameraPhotoSource, @unchecked S
                         continuation.resume(returning: resolvedURL)
                     } else {
                         continuation.resume(
-                            throwing: CameraSourceError.downloadFailed("USB 下载文件不存在: \(resolvedURL.lastPathComponent)")
+                            throwing: CameraSourceError.downloadFailed(L10n.tr("error.usb.file_missing", resolvedURL.lastPathComponent))
                         )
                     }
                 }
@@ -838,15 +838,15 @@ public final class USBPTPCameraSource: NSObject, CameraPhotoSource, @unchecked S
             let currentSlot: SDSlot? = (devCount > 1) ? ((slotIndex == 1) ? .sd2 : .sd1) : nil
             let status = CameraDeviceStatus(
                 linkType: .usbPTP,
-                modelName: dev.name ?? "USB 存储/相机",
-                friendlyName: dev.name ?? "USB 存储/相机",
+                modelName: dev.name ?? L10n.tr("common.usb_device_fallback"),
+                friendlyName: dev.name ?? L10n.tr("common.usb_device_fallback"),
                 firmwareVersion: nil,
                 batteryText: dev.batteryLevelAvailable ? "\(dev.batteryLevel)%" : nil,
                 currentSlot: currentSlot,
                 sd1Inserted: true,
                 sd2Inserted: devCount > 1,
                 totalContentCount: results.count,
-                endpointDescription: devCount > 1 ? "USB-C 双卡卷 (\(devCount))" : "USB-C ImageCapture"
+                endpointDescription: devCount > 1 ? L10n.tr("source.usb_ptp.dual_volume_desc", devCount) : "USB-C ImageCapture"
             )
             updateState(.connected(status))
         }
@@ -901,7 +901,7 @@ extension USBPTPCameraSource: ICDeviceBrowserDelegate, ICCameraDeviceDelegate {
         guard isNew else { return }
         camera.delegate = self
         if isPrimary {
-            updateState(.connecting(detail: "正在打开 USB 会话 (\(camera.name ?? "Camera"))..."))
+            updateState(.connecting(detail: L10n.tr("source.usb_ptp.opening_session", camera.name ?? "Camera")))
         }
         // NOTE: On iOS ImageCaptureCore, calling the completion-handler variant does NOT invoke
         // delegate `device(_:didOpenSessionWithError:)`, so we MUST handle completion directly here!
@@ -936,7 +936,7 @@ extension USBPTPCameraSource: ICDeviceBrowserDelegate, ICCameraDeviceDelegate {
         if isCurrent {
             for p in progresses { p.cancel() }
             DebugLogger.shared.warn("USBAuto", "USB 设备已拔出: \(device.name ?? "")")
-            updateState(.disconnected(reason: "USB 设备已断开"))
+            updateState(.disconnected(reason: L10n.tr("source.usb_ptp.device_disconnected")))
             onItemsUpdated?([])
         }
     }
@@ -964,7 +964,7 @@ extension USBPTPCameraSource: ICDeviceBrowserDelegate, ICCameraDeviceDelegate {
         let cam = device as? ICCameraDevice
         let battText: String? = cam.flatMap { $0.batteryLevelAvailable ? "\($0.batteryLevel)%" : nil }
         let currentSlot: SDSlot? = (devCount > 1) ? ((slotIndex == 1) ? .sd2 : .sd1) : nil
-        let displayName = activeName ?? device.name ?? "USB 存储/相机"
+        let displayName = activeName ?? device.name ?? L10n.tr("common.usb_device_fallback")
         let status = CameraDeviceStatus(
             linkType: .usbPTP,
             modelName: displayName,
@@ -975,7 +975,7 @@ extension USBPTPCameraSource: ICDeviceBrowserDelegate, ICCameraDeviceDelegate {
             sd1Inserted: true,
             sd2Inserted: devCount > 1,
             totalContentCount: nil,
-            endpointDescription: devCount > 1 ? "USB-C 双卡卷 (\(devCount))" : "USB-C ImageCapture"
+            endpointDescription: devCount > 1 ? L10n.tr("source.usb_ptp.dual_volume_desc", devCount) : "USB-C ImageCapture"
         )
         updateState(.connected(status))
 
@@ -993,7 +993,7 @@ extension USBPTPCameraSource: ICDeviceBrowserDelegate, ICCameraDeviceDelegate {
 
     nonisolated public func device(_ device: ICDevice, didCloseSessionWithError error: (any Error)?) {
         DebugLogger.shared.info("USBAuto", "USB 会话已关闭")
-        updateState(.disconnected(reason: "USB 会话已关闭"))
+        updateState(.disconnected(reason: L10n.tr("source.usb_ptp.session_closed")))
     }
 
     nonisolated public func cameraDevice(_ camera: ICCameraDevice, didAdd items: [ICCameraItem]) {
@@ -1032,7 +1032,7 @@ extension USBPTPCameraSource: ICDeviceBrowserDelegate, ICCameraDeviceDelegate {
                         isLoading: true,
                         loadedCount: fileCount,
                         totalCount: nil,
-                        message: "正在索引 USB 照片目录 (\(fileCount) 个文件)..."
+                        message: L10n.tr("source.usb_ptp.indexing_files", fileCount)
                     )
                 )
             }

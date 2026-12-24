@@ -239,15 +239,15 @@ public final class ImportedPhotoPreviewViewController: UIViewController {
     }()
 
     private let favoriteButton: UIButton = {
-        LiquidGlass.makeButton(title: "收藏", systemImage: "heart", role: .standard, tint: .white, compact: true)
+        LiquidGlass.makeButton(title: L10n.tr("common.favorite"), systemImage: "heart", role: .standard, tint: .white, compact: true)
     }()
 
     private let shareButton: UIButton = {
-        LiquidGlass.makeButton(title: "分享", systemImage: "square.and.arrow.up", role: .prominent, tint: .systemBlue, compact: true)
+        LiquidGlass.makeButton(title: L10n.tr("common.share"), systemImage: "square.and.arrow.up", role: .prominent, tint: .systemBlue, compact: true)
     }()
 
     private let deleteButton: UIButton = {
-        LiquidGlass.makeButton(title: "删除", systemImage: "trash", role: .standard, tint: .systemRed, compact: true)
+        LiquidGlass.makeButton(title: L10n.tr("common.delete"), systemImage: "trash", role: .standard, tint: .systemRed, compact: true)
     }()
 
     private static let dateFormatter: DateFormatter = {
@@ -419,7 +419,7 @@ public final class ImportedPhotoPreviewViewController: UIViewController {
 
         LiquidGlass.configure(
             favoriteButton,
-            title: item.isFavorite ? "已收藏" : "收藏",
+            title: item.isFavorite ? L10n.tr("common.favorited") : L10n.tr("common.favorite"),
             systemImage: item.isFavorite ? "heart.fill" : "heart",
             role: item.isFavorite ? .prominent : .standard,
             tint: item.isFavorite ? .systemPink : .white,
@@ -427,7 +427,7 @@ public final class ImportedPhotoPreviewViewController: UIViewController {
         )
 
         // Load EXIF asynchronously
-        exifLabel.text = item.format == .rawPlusJpg ? "RAW + JPEG 配对原片" : item.format.displayLabel
+        exifLabel.text = item.format == .rawPlusJpg ? L10n.tr("preview.raw_jpg_pair") : item.format.displayLabel
         exifTask?.cancel()
         let assetBox = SendablePHAsset(item.asset)
         let expectedID = item.id

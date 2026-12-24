@@ -14,18 +14,18 @@ public enum WiFiConnectionMode: String, Sendable, CaseIterable {
     public var displayTitle: String {
         switch self {
         case .bluetoothLab:
-            return "蓝牙自动开热点（LUMIX Lab · 推荐）"
+            return L10n.tr("wifi_mode.ble_lab.title")
         case .manualLegacy:
-            return "手动直连热点（旧版 / 老机型兼容）"
+            return L10n.tr("wifi_mode.manual.title")
         }
     }
 
     public var shortTitle: String {
         switch self {
         case .bluetoothLab:
-            return "蓝牙自动"
+            return L10n.tr("wifi_mode.ble_lab.short")
         case .manualLegacy:
-            return "手动直连"
+            return L10n.tr("wifi_mode.manual.short")
         }
     }
 }
@@ -338,13 +338,13 @@ public enum LumixLabCodecError: LocalizedError, Sendable {
     public var errorDescription: String? {
         switch self {
         case .invalidKeyLength:
-            return "相机蓝牙握手密钥长度异常（预期 4 字节）"
+            return L10n.tr("error.codec.invalid_key_len")
         case .invalidBlockLength:
-            return "蓝牙加密块长度不是 4 的倍数"
+            return L10n.tr("error.codec.invalid_block_len")
         case .invalidPayloadLength:
-            return "蓝牙解密载荷长度异常"
+            return L10n.tr("error.codec.invalid_payload_len")
         case .invalidHexFingerprint:
-            return "相机证书指纹格式异常（预期 64 位十六进制）"
+            return L10n.tr("error.codec.invalid_fingerprint")
         }
     }
 }

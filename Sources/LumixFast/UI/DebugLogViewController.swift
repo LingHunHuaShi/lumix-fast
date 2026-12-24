@@ -13,9 +13,9 @@ public final class DebugLogViewController: UIViewController {
 
         var title: String {
             switch self {
-            case .all: return "全部日志 (ALL)"
-            case .warnAndAbove: return "警告与错误 (WRN+)"
-            case .errorOnly: return "仅错误 (ERR)"
+            case .all: return L10n.tr("debug_log.filter.all")
+            case .warnAndAbove: return L10n.tr("debug_log.filter.warn")
+            case .errorOnly: return L10n.tr("debug_log.filter.error")
             }
         }
 
@@ -53,7 +53,7 @@ public final class DebugLogViewController: UIViewController {
 
     public override func viewDidLoad() {
         super.viewDidLoad()
-        title = "Debug 日志"
+        title = L10n.tr("debug_log.title")
         navigationItem.largeTitleDisplayMode = .never
         view.backgroundColor = .systemBackground
 
@@ -107,20 +107,20 @@ public final class DebugLogViewController: UIViewController {
             : "line.3.horizontal.decrease.circle"
         let filterBtn = UIBarButtonItem(
             image: UIImage(systemName: filterIcon),
-            menu: UIMenu(title: "日志级别筛选", children: filterActions)
+            menu: UIMenu(title: L10n.tr("debug_log.filter.menu_title"), children: filterActions)
         )
         filterBtn.tintColor = isFiltered ? .systemBlue : nil
 
-        let copyAction = UIAction(title: "复制当前日志", image: UIImage(systemName: "doc.on.doc")) { [weak self] _ in
+        let copyAction = UIAction(title: L10n.tr("debug_log.action.copy"), image: UIImage(systemName: "doc.on.doc")) { [weak self] _ in
             guard let self else { return }
             UIPasteboard.general.string = DebugLogger.shared.exportText(minLevel: self.activeFilter.minLevel)
-            self.showGlassToast("已复制日志到剪贴板")
+            self.showGlassToast(L10n.tr("debug_log.toast.copied"))
         }
-        let shareAction = UIAction(title: "导出 / 分享日志", image: UIImage(systemName: "square.and.arrow.up")) { [weak self] _ in
+        let shareAction = UIAction(title: L10n.tr("debug_log.action.share"), image: UIImage(systemName: "square.and.arrow.up")) { [weak self] _ in
             self?.shareCurrentLogs()
         }
         let autoScrollAction = UIAction(
-            title: "新日志自动滚到底部",
+            title: L10n.tr("debug_log.action.auto_scroll"),
             image: UIImage(systemName: "arrow.down.to.line"),
             state: autoScrollToBottom ? .on : .off
         ) { [weak self] _ in
@@ -129,13 +129,13 @@ public final class DebugLogViewController: UIViewController {
             self.rebuildNavigationMenus()
         }
         let clearAction = UIAction(
-            title: "清空所有日志",
+            title: L10n.tr("debug_log.action.clear"),
             image: UIImage(systemName: "trash"),
             attributes: .destructive
         ) { [weak self] _ in
             DebugLogger.shared.clear()
             self?.reloadLogs()
-            self?.showGlassToast("已清空 Debug 日志")
+            self?.showGlassToast(L10n.tr("debug_log.toast.cleared"))
         }
 
         let actionsMenu = UIMenu(children: [
@@ -165,7 +165,7 @@ public final class DebugLogViewController: UIViewController {
         let font = UIFont.monospacedSystemFont(ofSize: 11.5, weight: .regular)
         if filtered.isEmpty {
             textView.attributedText = NSAttributedString(
-                string: "暂无匹配的日志记录…",
+                string: L10n.tr("debug_log.empty"),
                 attributes: [.font: font, .foregroundColor: UIColor.secondaryLabel]
             )
             return
@@ -195,7 +195,7 @@ public final class DebugLogViewController: UIViewController {
 
     private func shareCurrentLogs() {
         let text = DebugLogger.shared.exportText(minLevel: activeFilter.minLevel)
-        let content = text.isEmpty ? "（当前无日志记录）" : text
+        let content = text.isEmpty ? L10n.tr("debug_log.share_empty") : text
         let sheet = UIActivityViewController(activityItems: [content], applicationActivities: nil)
         sheet.popoverPresentationController?.barButtonItem = navigationItem.rightBarButtonItems?.first
         present(sheet, animated: true)

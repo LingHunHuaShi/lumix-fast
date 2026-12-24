@@ -1,0 +1,5 @@
+"NSBluetoothAlwaysUsageDescription" = "LumixFast 需要蓝牙权限以配对松下 Lumix 相机、自动读取 Wi-Fi 凭据并远程开启机内 5GHz 热点传输照片。";
+"NSCameraUsageDescription" = "LumixFast 需要外接设备访问权限，以通过 USB-C 读取松下 Lumix 相机中的照片。";
+"NSLocalNetworkUsageDescription" = "LumixFast 需要访问本地网络，以通过 5GHz Wi-Fi 热点（192.168.54.1）连接松下 Lumix 相机并高速传输照片。";
+"NSPhotoLibraryAddUsageDescription" = "LumixFast 需要相册写入权限，将相机中的 JPG 与 RW2 RAW 原片（含 EXIF 与 RAW+JPG 配对）保存到系统相册。";
+"NSPhotoLibraryUsageDescription" = "LumixFast 需要相册权限以保存从松下 Lumix 相机导入的高清照片与 RAW 原片。";

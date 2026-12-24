@@ -290,6 +290,6 @@ public final class ImportedSectionHeaderView: UICollectionReusableView {
 
     public func configure(title: String, count: Int) {
         titleLabel.text = title
-        countLabel.text = "\(count) 张"
+        countLabel.text = L10n.tr("albums.section.count", count)
     }
 }

@@ -27,7 +27,7 @@ public final class ExternalVolumePhotoSource: CameraPhotoSource, @unchecked Send
     private let previewCoalescer = InFlightImageCoalescer()
     private var legacyPreviewDemandToken: UUID?
     private var loggedThumbCount = 0
-    private var _state: CameraConnectionState = .disconnected(reason: "请选择外置 SD 卡或相机存储目录")
+    private var _state: CameraConnectionState = .disconnected(reason: L10n.tr("source.usb_storage.initial_disconnected"))
     private var _rootURL: URL?
     private var _hasSecurityScope = false
     private var _items: [CameraPhotoItem] = []
@@ -65,12 +65,12 @@ public final class ExternalVolumePhotoSource: CameraPhotoSource, @unchecked Send
         }
 
         DebugLogger.shared.info("USBStorage", "已挂载外置目录: \(url.lastPathComponent) (securityScope=\(started))")
-        updateState(.connecting(detail: "正在扫描 \(url.lastPathComponent)..."))
+        updateState(.connecting(detail: L10n.tr("source.usb_storage.scanning_folder", url.lastPathComponent)))
 
         let scanned = try await refreshPhotoList()
         let status = CameraDeviceStatus(
             linkType: .usbStorage,
-            modelName: "USB 外置存储",
+            modelName: L10n.tr("source.usb_storage.model_name"),
             friendlyName: url.lastPathComponent,
             firmwareVersion: nil,
             batteryText: nil,
@@ -86,7 +86,7 @@ public final class ExternalVolumePhotoSource: CameraPhotoSource, @unchecked Send
 
     public func connect() async throws {
         guard currentRootURL() != nil else {
-            updateState(.disconnected(reason: "点击“选择 SD 卡目录”读取外置存储或 PC(Storage) 相机"))
+            updateState(.disconnected(reason: L10n.tr("source.usb_storage.pick_folder_prompt")))
             throw CameraSourceError.notConnected
         }
         _ = try await refreshPhotoList()
@@ -99,11 +99,11 @@ public final class ExternalVolumePhotoSource: CameraPhotoSource, @unchecked Send
         lock.withLock {
             _items = []
         }
-        updateState(.disconnected(reason: "已卸载外置存储目录"))
+        updateState(.disconnected(reason: L10n.tr("source.usb_storage.unmounted")))
     }
 
     public func switchSDSlot(_ slot: SDSlot) async throws {
-        throw CameraSourceError.unsupportedOperation("外置存储模式请通过“选择目录”切换另一张 SD 卡卷")
+        throw CameraSourceError.unsupportedOperation(L10n.tr("error.usb_storage.switch_slot"))
     }
 
     public func refreshPhotoList() async throws -> [CameraPhotoItem] {
@@ -112,7 +112,7 @@ public final class ExternalVolumePhotoSource: CameraPhotoSource, @unchecked Send
         }
 
         onLoadingProgress?(
-            CatalogLoadingProgress(isLoading: true, loadedCount: 0, totalCount: nil, message: "正在从最新目录开始扫描...")
+            CatalogLoadingProgress(isLoading: true, loadedCount: 0, totalCount: nil, message: L10n.tr("source.usb_storage.scanning_latest"))
         )
         defer { onLoadingProgress?(.idle) }
 

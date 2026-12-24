@@ -10,9 +10,9 @@ public enum ImportAlbumTarget: String, Sendable, CaseIterable {
 
     public var displayTitle: String {
         switch self {
-        case .lumixFast: return "LumixFast（独立相册）"
-        case .lumixLab: return "LUMIX Lab（与官方共用）"
-        case .systemOnly: return "仅系统相册（不单独归类）"
+        case .lumixFast: return L10n.tr("album_target.lumix_fast")
+        case .lumixLab: return L10n.tr("album_target.lumix_lab")
+        case .systemOnly: return L10n.tr("album_target.system_only")
         }
     }
 

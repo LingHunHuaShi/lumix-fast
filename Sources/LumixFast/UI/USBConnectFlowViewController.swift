@@ -64,7 +64,7 @@ public final class USBConnectFlowViewController: UIViewController {
 
     private let pickFolderButton: UIButton = {
         let b = LiquidGlass.makeButton(
-            title: "选择 SD 卡 / LUMIX 目录",
+            title: L10n.tr("usb_flow.folder.button"),
             systemImage: "folder.fill",
             role: .prominent,
             tint: .systemBlue
@@ -75,7 +75,7 @@ public final class USBConnectFlowViewController: UIViewController {
 
     private let autoScanPTPButton: UIButton = {
         let b = LiquidGlass.makeButton(
-            title: "自动扫描 USB-C 设备",
+            title: L10n.tr("usb_flow.ptp.button"),
             systemImage: "cable.connector",
             role: .standard,
             tint: .systemIndigo
@@ -97,7 +97,7 @@ public final class USBConnectFlowViewController: UIViewController {
 
     public override func viewDidLoad() {
         super.viewDidLoad()
-        title = "USB-C 连接"
+        title = L10n.tr("usb_flow.title")
         navigationItem.largeTitleDisplayMode = .never
         view.backgroundColor = .systemGroupedBackground
 
@@ -118,18 +118,12 @@ public final class USBConnectFlowViewController: UIViewController {
 
         // 1. Preparation checklist card
         let checklistTitle = UILabel()
-        checklistTitle.text = "连接前检查（相机直连必看）"
+        checklistTitle.text = L10n.tr("usb_flow.checklist.title")
         checklistTitle.font = .systemFont(ofSize: 15, weight: .semibold)
         checklistTitle.textColor = .label
 
         let checklistBody = UILabel()
-        checklistBody.text = """
-        1. 相机菜单 → 设置(扳手) → IN/OUT → USB：
-           • USB 供电 = 关 (OFF)（防止 iPhone 4.5W 供电冲突掉线）
-           • USB 模式 = PC(Storage)（勿选 PC(Tether)）
-        2. 使用 USB 3.0 / 10Gbps 数据线直连 iPhone，或直接插 USB-C UHS-II SD 读卡器
-        3. 若机身屏幕弹出 USB 模式选择，选择「PC(Storage)」即可
-        """
+        checklistBody.text = L10n.tr("usb_flow.checklist.body")
         checklistBody.font = .systemFont(ofSize: 13.5, weight: .regular)
         checklistBody.textColor = .secondaryLabel
         checklistBody.numberOfLines = 0
@@ -148,9 +142,9 @@ public final class USBConnectFlowViewController: UIViewController {
         let folderCard = makeOptionCard(
             icon: "externaldrive.connected.to.line.below",
             tint: .systemBlue,
-            badge: "推荐 · 最高 260 MB/s",
-            title: "直读 SD 卡 / LUMIX 存储卷",
-            detail: "支持 USB-C UHS-II 读卡器（双卡自由切换）及相机 PC(Storage) 挂载卷，只读访问绝不修改原卡文件。",
+            badge: L10n.tr("usb_flow.folder.badge"),
+            title: L10n.tr("usb_flow.folder.title"),
+            detail: L10n.tr("usb_flow.folder.detail"),
             button: pickFolderButton
         )
 
@@ -158,9 +152,9 @@ public final class USBConnectFlowViewController: UIViewController {
         let ptpCard = makeOptionCard(
             icon: "cable.connector",
             tint: .systemIndigo,
-            badge: "自动发现",
-            title: "USB-C 自动扫描设备",
-            detail: "通过系统 ImageCaptureCore 自动识别已插入的相机或读卡器，适合快速免选目录连接。",
+            badge: L10n.tr("usb_flow.ptp.badge"),
+            title: L10n.tr("usb_flow.ptp.title"),
+            detail: L10n.tr("usb_flow.ptp.detail"),
             button: autoScanPTPButton
         )
 
@@ -288,7 +282,7 @@ public final class USBConnectFlowViewController: UIViewController {
         pickFolderButton.isEnabled = false
         statusBanner.isHidden = false
         statusSpinner.startAnimating()
-        statusLabel.text = "正在扫描已连接的 USB-C 相机 / 读卡器..."
+        statusLabel.text = L10n.tr("usb_flow.status.scanning_ptp")
 
         hub.usbPTPSource.onStateChange = { [weak self] state in
             Task { @MainActor [weak self] in
@@ -326,7 +320,7 @@ extension USBConnectFlowViewController: UIDocumentPickerDelegate {
         autoScanPTPButton.isEnabled = false
         statusBanner.isHidden = false
         statusSpinner.startAnimating()
-        statusLabel.text = "正在扫描目录中的照片与原片..."
+        statusLabel.text = L10n.tr("usb_flow.status.scanning_folder")
 
         Task { [weak self] in
             guard let self else { return }
@@ -341,7 +335,7 @@ extension USBConnectFlowViewController: UIDocumentPickerDelegate {
                 self.onConnected(self.hub.usbStorageSource)
             } catch {
                 DebugLogger.shared.error("USBStorage", "读取目录失败: \(error.localizedDescription)")
-                self.showGlassToast("读取目录失败: \(error.localizedDescription)")
+                self.showGlassToast(L10n.tr("usb_flow.toast.folder_failed", error.localizedDescription))
             }
         }
     }

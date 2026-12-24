@@ -3,6 +3,7 @@ import PackageDescription
 
 let package = Package(
     name: "LumixFast",
+    defaultLocalization: "en",
     platforms: [
         .iOS(.v17)
     ],
@@ -16,6 +17,9 @@ let package = Package(
         .target(
             name: "LumixFast",
             path: "Sources/LumixFast",
+            resources: [
+                .process("Resources")
+            ],
             linkerSettings: [
                 .linkedFramework("UIKit", .when(platforms: [.iOS])),
                 .linkedFramework("Photos", .when(platforms: [.iOS])),

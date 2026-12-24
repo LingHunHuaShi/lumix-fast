@@ -4,6 +4,14 @@
 <dict>
 	<key>CFBundleDisplayName</key>
 	<string>LumixFast</string>
+	<key>CFBundleLocalizations</key>
+	<array>
+		<string>en</string>
+		<string>zh-Hans</string>
+		<string>es</string>
+		<string>fr</string>
+		<string>ja</string>
+	</array>
 	<key>CFBundleShortVersionString</key>
 	<string>1.0.0</string>
 	<key>CFBundleVersion</key>
@@ -20,20 +28,20 @@
 		<true/>
 	</dict>
 	<key>NSBluetoothAlwaysUsageDescription</key>
-	<string>LumixFast 需要蓝牙权限以配对松下 Lumix 相机、自动读取 Wi-Fi 凭据并远程开启机内 5GHz 热点传输照片。</string>
+	<string>LumixFast needs Bluetooth permission to pair with your Panasonic Lumix camera, automatically read Wi-Fi credentials, and remotely start the camera's 5GHz hotspot for photo transfer.</string>
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_http._tcp</string>
 		<string>_upnp._tcp</string>
 	</array>
 	<key>NSCameraUsageDescription</key>
-	<string>LumixFast 需要外接设备访问权限，以通过 USB-C 读取松下 Lumix 相机中的照片。</string>
+	<string>LumixFast needs external device access to read photos from your Panasonic Lumix camera over USB-C.</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>LumixFast 需要访问本地网络，以通过 5GHz Wi-Fi 热点（192.168.54.1）连接松下 Lumix 相机并高速传输照片。</string>
+	<string>LumixFast needs local network access to connect to your Panasonic Lumix camera over its 5GHz Wi-Fi hotspot (192.168.54.1) for high-speed photo transfers.</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
-	<string>LumixFast 需要相册写入权限，将相机中的 JPG 与 RW2 RAW 原片（含 EXIF 与 RAW+JPG 配对）保存到系统相册。</string>
+	<string>LumixFast needs permission to add photos so it can save JPG and RW2 RAW originals (with EXIF and RAW+JPG pairing) to your Photos library.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
-	<string>LumixFast 需要相册权限以保存从松下 Lumix 相机导入的高清照片与 RAW 原片。</string>
+	<string>LumixFast needs Photos library access to save and browse imported high-resolution photos and RAW originals from your Panasonic Lumix camera.</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

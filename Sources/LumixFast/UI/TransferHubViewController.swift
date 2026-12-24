@@ -30,7 +30,7 @@ public final class TransferHubViewController: UIViewController {
 
     private let introLabel: UILabel = {
         let l = UILabel()
-        l.text = "选择连接方式进入引导，连接成功后即可高速浏览并导入原片。"
+        l.text = L10n.tr("hub.intro")
         l.font = .preferredFont(forTextStyle: .subheadline)
         l.textColor = .secondaryLabel
         l.numberOfLines = 0
@@ -41,19 +41,19 @@ public final class TransferHubViewController: UIViewController {
     private let wifiCard = ConnectionMethodCardView(
         iconSystemName: "wifi",
         iconTint: .systemBlue,
-        title: "Wi-Fi 无线连接",
-        subtitle: "蓝牙自动开启机内 5GHz 热点（支持 LUMIX Lab 机型）"
+        title: L10n.tr("hub.wifi.title"),
+        subtitle: L10n.tr("hub.wifi.subtitle_default")
     )
     private let usbCard = ConnectionMethodCardView(
         iconSystemName: "cable.connector",
         iconTint: .systemIndigo,
-        title: "USB-C 有线连接",
-        subtitle: "数据线直连相机，或插 UHS-II 读卡器秒传原片"
+        title: L10n.tr("hub.usb.title"),
+        subtitle: L10n.tr("hub.usb.subtitle_default")
     )
 
     private let footerLabel: UILabel = {
         let l = UILabel()
-        l.text = "可在底部「设置」中切换蓝牙自动 / 手动 Wi-Fi 模式、管理已配对相机或查看 Debug 日志。"
+        l.text = L10n.tr("hub.footer")
         l.font = .preferredFont(forTextStyle: .footnote)
         l.textColor = .tertiaryLabel
         l.numberOfLines = 0
@@ -77,7 +77,7 @@ public final class TransferHubViewController: UIViewController {
 
     public override func viewDidLoad() {
         super.viewDidLoad()
-        title = "传输"
+        title = L10n.tr("tab.transfer")
         navigationItem.largeTitleDisplayMode = .always
         view.backgroundColor = .systemGroupedBackground
 
@@ -140,7 +140,7 @@ public final class TransferHubViewController: UIViewController {
                 guard let self else { return }
                 self.hub.activeConnectedSource = nil
                 self.refreshCards()
-                self.showGlassToast("已断开相机连接")
+                self.showGlassToast(L10n.tr("hub.toast.disconnected"))
             }
         }
     }
@@ -175,57 +175,57 @@ public final class TransferHubViewController: UIViewController {
             switch hub.latestBLEWorkflowState {
             case .bleReady(let telemetry, _):
                 wifiCard.update(
-                    subtitle: "\(telemetry.displayName) 蓝牙已连接 · 点击一键远程开启机内 5GHz 热点",
-                    badgeText: "蓝牙就绪",
+                    subtitle: L10n.tr("hub.wifi.ble_ready.subtitle", telemetry.displayName),
+                    badgeText: L10n.tr("hub.wifi.ble_ready.badge"),
                     badgeTint: .systemGreen
                 )
             case .waitingForPairedCamera(let cameraName):
                 wifiCard.update(
-                    subtitle: "已绑定 \(cameraName) · 相机开机后自动连回蓝牙，点击查看引导",
-                    badgeText: "等待开机",
+                    subtitle: L10n.tr("hub.wifi.waiting.subtitle", cameraName),
+                    badgeText: L10n.tr("hub.wifi.waiting.badge"),
                     badgeTint: .secondaryLabel
                 )
             case .connected(let status):
                 wifiCard.update(
-                    subtitle: "\(status.friendlyName) 已连接机内热点 · 点击直接进入传图",
-                    badgeText: "已连接",
+                    subtitle: L10n.tr("hub.wifi.connected.subtitle", status.friendlyName),
+                    badgeText: L10n.tr("common.connected"),
                     badgeTint: .systemGreen
                 )
             case .awaitingHotspotJoin(let creds, _, _):
                 wifiCard.update(
-                    subtitle: "热点 \(creds.ssid) 已由蓝牙开启 · 点击继续加入热点",
-                    badgeText: "等待入网",
+                    subtitle: L10n.tr("hub.wifi.awaiting_join.subtitle", creds.ssid),
+                    badgeText: L10n.tr("hub.wifi.awaiting_join.badge"),
                     badgeTint: .systemOrange
                 )
             case .scanning, .bleConnecting, .bleHandshaking, .readingCredentials, .startingCameraAP, .joiningHotspotAuto, .authenticatingHTTPS:
                 wifiCard.update(
-                    subtitle: "蓝牙连接 / 热点唤醒进行中 · 点击查看实时进度",
-                    badgeText: "连接中",
+                    subtitle: L10n.tr("hub.wifi.in_progress.subtitle"),
+                    badgeText: L10n.tr("common.connecting"),
                     badgeTint: .systemBlue
                 )
             case .bluetoothUnavailable:
                 wifiCard.update(
-                    subtitle: "蓝牙权限未开启 · 点击查看开启步骤或切换手动模式",
-                    badgeText: "需蓝牙",
+                    subtitle: L10n.tr("hub.wifi.bt_unavailable.subtitle"),
+                    badgeText: L10n.tr("hub.wifi.bt_unavailable.badge"),
                     badgeTint: .systemOrange
                 )
             case .unpaired:
                 wifiCard.update(
-                    subtitle: "蓝牙配对并远程开启 5GHz 热点（支持 S5M2 / S9 / G9II / GH7 / S1II 等）",
-                    badgeText: "蓝牙自动",
+                    subtitle: L10n.tr("hub.wifi.unpaired.subtitle"),
+                    badgeText: L10n.tr("hub.wifi.unpaired.badge"),
                     badgeTint: .systemBlue
                 )
             case .failed:
                 wifiCard.update(
-                    subtitle: "上次蓝牙连接未完成 · 点击查看排查提示并重试",
-                    badgeText: "需重试",
+                    subtitle: L10n.tr("hub.wifi.failed.subtitle"),
+                    badgeText: L10n.tr("hub.wifi.failed.badge"),
                     badgeTint: .systemRed
                 )
             }
         } else {
             wifiCard.update(
-                subtitle: "手动加入相机热点直连（\(hub.wifiSource.configuredHost) · 兼容全系老机型）",
-                badgeText: "手动模式",
+                subtitle: L10n.tr("hub.wifi.manual.subtitle", hub.wifiSource.configuredHost),
+                badgeText: L10n.tr("hub.wifi.manual.badge"),
                 badgeTint: .secondaryLabel
             )
         }
@@ -240,28 +240,28 @@ public final class TransferHubViewController: UIViewController {
 
             if case .connected(let s) = volState {
                 self.usbCard.update(
-                    subtitle: "已挂载 \(s.friendlyName) · 点击继续高速导入原片",
-                    badgeText: "已连接",
+                    subtitle: L10n.tr("hub.usb.mounted.subtitle", s.friendlyName),
+                    badgeText: L10n.tr("common.connected"),
                     badgeTint: .systemGreen
                 )
             } else if case .connected(let s) = ptpState {
                 self.usbCard.update(
-                    subtitle: "已连接 \(s.friendlyName) · 点击继续导入原片",
-                    badgeText: "已连接",
+                    subtitle: L10n.tr("hub.usb.ptp_connected.subtitle", s.friendlyName),
+                    badgeText: L10n.tr("common.connected"),
                     badgeTint: .systemGreen
                 )
             } else {
                 self.usbCard.update(
-                    subtitle: "数据线直连相机，或插 UHS-II 读卡器秒传（最高 260 MB/s）",
-                    badgeText: "有线极速",
+                    subtitle: L10n.tr("hub.usb.idle.subtitle"),
+                    badgeText: L10n.tr("hub.usb.idle.badge"),
                     badgeTint: .systemIndigo
                 )
             }
 
             if self.hub.wifiMode == .manualLegacy, case .connected(let s) = legacyState {
                 self.wifiCard.update(
-                    subtitle: "\(s.friendlyName) 已连接 · 点击进入传图页面",
-                    badgeText: "已连接",
+                    subtitle: L10n.tr("hub.wifi.manual_connected.subtitle", s.friendlyName),
+                    badgeText: L10n.tr("common.connected"),
                     badgeTint: .systemGreen
                 )
             }
@@ -502,11 +502,11 @@ private final class ActiveSessionBannerCard: UIView {
     }()
 
     private let resumeButton: UIButton = {
-        LiquidGlass.makeButton(title: "进入传图", role: .prominent, tint: .systemGreen, compact: true)
+        LiquidGlass.makeButton(title: L10n.tr("hub.active_banner.enter"), role: .prominent, tint: .systemGreen, compact: true)
     }()
 
     private let disconnectButton: UIButton = {
-        LiquidGlass.makeButton(title: "断开", role: .standard, tint: .secondaryLabel, compact: true)
+        LiquidGlass.makeButton(title: L10n.tr("common.disconnect"), role: .standard, tint: .secondaryLabel, compact: true)
     }()
 
     override init(frame: CGRect) {
@@ -552,7 +552,7 @@ private final class ActiveSessionBannerCard: UIView {
     }
 
     func configure(deviceName: String, detail: String) {
-        titleLabel.text = "已连接 · \(deviceName)"
+        titleLabel.text = L10n.tr("hub.active_banner.title", deviceName)
         detailLabel.text = detail
     }
 

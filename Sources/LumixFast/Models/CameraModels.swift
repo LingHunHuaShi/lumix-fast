@@ -9,9 +9,9 @@ public enum CameraLinkType: String, Sendable, CaseIterable {
 
     public var shortLabel: String {
         switch self {
-        case .wifi: return "Wi-Fi 5GHz"
-        case .usbPTP: return "USB 自动"
-        case .usbStorage: return "USB 选目录"
+        case .wifi: return L10n.tr("link.wifi.short")
+        case .usbPTP: return L10n.tr("link.usb_ptp.short")
+        case .usbStorage: return L10n.tr("link.usb_storage.short")
         }
     }
 
@@ -31,8 +31,8 @@ public enum SDSlot: String, Sendable, CaseIterable {
 
     public var displayName: String {
         switch self {
-        case .sd1: return "卡槽 1"
-        case .sd2: return "卡槽 2"
+        case .sd1: return L10n.tr("slot.sd1")
+        case .sd2: return L10n.tr("slot.sd2")
         }
     }
 }
@@ -47,8 +47,8 @@ public enum PhotoFilter: Int, Sendable, CaseIterable {
 
     public var title: String {
         switch self {
-        case .all: return "全部"
-        case .unimported: return "未传"
+        case .all: return L10n.tr("filter.all")
+        case .unimported: return L10n.tr("filter.unimported")
         case .jpg: return "JPG"
         case .raw: return "RAW"
         case .rawPlusJpg: return "RAW+J"
@@ -89,9 +89,9 @@ public enum ImportFormatPreference: Int, Sendable, CaseIterable {
 
     public var title: String {
         switch self {
-        case .originalAll: return "RAW + JPG"
-        case .jpgOnly: return "仅 JPG"
-        case .rawOnly: return "仅 RAW"
+        case .originalAll: return L10n.tr("format.original_all")
+        case .jpgOnly: return L10n.tr("format.jpg_only")
+        case .rawOnly: return L10n.tr("format.raw_only")
         }
     }
 }
@@ -253,9 +253,9 @@ public enum CameraConnectionState: Sendable, Equatable {
     public var statusSummary: String {
         switch self {
         case .disconnected(let reason):
-            return reason ?? "未连接"
+            return reason ?? L10n.tr("state.disconnected")
         case .discovering:
-            return "正在搜索相机..."
+            return L10n.tr("state.discovering")
         case .connecting(let detail):
             return detail
         case .awaitingCameraApproval(let prompt):
@@ -266,13 +266,13 @@ public enum CameraConnectionState: Sendable, Equatable {
                 parts.append("v\(fw)")
             }
             if let batt = status.batteryText, !batt.isEmpty {
-                parts.append("电量 \(batt)")
+                parts.append(L10n.tr("state.battery", batt))
             }
             return parts.joined(separator: " · ")
         case .reconnecting(let attempt, _):
-            return "正在重连 (第 \(attempt) 次)..."
+            return L10n.tr("state.reconnecting", attempt)
         case .error(let message):
-            return "连接失败: \(message)"
+            return L10n.tr("state.error", message)
         }
     }
 }
@@ -469,27 +469,27 @@ public enum CameraSourceError: LocalizedError, Sendable {
     public var errorDescription: String? {
         switch self {
         case .notConnected:
-            return "尚未连接到相机"
+            return L10n.tr("error.not_connected")
         case .invalidEndpoint(let host):
-            return "无效的相机地址: \(host)"
+            return L10n.tr("error.invalid_endpoint", host)
         case .handshakeFailed(let detail):
-            return "握手失败: \(detail)"
+            return L10n.tr("error.handshake_failed", detail)
         case .userRejectedOnCamera:
-            return "相机端已拒绝连接请求"
+            return L10n.tr("error.user_rejected")
         case .handshakeTimedOut:
-            return "等待相机屏幕确认超时，请在相机屏幕上点击“是”后重试"
+            return L10n.tr("error.handshake_timeout")
         case .protocolError(let detail):
-            return "相机协议异常: \(detail)"
+            return L10n.tr("error.protocol", detail)
         case .unsupportedOperation(let detail):
-            return "当前连接方式不支持该操作: \(detail)"
+            return L10n.tr("error.unsupported", detail)
         case .resourceUnavailable(let name):
-            return "找不到对应媒体资源: \(name)"
+            return L10n.tr("error.resource_unavailable", name)
         case .downloadFailed(let detail):
-            return "下载失败: \(detail)"
+            return L10n.tr("error.download_failed", detail)
         case .photoLibraryDenied:
-            return "未获得系统相册写入权限，请在“设置”中开启相册权限"
+            return L10n.tr("error.photo_library_denied")
         case .cancelled:
-            return "传输已取消"
+            return L10n.tr("error.cancelled")
         }
     }
 }

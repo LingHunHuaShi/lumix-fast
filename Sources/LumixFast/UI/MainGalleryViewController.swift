@@ -87,7 +87,7 @@ public final class MainGalleryViewController: UIViewController {
     }()
 
     private let emptyActionButton: UIButton = {
-        let b = LiquidGlass.makeButton(title: "刷新照片", systemImage: "arrow.clockwise", role: .prominent, tint: .systemBlue)
+        let b = LiquidGlass.makeButton(title: L10n.tr("gallery.empty.refresh_photos"), systemImage: "arrow.clockwise", role: .prominent, tint: .systemBlue)
         b.heightAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
         return b
     }()
@@ -320,7 +320,7 @@ public final class MainGalleryViewController: UIViewController {
         }
 
         updateCatalogLoading(
-            CatalogLoadingProgress(isLoading: true, loadedCount: 0, totalCount: nil, message: "正在读取相机照片...")
+            CatalogLoadingProgress(isLoading: true, loadedCount: 0, totalCount: nil, message: L10n.tr("gallery.loading_photos"))
         )
         do {
             let items = try await source.refreshPhotoList()
@@ -328,7 +328,7 @@ public final class MainGalleryViewController: UIViewController {
         } catch {
             updateCatalogLoading(.idle)
             DebugLogger.shared.error("Gallery", "加载相机照片列表失败: \(error.localizedDescription)")
-            showGlassToast("加载失败: \(error.localizedDescription)")
+            showGlassToast(L10n.tr("gallery.load_failed", error.localizedDescription))
             updateEmptyState()
         }
     }
@@ -339,38 +339,38 @@ public final class MainGalleryViewController: UIViewController {
         // Left item: Disconnect / Change Folder in browse mode, OR batch selection popup menu in selection mode.
         if isSelectionMode {
             let selectUnimported = UIAction(
-                title: "仅选未传照片",
+                title: L10n.tr("gallery.batch.select_unimported"),
                 image: UIImage(systemName: "sparkles")
             ) { [weak self] _ in
                 self?.selectUnimportedItems()
             }
             let selectAll = UIAction(
-                title: "全选当前列表",
+                title: L10n.tr("gallery.batch.select_all"),
                 image: UIImage(systemName: "checkmark.circle")
             ) { [weak self] _ in
                 self?.selectAllItems()
             }
             let clearSel = UIAction(
-                title: "清空已选",
+                title: L10n.tr("gallery.batch.clear"),
                 image: UIImage(systemName: "xmark.circle"),
                 attributes: selectedIDs.isEmpty ? [.disabled] : []
             ) { [weak self] _ in
                 self?.clearSelection()
             }
             navigationItem.leftBarButtonItem = UIBarButtonItem(
-                title: "批量",
-                menu: UIMenu(title: "批量选择", children: [selectUnimported, selectAll, clearSel])
+                title: L10n.tr("gallery.batch.button"),
+                menu: UIMenu(title: L10n.tr("gallery.batch.menu_title"), children: [selectUnimported, selectAll, clearSel])
             )
         } else if source.linkType == .usbStorage {
             navigationItem.leftBarButtonItem = UIBarButtonItem(
-                title: "返回",
+                title: L10n.tr("common.back"),
                 style: .plain,
                 target: self,
                 action: #selector(didTapDisconnectOrClose)
             )
         } else {
             navigationItem.leftBarButtonItem = UIBarButtonItem(
-                title: "断开",
+                title: L10n.tr("common.disconnect"),
                 style: .plain,
                 target: self,
                 action: #selector(didTapDisconnectOrClose)
@@ -379,7 +379,7 @@ public final class MainGalleryViewController: UIViewController {
 
         // Right items: Select/Done + Native Filter & Slot Popup Menu
         let selectBtn = UIBarButtonItem(
-            title: isSelectionMode ? "完成" : "选择",
+            title: isSelectionMode ? L10n.tr("common.done") : L10n.tr("common.select"),
             style: isSelectionMode ? .done : .plain,
             target: self,
             action: #selector(didTapToggleSelectionMode)
@@ -399,7 +399,7 @@ public final class MainGalleryViewController: UIViewController {
                 self.rebuildNavigationBarItems()
             }
         }
-        menuSections.append(UIMenu(title: "格式筛选", options: .displayInline, children: filterActions))
+        menuSections.append(UIMenu(title: L10n.tr("filter.menu_title"), options: .displayInline, children: filterActions))
 
         // 2. Dual SD Card Slot switcher (shown dynamically when camera has SD1 + SD2 inserted)
         if let status = latestDeviceStatus,
@@ -414,25 +414,25 @@ public final class MainGalleryViewController: UIViewController {
                     self?.switchSDSlot(to: slot)
                 }
             }
-            menuSections.append(UIMenu(title: "存储卡槽", options: .displayInline, children: slotActions))
+            menuSections.append(UIMenu(title: L10n.tr("gallery.slot.menu_title"), options: .displayInline, children: slotActions))
         }
 
         // 3. Quick actions section
         var quickActions: [UIAction] = [
-            UIAction(title: "仅选未传照片", image: UIImage(systemName: "checkmark.circle.badge.plus")) { [weak self] _ in
+            UIAction(title: L10n.tr("gallery.batch.select_unimported"), image: UIImage(systemName: "checkmark.circle.badge.plus")) { [weak self] _ in
                 self?.selectUnimportedItems()
             },
-            UIAction(title: "刷新照片列表", image: UIImage(systemName: "arrow.clockwise")) { [weak self] _ in
+            UIAction(title: L10n.tr("gallery.action.refresh_list"), image: UIImage(systemName: "arrow.clockwise")) { [weak self] _ in
                 self?.refreshCatalogFromCamera()
             }
         ]
         if source.linkType == .usbStorage {
-            quickActions.append(UIAction(title: "更换 SD 卡 / 目录", image: UIImage(systemName: "folder")) { [weak self] _ in
+            quickActions.append(UIAction(title: L10n.tr("gallery.action.change_folder"), image: UIImage(systemName: "folder")) { [weak self] _ in
                 self?.presentFolderPicker()
             })
         } else {
             quickActions.append(UIAction(
-                title: "断开相机连接",
+                title: L10n.tr("gallery.action.disconnect_camera"),
                 image: UIImage(systemName: "wifi.slash"),
                 attributes: .destructive
             ) { [weak self] _ in
@@ -462,13 +462,13 @@ public final class MainGalleryViewController: UIViewController {
             deviceTitle = status.friendlyName
             dotColor = .systemGreen
         case .reconnecting, .connecting, .discovering:
-            deviceTitle = latestDeviceStatus?.friendlyName ?? "正在重连"
+            deviceTitle = latestDeviceStatus?.friendlyName ?? L10n.tr("gallery.header.reconnecting")
             dotColor = .systemOrange
         case .error, .disconnected:
-            deviceTitle = latestDeviceStatus?.friendlyName ?? "连接已断开"
+            deviceTitle = latestDeviceStatus?.friendlyName ?? L10n.tr("gallery.header.disconnected")
             dotColor = .systemRed
         case .awaitingCameraApproval:
-            deviceTitle = latestDeviceStatus?.friendlyName ?? "等待相机确认"
+            deviceTitle = latestDeviceStatus?.friendlyName ?? L10n.tr("gallery.header.awaiting_approval")
             dotColor = .systemYellow
         }
 
@@ -480,23 +480,23 @@ public final class MainGalleryViewController: UIViewController {
             parts.append(slot.displayName)
         }
         if activeFilter != .all {
-            parts.append("筛选:\(activeFilter.title)")
+            parts.append(L10n.tr("filter.prefix", activeFilter.title))
         }
 
         let subtitle: String
         if catalogLoading.isLoading {
             if filteredItems.isEmpty {
-                subtitle = catalogLoading.message ?? "正在加载..."
+                subtitle = catalogLoading.message ?? L10n.tr("common.loading")
             } else if let total = catalogLoading.totalCount, total > 0 {
-                parts.append("加载 \(allItems.count)/\(total)")
+                parts.append(L10n.tr("gallery.header.loading_ratio", allItems.count, total))
                 subtitle = parts.joined(separator: " · ")
             } else {
-                parts.append("加载 \(allItems.count) 张")
+                parts.append(L10n.tr("gallery.header.loading_count", allItems.count))
                 subtitle = parts.joined(separator: " · ")
             }
         } else {
-            parts.append("共 \(filteredItems.count) 张")
-            parts.append("未传 \(unimportedCount)")
+            parts.append(L10n.tr("gallery.header.total_count", filteredItems.count))
+            parts.append(L10n.tr("gallery.header.unimported_count", unimportedCount))
             subtitle = parts.joined(separator: " · ")
         }
 
@@ -521,7 +521,7 @@ public final class MainGalleryViewController: UIViewController {
         updateEmptyState()
 
         if wasConnected, case .disconnected(let reason) = state {
-            showGlassToast(reason ?? "相机连接已断开")
+            showGlassToast(reason ?? L10n.tr("gallery.toast.disconnected"))
         }
     }
 
@@ -581,11 +581,11 @@ public final class MainGalleryViewController: UIViewController {
             emptySpinner.isHidden = false
             emptySpinner.startAnimating()
             emptyIconView.isHidden = true
-            emptyTitleLabel.text = catalogLoading.message ?? "正在读取相机照片..."
+            emptyTitleLabel.text = catalogLoading.message ?? L10n.tr("gallery.loading_photos")
             if let total = catalogLoading.totalCount, total > 0 {
-                emptySubtitleLabel.text = "共检测到 \(total) 张照片，正在优先加载最新首屏..."
+                emptySubtitleLabel.text = L10n.tr("gallery.empty.loading_subtitle_count", total)
             } else {
-                emptySubtitleLabel.text = "请保持连接稳定，马上呈现缩略图。"
+                emptySubtitleLabel.text = L10n.tr("gallery.empty.loading_subtitle_generic")
             }
             emptyActionButton.isHidden = true
             return
@@ -598,26 +598,26 @@ public final class MainGalleryViewController: UIViewController {
 
         if !latestState.isConnected {
             emptyIconView.image = UIImage(systemName: "wifi.exclamationmark", withConfiguration: symCfg)
-            emptyTitleLabel.text = "相机连接已断开"
+            emptyTitleLabel.text = L10n.tr("gallery.empty.disconnected.title")
             emptySubtitleLabel.text = latestState.statusSummary
-            LiquidGlass.configure(emptyActionButton, title: "返回重新连接", systemImage: "arrow.uturn.backward", role: .prominent, tint: .systemBlue)
+            LiquidGlass.configure(emptyActionButton, title: L10n.tr("gallery.empty.disconnected.button"), systemImage: "arrow.uturn.backward", role: .prominent, tint: .systemBlue)
             return
         }
 
         if !allItems.isEmpty && activeFilter != .all {
             emptyIconView.image = UIImage(systemName: "line.3.horizontal.decrease.circle", withConfiguration: symCfg)
-            emptyTitleLabel.text = "当前筛选下没有「\(activeFilter.title)」照片"
-            emptySubtitleLabel.text = "当前目录共有 \(allItems.count) 张照片，点下方恢复显示全部。"
-            LiquidGlass.configure(emptyActionButton, title: "显示全部照片", systemImage: "photo.stack", role: .prominent, tint: .systemBlue)
+            emptyTitleLabel.text = L10n.tr("gallery.empty.filtered.title", activeFilter.title)
+            emptySubtitleLabel.text = L10n.tr("gallery.empty.filtered.subtitle", allItems.count)
+            LiquidGlass.configure(emptyActionButton, title: L10n.tr("gallery.empty.filtered.button"), systemImage: "photo.stack", role: .prominent, tint: .systemBlue)
             return
         }
 
         emptyIconView.image = UIImage(systemName: "photo.on.rectangle.angled", withConfiguration: symCfg)
-        emptyTitleLabel.text = "当前卡槽暂无照片"
+        emptyTitleLabel.text = L10n.tr("gallery.empty.no_photos.title")
         emptySubtitleLabel.text = (latestDeviceStatus?.sd1Inserted == true && latestDeviceStatus?.sd2Inserted == true)
-            ? "可在右上角筛选菜单中切换到另一张 SD 卡槽，或下拉刷新。"
-            : "拍摄照片后下拉页面即可刷新列表。"
-        LiquidGlass.configure(emptyActionButton, title: "刷新列表", systemImage: "arrow.clockwise", role: .prominent, tint: .systemBlue)
+            ? L10n.tr("gallery.empty.no_photos.subtitle_dual_slot")
+            : L10n.tr("gallery.empty.no_photos.subtitle_single")
+        LiquidGlass.configure(emptyActionButton, title: L10n.tr("gallery.empty.no_photos.button"), systemImage: "arrow.clockwise", role: .prominent, tint: .systemBlue)
     }
 
     private func refreshTransferBar() {
@@ -684,7 +684,7 @@ public final class MainGalleryViewController: UIViewController {
 
     private func confirmAndDisconnect() {
         guard !isTransferring else {
-            showGlassToast("正在传输中，请先等待完成或点击取消")
+            showGlassToast(L10n.tr("gallery.toast.transfer_in_progress_disconnect"))
             return
         }
         endScrollDemand()
@@ -700,7 +700,7 @@ public final class MainGalleryViewController: UIViewController {
     private func selectUnimportedItems() {
         let targets = filteredItems.filter { !importedKeys.contains($0.dedupKey) }
         guard !targets.isEmpty else {
-            showGlassToast("当前筛选下没有未导入的照片")
+            showGlassToast(L10n.tr("gallery.toast.no_unimported"))
             return
         }
         isSelectionMode = true
@@ -729,22 +729,22 @@ public final class MainGalleryViewController: UIViewController {
 
     private func switchSDSlot(to slot: SDSlot) {
         guard !isTransferring else {
-            showGlassToast("正在传输中，无法切换卡槽")
+            showGlassToast(L10n.tr("gallery.toast.transfer_in_progress_slot"))
             return
         }
         Task { [weak self] in
             guard let self else { return }
             self.updateCatalogLoading(
-                CatalogLoadingProgress(isLoading: true, loadedCount: 0, totalCount: nil, message: "正在切换到 \(slot.displayName)...")
+                CatalogLoadingProgress(isLoading: true, loadedCount: 0, totalCount: nil, message: L10n.tr("gallery.slot.switching", slot.displayName))
             )
             do {
                 try await self.source.switchSDSlot(slot)
                 self.selectedIDs.removeAll()
                 _ = try await self.source.refreshPhotoList()
-                self.showGlassToast("已切换到 \(slot.displayName)")
+                self.showGlassToast(L10n.tr("gallery.slot.switched", slot.displayName))
             } catch {
                 self.updateCatalogLoading(.idle)
-                self.showGlassToast("切卡槽失败: \(error.localizedDescription)")
+                self.showGlassToast(L10n.tr("gallery.slot.switch_failed", error.localizedDescription))
             }
         }
     }
@@ -760,7 +760,7 @@ public final class MainGalleryViewController: UIViewController {
                 _ = try await self.source.refreshPhotoList()
             } catch {
                 self.updateCatalogLoading(.idle)
-                self.showGlassToast("刷新失败: \(error.localizedDescription)")
+                self.showGlassToast(L10n.tr("gallery.toast.refresh_failed", error.localizedDescription))
             }
         }
     }
@@ -774,7 +774,7 @@ public final class MainGalleryViewController: UIViewController {
                 _ = try await self.source.refreshPhotoList()
             } catch {
                 self.updateCatalogLoading(.idle)
-                self.showGlassToast("刷新失败: \(error.localizedDescription)")
+                self.showGlassToast(L10n.tr("gallery.toast.refresh_failed", error.localizedDescription))
             }
         }
     }
@@ -857,13 +857,13 @@ public final class MainGalleryViewController: UIViewController {
 
             let avgMBs = result.averageBytesPerSecond / (1024.0 * 1024.0)
             if result.cancelled {
-                self.showGlassToast("已取消传输（已导入 \(result.succeeded) 张）")
+                self.showGlassToast(L10n.tr("gallery.toast.import_cancelled", result.succeeded))
             } else if result.failed == 0 {
                 self.notificationHaptic.notificationOccurred(.success)
-                self.showGlassToast(String(format: "成功导入 %d 张 · 平均 %.1f MB/s", result.succeeded, avgMBs))
+                self.showGlassToast(L10n.tr("gallery.toast.import_success", result.succeeded, avgMBs))
             } else {
                 self.notificationHaptic.notificationOccurred(.warning)
-                self.showGlassToast("导入完成: 成功 \(result.succeeded) / 失败 \(result.failed)（可在「设置 → Debug 日志」查看详情）")
+                self.showGlassToast(L10n.tr("gallery.toast.import_partial", result.succeeded, result.failed))
             }
         }
     }
@@ -886,7 +886,7 @@ public final class MainGalleryViewController: UIViewController {
             return true
         } catch {
             DebugLogger.shared.error("Import", "单张导入失败 \(item.primaryFilename): \(error.localizedDescription)")
-            showGlassToast("导入失败: \(error.localizedDescription)")
+            showGlassToast(L10n.tr("gallery.toast.single_import_failed", error.localizedDescription))
             return false
         }
     }
@@ -1059,10 +1059,10 @@ extension MainGalleryViewController: UIDocumentPickerDelegate {
                 let items = try await self.hub.usbStorageSource.attachFolder(url: folderURL)
                 self.selectedIDs.removeAll()
                 self.updateItems(items)
-                self.showGlassToast("已切换到新目录（\(items.count) 项媒体）")
+                self.showGlassToast(L10n.tr("gallery.toast.folder_switched", items.count))
             } catch {
                 DebugLogger.shared.error("USBStorage", "读取目录失败: \(error.localizedDescription)")
-                self.showGlassToast("读取目录失败: \(error.localizedDescription)")
+                self.showGlassToast(L10n.tr("usb_flow.toast.folder_failed", error.localizedDescription))
             }
         }
     }

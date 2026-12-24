@@ -620,7 +620,7 @@ public enum FastFileStreamer {
             let safeExt = fileExtension.isEmpty ? "bin" : fileExtension
             let destURL = tempDir.appendingPathComponent("\(UUID().uuidString).\(safeExt)")
             guard fm.createFile(atPath: destURL.path, contents: nil) else {
-                throw CameraSourceError.downloadFailed("无法创建临时文件: \(destURL.lastPathComponent)")
+                throw CameraSourceError.downloadFailed(L10n.tr("error.download.create_temp_failed", destURL.lastPathComponent))
             }
 
             let srcFD: Int32 = sourceURL.withUnsafeFileSystemRepresentation { ptr in

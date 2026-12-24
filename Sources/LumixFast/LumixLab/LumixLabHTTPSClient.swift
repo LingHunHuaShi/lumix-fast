@@ -14,22 +14,22 @@ public enum LumixLabHTTPError: LocalizedError, Sendable {
     public var errorDescription: String? {
         switch self {
         case .invalidBaseURL:
-            return "相机 HTTPS 地址无效"
+            return L10n.tr("error.http.invalid_url")
         case .notAuthenticated:
-            return "尚未完成相机 HTTPS 鉴权"
+            return L10n.tr("error.http.not_authenticated")
         case .httpStatus(let code):
-            return "相机返回 HTTP \(code)"
+            return L10n.tr("error.http.status", code)
         case .malformedResponse:
-            return "相机返回数据格式异常"
+            return L10n.tr("error.http.malformed")
         case .cameraRejected(let code, let detail):
             if let code {
-                return "相机拒绝请求 (code=\(code))：\(detail)"
+                return L10n.tr("error.http.camera_rejected_code", code, detail)
             }
-            return "相机拒绝请求：\(detail)"
+            return L10n.tr("error.http.camera_rejected", detail)
         case .certificateMismatch:
-            return "相机 TLS 证书指纹校验失败（与蓝牙读取指纹不符），已中止连接"
+            return L10n.tr("error.http.cert_mismatch")
         case .transport(let detail):
-            return "网络通信失败：\(detail)"
+            return L10n.tr("error.http.transport", detail)
         }
     }
 
@@ -328,7 +328,7 @@ public final class LumixLabHTTPSClient: @unchecked Sendable {
                 guard decoded.data?.result == 0 else {
                     throw LumixLabHTTPError.cameraRejected(
                         code: decoded.header?.responseCode,
-                        detail: "切卡 \(slot) 返回 Result=\(decoded.data?.result.map(String.init) ?? "nil")"
+                        detail: L10n.tr("error.http.switch_slot", slot.rawValue, decoded.data?.result.map(String.init) ?? "nil")
                     )
                 }
                 return
@@ -678,7 +678,7 @@ public final class LumixLabHTTPSClient: @unchecked Sendable {
             if code == 401 {
                 clearTokenIfMatches(expectedGeneration: generation, expectedToken: expectedToken)
             }
-            throw LumixLabHTTPError.cameraRejected(code: code, detail: header.messages ?? "无附加说明")
+            throw LumixLabHTTPError.cameraRejected(code: code, detail: header.messages ?? L10n.tr("error.http.no_detail"))
         }
     }
 
