@@ -328,7 +328,7 @@ public final class LumixLabHTTPSClient: @unchecked Sendable {
                 guard decoded.data?.result == 0 else {
                     throw LumixLabHTTPError.cameraRejected(
                         code: decoded.header?.responseCode,
-                        detail: L10n.tr("error.http.switch_slot", slot.rawValue, decoded.data?.result.map(String.init) ?? "nil")
+                        detail: L10n.tr("error.http.switch_slot", slot, decoded.data?.result.map(String.init) ?? "nil")
                     )
                 }
                 return
