@@ -257,7 +257,7 @@ public enum LumixBrowseParser {
         soapParser.delegate = soapDelegate
         guard soapParser.parse() else {
             let reason = soapParser.parserError?.localizedDescription ?? "Unknown SOAP XML error"
-            throw CameraSourceError.protocolError("SOAP 解析失败: \(reason)")
+            throw CameraSourceError.protocolError(L10n.tr("error.xml.soap_failed", reason))
         }
 
         let didlString = soapDelegate.resultXML.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -276,7 +276,7 @@ public enum LumixBrowseParser {
         didlParser.delegate = didlDelegate
         guard didlParser.parse() else {
             let reason = didlParser.parserError?.localizedDescription ?? "Unknown DIDL XML error"
-            throw CameraSourceError.protocolError("DIDL-Lite 解析失败: \(reason)")
+            throw CameraSourceError.protocolError(L10n.tr("error.xml.didl_failed", reason))
         }
 
         return LumixBrowsePage(

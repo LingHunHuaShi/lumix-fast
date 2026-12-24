@@ -77,13 +77,13 @@ public final class ImportedGalleryViewController: UIViewController {
     }()
 
     private let emptyPrimaryButton: UIButton = {
-        let b = LiquidGlass.makeButton(title: "去传输页导入", systemImage: "arrow.down.circle.fill", role: .prominent, tint: .systemBlue)
+        let b = LiquidGlass.makeButton(title: L10n.tr("albums.empty.no_photos.primary_button"), systemImage: "arrow.down.circle.fill", role: .prominent, tint: .systemBlue)
         b.heightAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
         return b
     }()
 
     private let emptySecondaryButton: UIButton = {
-        let b = LiquidGlass.makeButton(title: "查看系统全部照片", systemImage: "photo.on.rectangle.angled", role: .standard, tint: .label, compact: true)
+        let b = LiquidGlass.makeButton(title: L10n.tr("albums.empty.no_photos.secondary_button"), systemImage: "photo.on.rectangle.angled", role: .standard, tint: .label, compact: true)
         b.isHidden = true
         return b
     }()
@@ -99,28 +99,30 @@ public final class ImportedGalleryViewController: UIViewController {
     }()
 
     private let batchShareButton: UIButton = {
-        let b = LiquidGlass.makeButton(title: "分享", systemImage: "square.and.arrow.up", role: .prominent, tint: .systemBlue, compact: true)
+        let b = LiquidGlass.makeButton(title: L10n.tr("common.share"), systemImage: "square.and.arrow.up", role: .prominent, tint: .systemBlue, compact: true)
         b.setContentHuggingPriority(.required, for: .horizontal)
         return b
     }()
 
     private let batchDeleteButton: UIButton = {
-        let b = LiquidGlass.makeButton(title: "删除", systemImage: "trash", role: .standard, tint: .systemRed, compact: true)
+        let b = LiquidGlass.makeButton(title: L10n.tr("common.delete"), systemImage: "trash", role: .standard, tint: .systemRed, compact: true)
         b.setContentHuggingPriority(.required, for: .horizontal)
         return b
     }()
 
-    private static let sameYearDateFormatter: DateFormatter = {
+    private func makeSameYearDateFormatter() -> DateFormatter {
         let f = DateFormatter()
-        f.dateFormat = "M月d日"
+        f.locale = L10n.locale
+        f.dateFormat = DateFormatter.dateFormat(fromTemplate: "MMMd", options: 0, locale: L10n.locale)
         return f
-    }()
+    }
 
-    private static let otherYearDateFormatter: DateFormatter = {
+    private func makeOtherYearDateFormatter() -> DateFormatter {
         let f = DateFormatter()
-        f.dateFormat = "yyyy年M月d日"
+        f.locale = L10n.locale
+        f.dateFormat = DateFormatter.dateFormat(fromTemplate: "yMMMd", options: 0, locale: L10n.locale)
         return f
-    }()
+    }
 
     private static let dayKeyFormatter: DateFormatter = {
         let f = DateFormatter()
@@ -212,7 +214,7 @@ public final class ImportedGalleryViewController: UIViewController {
     private func updateNavigationTitle() {
         switch activeScope {
         case .allImported:
-            title = "相册"
+            title = L10n.tr("tab.albums")
         default:
             title = activeScope.title
         }
@@ -239,12 +241,12 @@ public final class ImportedGalleryViewController: UIViewController {
         }
         navigationItem.leftBarButtonItem = UIBarButtonItem(
             image: UIImage(systemName: "square.stack"),
-            menu: UIMenu(title: "图库来源", children: scopeActions)
+            menu: UIMenu(title: L10n.tr("scope.menu_title"), children: scopeActions)
         )
 
         // Right bar items: Select/Done + Native Format Filter Popup Menu
         let selectBtn = UIBarButtonItem(
-            title: isSelectionMode ? "完成" : "选择",
+            title: isSelectionMode ? L10n.tr("common.done") : L10n.tr("common.select"),
             style: isSelectionMode ? .done : .plain,
             target: self,
             action: #selector(didTapToggleSelectionMode)
@@ -261,9 +263,9 @@ public final class ImportedGalleryViewController: UIViewController {
                 self.rebuildNavigationMenus()
             }
         }
-        let filterSection = UIMenu(title: "格式筛选", options: .displayInline, children: filterActions)
+        let filterSection = UIMenu(title: L10n.tr("filter.menu_title"), options: .displayInline, children: filterActions)
         let refreshSection = UIMenu(title: "", options: .displayInline, children: [
-            UIAction(title: "刷新相册", image: UIImage(systemName: "arrow.clockwise")) { [weak self] _ in
+            UIAction(title: L10n.tr("albums.action.refresh"), image: UIImage(systemName: "arrow.clockwise")) { [weak self] _ in
                 self?.reloadLibrary()
             }
         ])
@@ -369,7 +371,7 @@ public final class ImportedGalleryViewController: UIViewController {
             }
             let section = self.sections[indexPath.section]
             let subtitleSuffix = (indexPath.section == 0 && self.activeFilter != .all)
-                ? " · 筛选:\(self.activeFilter.title)"
+                ? " · \(L10n.tr("filter.prefix", self.activeFilter.title))"
                 : ""
             header.configure(title: section.title + subtitleSuffix, count: section.items.count)
             return header
@@ -523,6 +525,8 @@ public final class ImportedGalleryViewController: UIViewController {
         guard !items.isEmpty else { return [] }
         let calendar = Calendar.current
         let currentYear = calendar.component(.year, from: Date())
+        let sameYearFormatter = makeSameYearDateFormatter()
+        let otherYearFormatter = makeOtherYearDateFormatter()
 
         var orderedKeys: [String] = []
         var grouped: [String: [ImportedPhotoItem]] = [:]
@@ -534,17 +538,17 @@ public final class ImportedGalleryViewController: UIViewController {
             let title: String
             if date == .distantPast {
                 key = "unknown"
-                title = "未知日期"
+                title = L10n.tr("albums.date.unknown")
             } else {
                 key = Self.dayKeyFormatter.string(from: date)
                 if calendar.isDateInToday(date) {
-                    title = "今天"
+                    title = L10n.tr("albums.date.today")
                 } else if calendar.isDateInYesterday(date) {
-                    title = "昨天"
+                    title = L10n.tr("albums.date.yesterday")
                 } else if calendar.component(.year, from: date) == currentYear {
-                    title = Self.sameYearDateFormatter.string(from: date)
+                    title = sameYearFormatter.string(from: date)
                 } else {
-                    title = Self.otherYearDateFormatter.string(from: date)
+                    title = otherYearFormatter.string(from: date)
                 }
             }
             if grouped[key] == nil {
@@ -566,9 +570,9 @@ public final class ImportedGalleryViewController: UIViewController {
         if authStatus == .notDetermined {
             emptyStateView.isHidden = false
             emptyIconView.image = UIImage(systemName: "photo.badge.checkmark", withConfiguration: symCfg)
-            emptyTitleLabel.text = "访问手机相册"
-            emptySubtitleLabel.text = "允许访问系统相册后，即可浏览已从相机导入的照片，并自动标记 RAW 与 RAW+JPG 原片。"
-            LiquidGlass.configure(emptyPrimaryButton, title: "允许访问相册", systemImage: "checkmark.shield.fill", role: .prominent, tint: .systemBlue)
+            emptyTitleLabel.text = L10n.tr("albums.empty.auth_prompt.title")
+            emptySubtitleLabel.text = L10n.tr("albums.empty.auth_prompt.subtitle")
+            LiquidGlass.configure(emptyPrimaryButton, title: L10n.tr("albums.empty.auth_prompt.button"), systemImage: "checkmark.shield.fill", role: .prominent, tint: .systemBlue)
             emptySecondaryButton.isHidden = true
             return
         }
@@ -576,9 +580,9 @@ public final class ImportedGalleryViewController: UIViewController {
         if authStatus == .denied || authStatus == .restricted {
             emptyStateView.isHidden = false
             emptyIconView.image = UIImage(systemName: "lock.rectangle.stack", withConfiguration: symCfg)
-            emptyTitleLabel.text = "需要相册读取权限"
-            emptySubtitleLabel.text = "请在系统「设置 → LumixFast → 照片」中选择「完全访问」，即可显示已导入的相机原片与 RAW 标记。"
-            LiquidGlass.configure(emptyPrimaryButton, title: "前往系统设置", systemImage: "gearshape.fill", role: .prominent, tint: .systemBlue)
+            emptyTitleLabel.text = L10n.tr("albums.empty.auth_denied.title")
+            emptySubtitleLabel.text = L10n.tr("albums.empty.auth_denied.subtitle")
+            LiquidGlass.configure(emptyPrimaryButton, title: L10n.tr("albums.empty.auth_denied.button"), systemImage: "gearshape.fill", role: .prominent, tint: .systemBlue)
             emptySecondaryButton.isHidden = true
             return
         }
@@ -591,22 +595,22 @@ public final class ImportedGalleryViewController: UIViewController {
         emptyStateView.isHidden = false
         if !allItems.isEmpty && activeFilter != .all {
             emptyIconView.image = UIImage(systemName: "line.3.horizontal.decrease.circle", withConfiguration: symCfg)
-            emptyTitleLabel.text = "当前筛选下没有「\(activeFilter.title)」照片"
-            emptySubtitleLabel.text = "当前「\(activeScope.title)」中共有 \(allItems.count) 张照片，点击下方恢复显示全部。"
-            LiquidGlass.configure(emptyPrimaryButton, title: "显示全部照片", systemImage: "photo.stack", role: .prominent, tint: .systemBlue)
+            emptyTitleLabel.text = L10n.tr("albums.empty.filtered.title", activeFilter.title)
+            emptySubtitleLabel.text = L10n.tr("albums.empty.filtered.subtitle", activeScope.title, allItems.count)
+            LiquidGlass.configure(emptyPrimaryButton, title: L10n.tr("albums.empty.filtered.button"), systemImage: "photo.stack", role: .prominent, tint: .systemBlue)
             emptySecondaryButton.isHidden = true
         } else {
             emptyIconView.image = UIImage(systemName: "photo.on.rectangle.angled", withConfiguration: symCfg)
-            emptyTitleLabel.text = "暂无已导入照片"
-            emptySubtitleLabel.text = "从「传输」页通过 Wi-Fi 或 USB-C 导入的照片（含 LumixFast 与 LUMIX Lab 相册）会自动汇总在这里。"
-            LiquidGlass.configure(emptyPrimaryButton, title: "去传输页导入", systemImage: "arrow.down.circle.fill", role: .prominent, tint: .systemBlue)
+            emptyTitleLabel.text = L10n.tr("albums.empty.no_photos.title")
+            emptySubtitleLabel.text = L10n.tr("albums.empty.no_photos.subtitle")
+            LiquidGlass.configure(emptyPrimaryButton, title: L10n.tr("albums.empty.no_photos.primary_button"), systemImage: "arrow.down.circle.fill", role: .prominent, tint: .systemBlue)
             emptySecondaryButton.isHidden = (activeScope == .systemAllPhotos)
         }
     }
 
     private func refreshSelectionActionBar() {
         let shouldShow = isSelectionMode && !selectedIDs.isEmpty
-        selectionCountLabel.text = "已选 \(selectedIDs.count) 张"
+        selectionCountLabel.text = L10n.tr("albums.selection.count", selectedIDs.count)
 
         guard isActionBarShown != shouldShow else { return }
         isActionBarShown = shouldShow

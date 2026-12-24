@@ -14,19 +14,19 @@ public enum ImportedPhotoScope: Int, CaseIterable, Sendable {
 
     public var title: String {
         switch self {
-        case .allImported: return "已导入"
+        case .allImported: return L10n.tr("scope.all_imported.title")
         case .lumixFastAlbum: return "LumixFast"
         case .lumixLabAlbum: return "LUMIX Lab"
-        case .systemAllPhotos: return "系统全部照片"
+        case .systemAllPhotos: return L10n.tr("scope.system_all.title")
         }
     }
 
     public var subtitle: String {
         switch self {
-        case .allImported: return "汇总 LumixFast / LUMIX Lab 及导入记录"
-        case .lumixFastAlbum: return "仅显示 LumixFast 相册"
-        case .lumixLabAlbum: return "仅显示 LUMIX Lab 相册"
-        case .systemAllPhotos: return "浏览手机系统相册（含 RAW 识别）"
+        case .allImported: return L10n.tr("scope.all_imported.subtitle")
+        case .lumixFastAlbum: return L10n.tr("scope.lumix_fast.subtitle")
+        case .lumixLabAlbum: return L10n.tr("scope.lumix_lab.subtitle")
+        case .systemAllPhotos: return L10n.tr("scope.system_all.subtitle")
         }
     }
 
@@ -75,7 +75,7 @@ public enum ImportedPhotoFilter: Int, CaseIterable, Sendable {
 
     public var title: String {
         switch self {
-        case .all: return "全部"
+        case .all: return L10n.tr("filter.all")
         case .raw: return "RAW"
         case .rawPlusJpg: return "RAW+JPG"
         case .jpg: return "JPG"

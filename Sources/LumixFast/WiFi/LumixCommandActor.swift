@@ -49,7 +49,7 @@ public actor LumixCommandActor {
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             let code = (response as? HTTPURLResponse)?.statusCode ?? -1
-            throw CameraSourceError.protocolError("DDD 请求返回 HTTP \(code)")
+            throw CameraSourceError.protocolError(L10n.tr("error.wifi.ddd_http", code))
         }
         let info = LumixDDDParser.parse(data: data, cameraHost: cameraHost)
         DebugLogger.shared.info(
@@ -148,7 +148,7 @@ public actor LumixCommandActor {
             } else if reply.lowercased().contains("err_reject") || reply.lowercased().contains("reject") {
                 throw CameraSourceError.userRejectedOnCamera
             } else {
-                throw CameraSourceError.handshakeFailed("req_acc_e 返回: \(reply)")
+                throw CameraSourceError.handshakeFailed(L10n.tr("error.wifi.req_acc_e", reply))
             }
         }
         throw CameraSourceError.handshakeTimedOut
@@ -192,7 +192,7 @@ public actor LumixCommandActor {
             } else if reply.lowercased().contains("reject") {
                 throw CameraSourceError.userRejectedOnCamera
             } else {
-                throw CameraSourceError.handshakeFailed("req_acc 返回: \(reply)")
+                throw CameraSourceError.handshakeFailed(L10n.tr("error.wifi.req_acc", reply))
             }
         }
         throw CameraSourceError.handshakeTimedOut
@@ -303,7 +303,7 @@ public actor LumixCommandActor {
         let data = try await sendCamCGIData(host: cameraHost, query: "mode=getstate", timeout: 5)
         let state = LumixCamXMLParser.parseState(data: data)
         if !state.isOK {
-            throw CameraSourceError.protocolError("getstate 返回异常: \(state.result)")
+            throw CameraSourceError.protocolError(L10n.tr("error.wifi.getstate", state.result))
         }
         return state
     }
@@ -322,7 +322,7 @@ public actor LumixCommandActor {
         )
         let dict = LumixCamXMLParser.parseDictionary(data: data)
         guard dict["result"]?.lowercased() == "ok" else {
-            throw CameraSourceError.protocolError("切换卡槽失败: \(dict["result"] ?? "unknown")")
+            throw CameraSourceError.protocolError(L10n.tr("error.wifi.switch_slot", dict["result"] ?? "unknown"))
         }
         // Brief settle before re-entering playmode & waiting for playback DB readiness
         try await Task.sleep(nanoseconds: 500_000_000)

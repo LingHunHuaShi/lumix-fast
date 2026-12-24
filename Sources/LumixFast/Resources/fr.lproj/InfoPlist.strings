@@ -1,0 +1,5 @@
+"NSBluetoothAlwaysUsageDescription" = "LumixFast a besoin de l'accès Bluetooth pour jumeler votre appareil Panasonic Lumix, lire automatiquement les identifiants Wi-Fi et activer à distance son point d'accès 5GHz pour transférer les photos.";
+"NSCameraUsageDescription" = "LumixFast a besoin d'accéder aux périphériques externes pour lire les photos de votre appareil Panasonic Lumix en USB-C.";
+"NSLocalNetworkUsageDescription" = "LumixFast a besoin de l'accès au réseau local pour se connecter au point d'accès Wi-Fi 5GHz (192.168.54.1) de votre appareil Panasonic Lumix et transférer les photos à haute vitesse.";
+"NSPhotoLibraryAddUsageDescription" = "LumixFast a besoin de l'autorisation d'ajout à Photos afin d'enregistrer les originaux JPG et RAW RW2 (avec EXIF et paires RAW+JPG) dans votre photothèque.";
+"NSPhotoLibraryUsageDescription" = "LumixFast a besoin d'accéder à Photos pour enregistrer et parcourir les photos haute résolution et fichiers RAW importés depuis votre appareil Panasonic Lumix.";

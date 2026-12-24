@@ -17,21 +17,21 @@ public enum LumixLabBLEError: LocalizedError, Sendable {
         case .bluetoothUnavailable(let reason):
             return reason
         case .notReady:
-            return "相机蓝牙尚未就绪，请等待蓝牙连接完成"
+            return L10n.tr("error.ble.not_ready")
         case .missingService:
-            return "该相机未提供 LUMIX Lab 蓝牙服务（1FE71B85），请确认机身固件支持 LUMIX Lab 或切换“手动直连”模式"
+            return L10n.tr("error.ble.missing_service")
         case .missingCharacteristic(let name):
-            return "相机缺少必要的蓝牙特征：\(name)"
+            return L10n.tr("error.ble.missing_characteristic", name)
         case .handshakeFailed(let detail):
-            return "蓝牙握手失败：\(detail)"
+            return L10n.tr("error.ble.handshake_failed", detail)
         case .requestTimedOut(let detail):
-            return "蓝牙操作超时（\(detail)）"
+            return L10n.tr("error.ble.timeout", detail)
         case .actionModeRejected:
-            return "相机拒绝开启 Wi-Fi 热点（ACTION_MODE_RESULT=0x01）"
+            return L10n.tr("error.ble.action_mode_rejected")
         case .apActivationTimedOut:
-            return "等待相机开启 Wi-Fi 热点超时，请退出相机菜单后重试"
+            return L10n.tr("error.ble.ap_timeout")
         case .disconnected:
-            return "相机蓝牙连接已断开"
+            return L10n.tr("error.ble.disconnected")
         }
     }
 }
@@ -112,7 +112,7 @@ public final class LumixLabBLEManager: NSObject {
     private var wantsManualScan = false
     private var isStandbyScanActive = false
     private var isCurrentPairingFirstTime = false
-    private var activeConnectName = "LUMIX 相机"
+    private var activeConnectName = L10n.tr("common.lumix_camera")
 
     private var nextRequestID: UInt64 = 0
     private var pendingRequests: [GATTRequest] = []
@@ -288,13 +288,13 @@ public final class LumixLabBLEManager: NSObject {
     public func readWiFiCredentials() async throws -> LumixLabWiFiCredentials {
         guard isReady else { throw LumixLabBLEError.notReady }
         guard let key = sessionXORKey, key.count == 4 else {
-            throw LumixLabBLEError.handshakeFailed("缺少 4 字节会话 XOR 密钥")
+            throw LumixLabBLEError.handshakeFailed(L10n.tr("error.ble.missing_xor_key"))
         }
 
         let ssidData = try await readValue(for: LumixLabBLEUUIDs.wifiSSID, timeout: 10)
         let ssid = Self.decodeUTF8String(ssidData)
         guard !ssid.isEmpty else {
-            throw LumixLabBLEError.handshakeFailed("读取到的相机 Wi-Fi 名称为空")
+            throw LumixLabBLEError.handshakeFailed(L10n.tr("error.ble.empty_ssid"))
         }
 
         let passwordData = try await readValue(for: LumixLabBLEUUIDs.wifiPassword, timeout: 10)
@@ -552,7 +552,7 @@ public final class LumixLabBLEManager: NSObject {
                 self.failHandshake(err)
             case .success(let data):
                 guard let key = data, key.count == 4 else {
-                    self.failHandshake(LumixLabBLEError.handshakeFailed("INITIAL_INFORM 长度不是 4 字节"))
+                    self.failHandshake(LumixLabBLEError.handshakeFailed(L10n.tr("error.ble.invalid_initial_inform")))
                     return
                 }
                 self.sessionXORKey = key
@@ -854,15 +854,15 @@ public final class LumixLabBLEManager: NSObject {
         let msg: String
         switch state {
         case .poweredOff:
-            msg = "iPhone 蓝牙尚未开启，请在控制中心或系统设置中打开蓝牙"
+            msg = L10n.tr("error.ble.powered_off")
         case .unauthorized:
-            msg = "未授予蓝牙权限，请在「系统设置 → 蓝牙权限（LiveContainer / LumixFast）」中开启"
+            msg = L10n.tr("error.ble.unauthorized")
         case .unsupported:
-            msg = "当前设备不支持低功耗蓝牙 (BLE)"
+            msg = L10n.tr("error.ble.unsupported")
         case .resetting:
-            msg = "系统蓝牙正在重置，请稍候..."
+            msg = L10n.tr("error.ble.resetting")
         default:
-            msg = "正在初始化系统蓝牙..."
+            msg = L10n.tr("error.ble.initializing")
         }
         setBLEState(.bluetoothUnavailable(msg))
     }
@@ -979,7 +979,7 @@ extension LumixLabBLEManager: CBCentralManagerDelegate {
         default:
             stopStandbyScan()
             cancelReconnect()
-            cancelAPWaiter(with: LumixLabBLEError.bluetoothUnavailable("蓝牙不可用"))
+            cancelAPWaiter(with: LumixLabBLEError.bluetoothUnavailable(L10n.tr("error.ble.unavailable")))
             resetPeripheralSession()
             updateUnavailableState(for: central.state)
         }
@@ -1015,7 +1015,7 @@ extension LumixLabBLEManager: CBCentralManagerDelegate {
             let rssiVal = rssiValue == 127 ? -100 : rssiValue
             let item = LumixLabDiscoveredCamera(
                 id: peripheral.identifier,
-                name: cleanedName ?? "LUMIX 相机",
+                name: cleanedName ?? L10n.tr("common.lumix_camera"),
                 rssi: rssiVal,
                 isPairingMode: panasonic.isPairingMode,
                 hasLumixService: hasLumixService,

@@ -1,0 +1,5 @@
+"NSBluetoothAlwaysUsageDescription" = "LumixFastは、Panasonic Lumixカメラとのペアリング、Wi-Fi認証情報の自動取得、および写真転送用の5GHzカメラホットスポットのリモート起動のためにBluetooth権限を使用します。";
+"NSCameraUsageDescription" = "LumixFastは、USB-C経由でPanasonic Lumixカメラから写真を読み込むために外部デバイスへのアクセス権限を使用します。";
+"NSLocalNetworkUsageDescription" = "LumixFastは、Panasonic Lumixカメラの5GHz Wi-Fiホットスポット（192.168.54.1）に接続して写真を高速転送するためにローカルネットワーク権限を使用します。";
+"NSPhotoLibraryAddUsageDescription" = "LumixFastは、カメラのJPGおよびRW2 RAW原本（EXIFおよびRAW+JPGペアを含む）を写真ライブラリへ保存するために書き込み権限を使用します。";
+"NSPhotoLibraryUsageDescription" = "LumixFastは、Panasonic Lumixカメラから取り込んだ高解像度写真やRAW原本を保存・閲覧するために写真ライブラリへのアクセス権限を使用します。";

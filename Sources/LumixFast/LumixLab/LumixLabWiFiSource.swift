@@ -35,7 +35,7 @@ public final class LumixLabWiFiSource: CameraPhotoSource, @unchecked Sendable {
     private let stateLock = NSLock()
     private let clientUUID: UUID
 
-    private var _state: CameraConnectionState = .disconnected(reason: "请通过蓝牙配对或连接 Lumix 相机")
+    private var _state: CameraConnectionState = .disconnected(reason: L10n.tr("source.lab.initial_disconnected"))
     private var _workflowState: LumixLabWorkflowState = .unpaired
     private var _latestDeviceStatus: CameraDeviceStatus?
     private var _currentSlot: SDSlot = .sd1
@@ -82,10 +82,10 @@ public final class LumixLabWiFiSource: CameraPhotoSource, @unchecked Sendable {
 
         if let paired = bleManager.pairedCamera {
             _workflowState = .waitingForPairedCamera(cameraName: paired.displayName)
-            _state = .disconnected(reason: "等待 \(paired.displayName) 蓝牙自动连接...")
+            _state = .disconnected(reason: L10n.tr("source.lab.waiting_paired", paired.displayName))
         } else {
             _workflowState = .unpaired
-            _state = .disconnected(reason: "点击“扫描附近相机”完成首次蓝牙配对")
+            _state = .disconnected(reason: L10n.tr("source.lab.scan_to_pair"))
         }
     }
 
@@ -130,7 +130,7 @@ public final class LumixLabWiFiSource: CameraPhotoSource, @unchecked Sendable {
         bleManager.unpairCamera()
         clearCatalogCache()
         updateWorkflow(.unpaired)
-        updateState(.disconnected(reason: "已解除蓝牙绑定，请重新扫描配对"))
+        updateState(.disconnected(reason: L10n.tr("source.lab.unpaired_disconnected")))
     }
 
     @MainActor
@@ -164,13 +164,13 @@ public final class LumixLabWiFiSource: CameraPhotoSource, @unchecked Sendable {
         if let telemetry = bleManager.telemetry, bleManager.isReady {
             let hasOnce = bleManager.pairedCamera?.hasConnectedWiFiOnce ?? false
             updateWorkflow(.bleReady(telemetry: telemetry, hasConnectedWiFiOnce: hasOnce))
-            updateState(.disconnected(reason: "蓝牙已连接（\(telemetry.displayName)），点击“连接”开启机内 Wi-Fi"))
+            updateState(.disconnected(reason: L10n.tr("source.lab.ble_connected_prompt", telemetry.displayName)))
         } else if let paired = bleManager.pairedCamera {
             updateWorkflow(.waitingForPairedCamera(cameraName: paired.displayName))
-            updateState(.disconnected(reason: "等待 \(paired.displayName) 蓝牙上线..."))
+            updateState(.disconnected(reason: L10n.tr("source.lab.waiting_online", paired.displayName)))
         } else {
             updateWorkflow(.unpaired)
-            updateState(.disconnected(reason: "请先配对一台支持 LUMIX Lab 的相机"))
+            updateState(.disconnected(reason: L10n.tr("source.lab.pair_first")))
         }
     }
 
@@ -183,7 +183,7 @@ public final class LumixLabWiFiSource: CameraPhotoSource, @unchecked Sendable {
         let (bleReady, cameraName, pairedExists, hasOnce) = await MainActor.run {
             (
                 bleManager.isReady,
-                bleManager.telemetry?.displayName ?? bleManager.pairedCamera?.displayName ?? "LUMIX 相机",
+                bleManager.telemetry?.displayName ?? bleManager.pairedCamera?.displayName ?? L10n.tr("common.lumix_camera"),
                 bleManager.pairedCamera != nil,
                 bleManager.pairedCamera?.hasConnectedWiFiOnce ?? false
             )
@@ -192,10 +192,10 @@ public final class LumixLabWiFiSource: CameraPhotoSource, @unchecked Sendable {
         guard bleReady else {
             if pairedExists {
                 await MainActor.run { bleManager.reconnectPairedCamera() }
-                throw CameraSourceError.protocolError("相机蓝牙尚未连上，请确认相机已开机且官方 LUMIX Lab 未在后台占用蓝牙")
+                throw CameraSourceError.protocolError(L10n.tr("source.lab.ble_not_connected"))
             } else {
                 await MainActor.run { bleManager.startManualScan() }
-                throw CameraSourceError.protocolError("请先在下方扫描并配对一台支持 LUMIX Lab 的相机")
+                throw CameraSourceError.protocolError(L10n.tr("source.lab.scan_and_pair_first"))
             }
         }
 
@@ -205,18 +205,18 @@ public final class LumixLabWiFiSource: CameraPhotoSource, @unchecked Sendable {
         do {
             // 1. Read Wi-Fi credentials & TLS certificate fingerprint over BLE
             updateWorkflow(.readingCredentials(cameraName: cameraName))
-            updateState(.connecting(detail: "蓝牙读取 \(cameraName) Wi-Fi 凭据..."))
+            updateState(.connecting(detail: L10n.tr("source.lab.reading_creds", cameraName)))
             let creds = try await bleManager.readWiFiCredentials()
             stateLock.withLock { _activeCredentials = creds }
 
             // 2. Ask camera to enable its internal Wi-Fi AP via ACTION_MODE=0x01
             updateWorkflow(.startingCameraAP(cameraName: cameraName, ssid: creds.ssid))
-            updateState(.connecting(detail: "蓝牙正在开启相机 Wi-Fi 热点..."))
+            updateState(.connecting(detail: L10n.tr("source.lab.starting_ap")))
             try await bleManager.enableCameraWiFiAP(timeoutSeconds: 12)
 
             // 3. Try system auto-join via NEHotspotConfigurationManager first (paid cert = 1-tap popup)
             updateWorkflow(.joiningHotspotAuto(ssid: creds.ssid))
-            updateState(.connecting(detail: "正在请求加入相机热点 \(creds.ssid)..."))
+            updateState(.connecting(detail: L10n.tr("source.lab.joining_hotspot", creds.ssid)))
 
             let autoJoined = await trySystemAutoJoinHotspot(credentials: creds)
             if autoJoined {
@@ -235,10 +235,10 @@ public final class LumixLabWiFiSource: CameraPhotoSource, @unchecked Sendable {
             //    immediately authenticates and opens the gallery!
             let isFirstTime = !hasOnce
             let notice = isFirstTime
-                ? "检测到免费签名/LiveContainer 环境：首次请在系统 Wi-Fi 粘贴密码连接，之后 iOS 会记住密码"
-                : "蓝牙已开启相机热点：户外请原地等待 3–6 秒自动连入；室内请下拉控制中心点选 \(creds.ssid)"
+                ? L10n.tr("source.lab.guide_first_time")
+                : L10n.tr("source.lab.guide_returning", creds.ssid)
             updateWorkflow(.awaitingHotspotJoin(credentials: creds, isFirstTime: isFirstTime, autoJoinNotice: notice))
-            updateState(.awaitingCameraApproval(prompt: "相机热点 \(creds.ssid) 已开启，等待手机连入..."))
+            updateState(.awaitingCameraApproval(prompt: L10n.tr("source.lab.hotspot_ready", creds.ssid)))
 
             try await waitForManualOrAutoHotspotJoin(credentials: creds)
         } catch is CancellationError {
@@ -290,13 +290,13 @@ public final class LumixLabWiFiSource: CameraPhotoSource, @unchecked Sendable {
             if let telemetry = bleManager.telemetry, bleManager.isReady {
                 let hasOnce = bleManager.pairedCamera?.hasConnectedWiFiOnce ?? false
                 updateWorkflow(.bleReady(telemetry: telemetry, hasConnectedWiFiOnce: hasOnce))
-                updateState(.disconnected(reason: "已关闭相机 Wi-Fi（蓝牙仍保持在线，可一键重连）"))
+                updateState(.disconnected(reason: L10n.tr("source.lab.disconnected_ble_alive")))
             } else if let paired = bleManager.pairedCamera {
                 updateWorkflow(.waitingForPairedCamera(cameraName: paired.displayName))
-                updateState(.disconnected(reason: "已断开 Wi-Fi，等待 \(paired.displayName) 蓝牙上线..."))
+                updateState(.disconnected(reason: L10n.tr("source.lab.disconnected_waiting_ble", paired.displayName)))
             } else {
                 updateWorkflow(.unpaired)
-                updateState(.disconnected(reason: "已断开连接"))
+                updateState(.disconnected(reason: L10n.tr("source.lab.disconnected")))
             }
         }
     }
@@ -310,7 +310,7 @@ public final class LumixLabWiFiSource: CameraPhotoSource, @unchecked Sendable {
 
         cancelCatalogStream()
         onLoadingProgress?(
-            CatalogLoadingProgress(isLoading: true, loadedCount: 0, totalCount: nil, message: "正在读取相机相册目录...")
+            CatalogLoadingProgress(isLoading: true, loadedCount: 0, totalCount: nil, message: L10n.tr("source.lab.loading_catalog"))
         )
 
         let slot = stateLock.withLock { _currentSlot }
@@ -338,7 +338,7 @@ public final class LumixLabWiFiSource: CameraPhotoSource, @unchecked Sendable {
         }
 
         onLoadingProgress?(
-            CatalogLoadingProgress(isLoading: true, loadedCount: 0, totalCount: totalCount, message: "正在拉取最新照片...")
+            CatalogLoadingProgress(isLoading: true, loadedCount: 0, totalCount: totalCount, message: L10n.tr("source.lab.loading_latest"))
         )
 
         let firstPageSize = 20
@@ -668,27 +668,27 @@ public final class LumixLabWiFiSource: CameraPhotoSource, @unchecked Sendable {
                 self.updateState(.disconnected(reason: reason))
             case .idle:
                 self.updateWorkflow(.unpaired)
-                self.updateState(.disconnected(reason: "点击“扫描附近相机”完成首次蓝牙配对"))
+                self.updateState(.disconnected(reason: L10n.tr("source.lab.scan_to_pair")))
             case .scanning:
                 self.updateWorkflow(.scanning(discovered: self.bleManager.discoveredCameras))
                 self.updateState(.discovering)
             case .waitingForCamera(let name):
                 self.updateWorkflow(.waitingForPairedCamera(cameraName: name))
-                self.updateState(.disconnected(reason: "等待 \(name) 蓝牙自动上线..."))
+                self.updateState(.disconnected(reason: L10n.tr("source.lab.waiting_online", name)))
             case .connecting(let name, let isFirst):
                 self.updateWorkflow(.bleConnecting(cameraName: name, isFirstPairing: isFirst))
-                self.updateState(.connecting(detail: "正在连接 \(name) 蓝牙..."))
+                self.updateState(.connecting(detail: L10n.tr("source.lab.connecting_ble", name)))
             case .handshaking(let name, let isFirst):
                 self.updateWorkflow(.bleHandshaking(cameraName: name, isFirstPairing: isFirst))
                 if isFirst {
-                    self.updateState(.awaitingCameraApproval(prompt: "请在 \(name) 相机屏幕上点击“是”确认蓝牙配对"))
+                    self.updateState(.awaitingCameraApproval(prompt: L10n.tr("source.lab.approve_pairing_on_camera", name)))
                 } else {
-                    self.updateState(.connecting(detail: "正在与 \(name) 蓝牙握手..."))
+                    self.updateState(.connecting(detail: L10n.tr("source.lab.handshaking_ble", name)))
                 }
             case .ready(let telemetry):
                 let hasOnce = self.bleManager.pairedCamera?.hasConnectedWiFiOnce ?? false
                 self.updateWorkflow(.bleReady(telemetry: telemetry, hasConnectedWiFiOnce: hasOnce))
-                self.updateState(.disconnected(reason: "蓝牙已就绪（\(telemetry.displayName)），点击“连接”自动开启机内 Wi-Fi"))
+                self.updateState(.disconnected(reason: L10n.tr("source.lab.ble_ready_prompt", telemetry.displayName)))
             }
         }
 
@@ -805,7 +805,7 @@ public final class LumixLabWiFiSource: CameraPhotoSource, @unchecked Sendable {
                         try? await Task.sleep(nanoseconds: 1_200_000_000)
                     }
                     if !Task.isCancelled {
-                        self.resolvePendingJoin(with: .failure(CameraSourceError.protocolError("等待手机连入相机热点超时（3 分钟），请重试")))
+                        self.resolvePendingJoin(with: .failure(CameraSourceError.protocolError(L10n.tr("source.lab.hotspot_join_timeout"))))
                     }
                 }
                 stateLock.withLock { _hotspotMonitorTask = task }
@@ -837,7 +837,7 @@ public final class LumixLabWiFiSource: CameraPhotoSource, @unchecked Sendable {
 
     private func authenticateAndComplete(host: String, credentials: LumixLabWiFiCredentials) async throws {
         updateWorkflow(.authenticatingHTTPS(host: host, ssid: credentials.ssid))
-        updateState(.connecting(detail: "已连入 \(credentials.ssid)，正在验证证书并鉴权..."))
+        updateState(.connecting(detail: L10n.tr("source.lab.verifying_cert", credentials.ssid)))
 
         try httpsClient.configure(host: host, pinnedFingerprint: credentials.certificateFingerprint)
         let friendlyName = await MainActor.run { LumixLabConstants.clientFriendlyName }
@@ -863,7 +863,7 @@ public final class LumixLabWiFiSource: CameraPhotoSource, @unchecked Sendable {
             sd1Inserted: telemetry.sd1Inserted,
             sd2Inserted: telemetry.sd2Inserted,
             totalContentCount: nil,
-            endpointDescription: "\(host) (蓝牙+HTTPS)"
+            endpointDescription: L10n.tr("source.lab.endpoint_desc", host)
         )
 
         stateLock.withLock {
@@ -897,7 +897,7 @@ public final class LumixLabWiFiSource: CameraPhotoSource, @unchecked Sendable {
                     let hasOnce = self.bleManager.pairedCamera?.hasConnectedWiFiOnce ?? false
                     self.updateWorkflow(.bleReady(telemetry: telemetry, hasConnectedWiFiOnce: hasOnce))
                 }
-                self.updateState(.disconnected(reason: "相机 Wi-Fi 已断开，点击“连接”重新开启热点"))
+                self.updateState(.disconnected(reason: L10n.tr("source.lab.wifi_lost")))
             }
         }
         monitor.start(queue: pathMonitorQueue)
@@ -1234,24 +1234,24 @@ public final class LumixLabWiFiSource: CameraPhotoSource, @unchecked Sendable {
         if let bleErr = error as? LumixLabBLEError {
             switch bleErr {
             case .actionModeRejected, .apActivationTimedOut:
-                return "请确保相机处于拍摄待机界面（退出菜单、回放或录像状态）后重试。"
+                return L10n.tr("source.lab.hint.shooting_standby")
             case .missingService:
-                return "如果这是 S5 / GH6 等旧代际机型，请点击下方切换到“手动直连”模式。"
+                return L10n.tr("source.lab.hint.legacy_camera")
             default:
-                return "请确认相机已开机，且未在后台连接官方 LUMIX Lab。"
+                return L10n.tr("source.lab.hint.camera_on_no_official_app")
             }
         }
         if let httpErr = error as? LumixLabHTTPError {
             switch httpErr {
             case .transport:
-                return "如开启了 VPN / 代理（包括 SideStore 的 LocalDevVPN），请先暂时关闭 VPN 后重试。"
+                return L10n.tr("source.lab.hint.disable_vpn")
             case .certificateMismatch:
-                return "请点击“取消”并重新通过蓝牙拉起相机热点，以刷新最新 TLS 证书指纹。"
+                return L10n.tr("source.lab.hint.refresh_tls")
             default:
-                return "请确认手机已连在相机热点上且未开启全局代理，然后重试。"
+                return L10n.tr("source.lab.hint.check_hotspot_proxy")
             }
         }
-        return "如开启了 VPN / 代理请先关闭；若相机正在菜单界面，请退出到拍摄画面后重试。"
+        return L10n.tr("source.lab.hint.default")
     }
 
     private static func sortedNewestFirst(_ items: [LumixLabGalleryItem]) -> [LumixLabGalleryItem] {

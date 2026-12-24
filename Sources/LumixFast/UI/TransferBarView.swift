@@ -48,7 +48,7 @@ public final class TransferBarView: UIView {
 
     private let importButton: UIButton = {
         let btn = LiquidGlass.makeButton(
-            title: "极速导入相册",
+            title: L10n.tr("transfer_bar.import_default"),
             systemImage: "arrow.down.circle.fill",
             role: .prominent,
             tint: .systemBlue
@@ -101,7 +101,7 @@ public final class TransferBarView: UIView {
 
     private let cancelButton: UIButton = {
         let btn = LiquidGlass.makeButton(
-            title: "取消",
+            title: L10n.tr("common.cancel"),
             systemImage: "xmark",
             role: .standard,
             tint: .systemRed,
@@ -185,7 +185,7 @@ public final class TransferBarView: UIView {
                 self.onFormatPreferenceChanged?(pref)
             }
         }
-        formatPopupButton.menu = UIMenu(title: "导入格式", children: actions)
+        formatPopupButton.menu = UIMenu(title: L10n.tr("format.menu_title"), children: actions)
     }
 
     @objc private func didTapImport() {
@@ -205,10 +205,10 @@ public final class TransferBarView: UIView {
         }
 
         let sizeText = ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file)
-        summaryLabel.text = "已选 \(count) 张 · 预计 \(sizeText)"
+        summaryLabel.text = L10n.tr("transfer_bar.selection_summary", count, sizeText)
         LiquidGlass.configure(
             importButton,
-            title: "导入 \(count) 张（\(preference.title)）",
+            title: L10n.tr("transfer_bar.import_count", count, preference.title),
             systemImage: "arrow.down.circle.fill",
             role: .prominent,
             tint: .systemBlue
@@ -221,7 +221,7 @@ public final class TransferBarView: UIView {
         activeStack.isHidden = false
 
         let done = snapshot.completedItems + snapshot.failedCount
-        progressTitleLabel.text = "正在导入 \(done)/\(snapshot.totalItems)"
+        progressTitleLabel.text = L10n.tr("transfer_bar.importing_progress", done, snapshot.totalItems)
         speedLabel.text = snapshot.formattedSpeed
         progressView.setProgress(Float(snapshot.fractionCompleted), animated: true)
 

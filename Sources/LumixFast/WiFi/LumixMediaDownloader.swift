@@ -506,7 +506,7 @@ public final class LumixMediaDownloader: NSObject, @unchecked Sendable {
                           let data, !data.isEmpty else {
                         let code = (response as? HTTPURLResponse)?.statusCode ?? -1
                         continuation.resume(
-                            throwing: CameraSourceError.downloadFailed("缩略图 HTTP \(code): \(request.url?.lastPathComponent ?? "")")
+                            throwing: CameraSourceError.downloadFailed(L10n.tr("error.download.thumb_http", code, request.url?.lastPathComponent ?? ""))
                         )
                         return
                     }
@@ -697,7 +697,7 @@ extension LumixMediaDownloader: URLSessionDownloadDelegate {
         } else {
             finishTask(
                 id: task.taskIdentifier,
-                result: .failure(CameraSourceError.downloadFailed("下载未产出临时文件"))
+                result: .failure(CameraSourceError.downloadFailed(L10n.tr("error.download.no_temp_file")))
             )
         }
     }

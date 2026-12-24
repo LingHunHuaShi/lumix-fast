@@ -50,7 +50,7 @@ public final class WiFiConnectFlowViewController: UIViewController {
 
     private let manualTitleLabel: UILabel = {
         let l = UILabel()
-        l.text = "手动直连相机 Wi-Fi"
+        l.text = L10n.tr("wifi_flow.manual.title")
         l.font = .systemFont(ofSize: 19, weight: .semibold)
         l.textColor = .label
         l.textAlignment = .center
@@ -59,7 +59,7 @@ public final class WiFiConnectFlowViewController: UIViewController {
 
     private let manualSubtitleLabel: UILabel = {
         let l = UILabel()
-        l.text = "兼容 S5 / GH6 / S5M2 等全系 Lumix 相机"
+        l.text = L10n.tr("wifi_flow.manual.subtitle")
         l.font = .systemFont(ofSize: 13, weight: .regular)
         l.textColor = .secondaryLabel
         l.textAlignment = .center
@@ -111,7 +111,7 @@ public final class WiFiConnectFlowViewController: UIViewController {
 
     private let manualConnectButton: UIButton = {
         let b = LiquidGlass.makeButton(
-            title: "连接 Lumix 相机",
+            title: L10n.tr("wifi_flow.manual.connect_button"),
             systemImage: "wifi",
             role: .prominent,
             tint: .systemBlue
@@ -122,7 +122,7 @@ public final class WiFiConnectFlowViewController: UIViewController {
 
     private let manualSettingsButton: UIButton = {
         let b = LiquidGlass.makeButton(
-            title: "打开系统设置",
+            title: L10n.tr("common.open_settings"),
             systemImage: "gear",
             role: .standard,
             tint: .systemBlue
@@ -133,7 +133,7 @@ public final class WiFiConnectFlowViewController: UIViewController {
 
     private let manualIPButton: UIButton = {
         let b = LiquidGlass.makeButton(
-            title: "设置相机 IP",
+            title: L10n.tr("wifi_flow.manual.ip_button"),
             systemImage: "network",
             role: .standard,
             tint: .label
@@ -146,7 +146,7 @@ public final class WiFiConnectFlowViewController: UIViewController {
         var cfg = UIButton.Configuration.plain()
         cfg.buttonSize = .small
         cfg.baseForegroundColor = .systemBlue
-        var attr = AttributedString("改用蓝牙自动开热点（LUMIX Lab 机型推荐）")
+        var attr = AttributedString(L10n.tr("wifi_flow.manual.switch_ble"))
         attr.font = .systemFont(ofSize: 13, weight: .medium)
         cfg.attributedTitle = attr
         return UIButton(configuration: cfg)
@@ -172,7 +172,7 @@ public final class WiFiConnectFlowViewController: UIViewController {
 
     public override func viewDidLoad() {
         super.viewDidLoad()
-        title = "Wi-Fi 连接"
+        title = L10n.tr("wifi_flow.title")
         navigationItem.largeTitleDisplayMode = .never
         view.backgroundColor = .systemGroupedBackground
 
@@ -279,19 +279,19 @@ public final class WiFiConnectFlowViewController: UIViewController {
         }
         bleGuideCard.onReconnectBLETapped = { [weak self] in
             self?.hub.labWiFiSource.reconnectBLE()
-            self?.showGlassToast("正在搜索已配对相机蓝牙...")
+            self?.showGlassToast(L10n.tr("wifi_flow.toast.reconnecting_ble"))
         }
         bleGuideCard.onConnectWiFiTapped = { [weak self] in
             self?.startBluetoothWiFiConnect()
         }
         bleGuideCard.onProbeHotspotNowTapped = { [weak self] in
             self?.hub.labWiFiSource.probeHotspotNow()
-            self?.showGlassToast("正在检测相机热点连通状态...")
+            self?.showGlassToast(L10n.tr("wifi_flow.toast.probing_hotspot"))
         }
         bleGuideCard.onCancelWiFiTapped = { [weak self] in
             guard let self else { return }
             self.hub.labWiFiSource.cancelWiFiSetup()
-            self.showGlassToast("已取消当前连接流程")
+            self.showGlassToast(L10n.tr("wifi_flow.toast.cancelled"))
         }
         bleGuideCard.onUnpairTapped = { [weak self] in
             self?.presentUnpairConfirmation()
@@ -301,9 +301,9 @@ public final class WiFiConnectFlowViewController: UIViewController {
                 guard let self else { return }
                 do {
                     try await self.hub.labWiFiSource.setWiFiFrequencyBand(band)
-                    self.showGlassToast("相机热点频段已切换为 \(band.displayName)")
+                    self.showGlassToast(L10n.tr("wifi_flow.toast.band_switched", band.displayName))
                 } catch {
-                    self.showGlassToast("切换频段失败: \(error.localizedDescription)")
+                    self.showGlassToast(L10n.tr("wifi_flow.toast.band_failed", error.localizedDescription))
                     self.bleGuideCard.render(state: self.hub.latestBLEWorkflowState)
                 }
             }
@@ -359,16 +359,16 @@ public final class WiFiConnectFlowViewController: UIViewController {
                 self?.hub.setWiFiMode(mode)
             }
         }
-        let modeSection = UIMenu(title: "Wi-Fi 连接方式", options: .displayInline, children: modeActions)
+        let modeSection = UIMenu(title: L10n.tr("wifi_mode.menu_title"), options: .displayInline, children: modeActions)
 
         var toolActions: [UIAction] = []
         if hub.wifiMode == .bluetoothLab {
-            toolActions.append(UIAction(title: "重新扫描并配对相机", image: UIImage(systemName: "magnifyingglass")) { [weak self] _ in
+            toolActions.append(UIAction(title: L10n.tr("wifi_flow.menu.rescan"), image: UIImage(systemName: "magnifyingglass")) { [weak self] _ in
                 self?.hub.labWiFiSource.startScanning()
             })
             if hub.labWiFiSource.bleManager.pairedCamera != nil {
                 toolActions.append(UIAction(
-                    title: "解除当前相机蓝牙绑定",
+                    title: L10n.tr("wifi_flow.menu.unpair"),
                     image: UIImage(systemName: "trash"),
                     attributes: .destructive
                 ) { [weak self] _ in
@@ -377,7 +377,7 @@ public final class WiFiConnectFlowViewController: UIViewController {
             }
         } else {
             toolActions.append(UIAction(
-                title: "设置相机 IP（\(hub.wifiSource.configuredHost)）",
+                title: L10n.tr("wifi_flow.menu.set_ip", hub.wifiSource.configuredHost),
                 image: UIImage(systemName: "network")
             ) { [weak self] _ in
                 self?.didTapEditIP()
@@ -405,13 +405,7 @@ public final class WiFiConnectFlowViewController: UIViewController {
     }
 
     private func refreshManualStepsText() {
-        manualStepsLabel.text = """
-        操作步骤：
-        1. 在 Lumix 相机菜单开启 Wi-Fi 热点（建议选择 5GHz 频段以获得最高速度）
-        2. 前往 iPhone「设置 → 无线局域网」连接相机热点
-        3. 返回本页点击「连接 Lumix 相机」（目标地址：\(hub.wifiSource.configuredHost)）
-        4. 首次连接时请在相机屏幕上点击「是」确认授权
-        """
+        manualStepsLabel.text = L10n.tr("wifi_flow.manual.steps", hub.wifiSource.configuredHost)
     }
 
     // MARK: - Connection Execution
@@ -443,7 +437,7 @@ public final class WiFiConnectFlowViewController: UIViewController {
         manualConnectButton.isEnabled = false
         manualStatusBanner.isHidden = false
         manualStatusSpinner.startAnimating()
-        manualStatusLabel.text = "正在连接 \(hub.wifiSource.configuredHost)..."
+        manualStatusLabel.text = L10n.tr("wifi_flow.manual.connecting", hub.wifiSource.configuredHost)
 
         hub.wifiSource.onStateChange = { [weak self] state in
             Task { @MainActor [weak self] in
@@ -492,8 +486,8 @@ public final class WiFiConnectFlowViewController: UIViewController {
 
     @objc private func didTapEditIP() {
         let alert = UIAlertController(
-            title: "设置相机 Wi-Fi IP",
-            message: "Lumix 相机机内热点默认 IP 为 192.168.54.1；若通过路由器连接可填写局域网 IP。",
+            title: L10n.tr("wifi_flow.ip_alert.title"),
+            message: L10n.tr("wifi_flow.ip_alert.message"),
             preferredStyle: .alert
         )
         alert.addTextField { [weak self] tf in
@@ -501,36 +495,36 @@ public final class WiFiConnectFlowViewController: UIViewController {
             tf.placeholder = "192.168.54.1"
             tf.keyboardType = .decimalPad
         }
-        alert.addAction(UIAlertAction(title: "恢复默认", style: .default) { [weak self] _ in
+        alert.addAction(UIAlertAction(title: L10n.tr("common.restore_default"), style: .default) { [weak self] _ in
             self?.hub.wifiSource.configuredHost = LumixSSDPDiscovery.defaultHotspotIP
             self?.refreshManualStepsText()
             self?.rebuildModeMenu()
-            self?.showGlassToast("已恢复默认 IP: 192.168.54.1")
+            self?.showGlassToast(L10n.tr("wifi_flow.ip_alert.restored"))
         })
-        alert.addAction(UIAlertAction(title: "保存", style: .default) { [weak self] _ in
+        alert.addAction(UIAlertAction(title: L10n.tr("common.save"), style: .default) { [weak self] _ in
             let text = alert.textFields?.first?.text ?? ""
             self?.hub.wifiSource.configuredHost = text
             self?.refreshManualStepsText()
             self?.rebuildModeMenu()
-            self?.showGlassToast("已保存相机 IP: \(self?.hub.wifiSource.configuredHost ?? "")")
+            self?.showGlassToast(L10n.tr("wifi_flow.ip_alert.saved", self?.hub.wifiSource.configuredHost ?? ""))
         })
-        alert.addAction(UIAlertAction(title: "取消", style: .cancel))
+        alert.addAction(UIAlertAction(title: L10n.tr("common.cancel"), style: .cancel))
         present(alert, animated: true)
     }
 
     private func presentUnpairConfirmation() {
-        let name = hub.labWiFiSource.bleManager.pairedCamera?.displayName ?? "当前相机"
+        let name = hub.labWiFiSource.bleManager.pairedCamera?.displayName ?? L10n.tr("common.current_camera")
         let alert = UIAlertController(
-            title: "解除蓝牙绑定？",
-            message: "解除后将清除本地保存的「\(name)」蓝牙配对记录，下次使用需重新扫描配对。",
+            title: L10n.tr("wifi_flow.unpair_alert.title"),
+            message: L10n.tr("wifi_flow.unpair_alert.message", name),
             preferredStyle: .alert
         )
-        alert.addAction(UIAlertAction(title: "解除绑定", style: .destructive) { [weak self] _ in
+        alert.addAction(UIAlertAction(title: L10n.tr("wifi_flow.unpair_alert.confirm"), style: .destructive) { [weak self] _ in
             self?.hub.labWiFiSource.unpairCamera()
             self?.rebuildModeMenu()
-            self?.showGlassToast("已解除「\(name)」蓝牙绑定")
+            self?.showGlassToast(L10n.tr("wifi_flow.unpair_alert.done", name))
         })
-        alert.addAction(UIAlertAction(title: "取消", style: .cancel))
+        alert.addAction(UIAlertAction(title: L10n.tr("common.cancel"), style: .cancel))
         present(alert, animated: true)
     }
 }

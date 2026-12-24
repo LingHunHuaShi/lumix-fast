@@ -4,6 +4,14 @@ options:
   deploymentTarget:
     iOS: "17.0"
   xcodeVersion: "16.0"
+  developmentLanguage: en
+  knownRegions:
+    - en
+    - zh-Hans
+    - es
+    - fr
+    - ja
+    - Base
 settings:
   base:
     SWIFT_VERSION: "6.0"

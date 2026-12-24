@@ -151,11 +151,11 @@ public final class WiFiCameraSource: CameraPhotoSource, @unchecked Sendable {
                     "DDD(复用直连缓存): model=\(ddd.modelNumber) friendly=\(ddd.friendlyName) fw=\(ddd.firmwareVersion ?? "?") cap=\(ddd.camCapability ?? "none") cds=\(ddd.cdsControlURL.absoluteString)"
                 )
             } else {
-                updateState(.connecting(detail: "读取相机信息 (\(targetHost))..."))
+                updateState(.connecting(detail: L10n.tr("source.wifi.reading_info", targetHost)))
                 ddd = try await commandActor.fetchDDD(dddURL: targetDDDURL, cameraHost: targetHost)
             }
 
-            updateState(.connecting(detail: "正在与 \(ddd.friendlyName) 加密握手..."))
+            updateState(.connecting(detail: L10n.tr("source.wifi.handshaking", ddd.friendlyName)))
             let clientUUID = LumixCrypto.persistentClientUUID()
             _ = try await commandActor.handshake(
                 cameraHost: targetHost,
@@ -164,12 +164,12 @@ public final class WiFiCameraSource: CameraPhotoSource, @unchecked Sendable {
                 deviceName: LumixCrypto.defaultDeviceName,
                 onAwaitingApproval: { [weak self] in
                     self?.updateState(.awaitingCameraApproval(
-                        prompt: "请在 \(ddd.friendlyName) 相机屏幕上点击“是”允许连接"
+                        prompt: L10n.tr("source.wifi.approve_on_camera", ddd.friendlyName)
                     ))
                 }
             )
 
-            updateState(.connecting(detail: "切换回放模式并启用 RAW 传输..."))
+            updateState(.connecting(detail: L10n.tr("source.wifi.entering_playback")))
             let (camState, contentInfo) = try await commandActor.postHandshakeInit(
                 cameraHost: targetHost,
                 deviceName: LumixCrypto.defaultDeviceName
@@ -245,7 +245,7 @@ public final class WiFiCameraSource: CameraPhotoSource, @unchecked Sendable {
             _cachedCatalogTotalCount = 0
         }
         onLoadingProgress?(.idle)
-        updateState(.disconnected(reason: "已断开 Wi-Fi 连接"))
+        updateState(.disconnected(reason: L10n.tr("source.wifi.disconnected")))
         DebugLogger.shared.info("WiFi", "已主动断开连接")
     }
 
@@ -293,7 +293,7 @@ public final class WiFiCameraSource: CameraPhotoSource, @unchecked Sendable {
                 isLoading: true,
                 loadedCount: 0,
                 totalCount: knownTotal > 0 ? knownTotal : nil,
-                message: "正在拉取最新照片..."
+                message: L10n.tr("source.wifi.loading_latest")
             )
         )
 
@@ -1091,10 +1091,10 @@ public final class WiFiCameraSource: CameraPhotoSource, @unchecked Sendable {
         // Step 2: Session timed out while suspended -> silently re-handshake using persistent clientUUID
         // (camera auto-approves without prompting) while keeping the gallery intact on screen.
         DebugLogger.shared.info("WiFi", "原会话已休眠超时，尝试静默恢复握手并复用照片缓存...")
-        let reconnected = await attemptSilentReconnectWithCacheReuse(reason: "正在恢复 Wi-Fi 会话", showReconnectingBanner: false)
+        let reconnected = await attemptSilentReconnectWithCacheReuse(reason: L10n.tr("source.wifi.restoring_session"), showReconnectingBanner: false)
         if !reconnected && !Task.isCancelled && !isUserDisconnected() && !isInBackground() {
             await setBackgroundCatalogPausedAsync(false)
-            markSessionLost(reason: "相机 Wi-Fi 已断开，请检查热点后重新连接")
+            markSessionLost(reason: L10n.tr("source.wifi.connection_lost"))
         }
     }
 
@@ -1186,7 +1186,7 @@ public final class WiFiCameraSource: CameraPhotoSource, @unchecked Sendable {
             deviceName: LumixCrypto.defaultDeviceName,
             onAwaitingApproval: { [weak self] in
                 self?.updateState(.awaitingCameraApproval(
-                    prompt: "请在 \(ddd.friendlyName) 相机屏幕上点击“是”允许连接"
+                    prompt: L10n.tr("source.wifi.approve_on_camera", ddd.friendlyName)
                 ))
             }
         )
@@ -1326,9 +1326,9 @@ public final class WiFiCameraSource: CameraPhotoSource, @unchecked Sendable {
 
     private func attemptForegroundAutoReconnect() async {
         guard !Task.isCancelled, !isUserDisconnected(), !isInBackground() else { return }
-        let reconnected = await attemptSilentReconnectWithCacheReuse(reason: "心跳超时", showReconnectingBanner: true)
+        let reconnected = await attemptSilentReconnectWithCacheReuse(reason: L10n.tr("source.wifi.heartbeat_timeout"), showReconnectingBanner: true)
         if !reconnected && !Task.isCancelled && !isUserDisconnected() && !isInBackground() {
-            markSessionLost(reason: "相机 Wi-Fi 已断开，请检查热点后重新连接")
+            markSessionLost(reason: L10n.tr("source.wifi.connection_lost"))
         }
     }
 

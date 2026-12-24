@@ -354,7 +354,7 @@ public final class PhotoPreviewPagerViewController: UIViewController {
 
     private let selectButton: UIButton = {
         LiquidGlass.makeButton(
-            title: "勾选",
+            title: L10n.tr("preview.select"),
             systemImage: "circle",
             role: .standard,
             tint: .white
@@ -363,7 +363,7 @@ public final class PhotoPreviewPagerViewController: UIViewController {
 
     private let importButton: UIButton = {
         LiquidGlass.makeButton(
-            title: "导入这张",
+            title: L10n.tr("preview.import_single"),
             systemImage: "arrow.down.circle.fill",
             role: .prominent,
             tint: .systemBlue
@@ -642,7 +642,7 @@ public final class PhotoPreviewPagerViewController: UIViewController {
         importButton.isEnabled = false
         LiquidGlass.configure(
             importButton,
-            title: "正在导入...",
+            title: L10n.tr("preview.importing"),
             systemImage: "arrow.down.circle",
             role: .prominent,
             tint: .systemBlue
@@ -655,7 +655,7 @@ public final class PhotoPreviewPagerViewController: UIViewController {
             self.importButton.isEnabled = true
             LiquidGlass.configure(
                 self.importButton,
-                title: ok ? "已导入 ✓" : "重试导入",
+                title: ok ? L10n.tr("preview.imported") : L10n.tr("preview.retry_import"),
                 systemImage: ok ? "checkmark.circle.fill" : "arrow.down.circle.fill",
                 role: .prominent,
                 tint: ok ? .systemGreen : .systemBlue
@@ -701,13 +701,15 @@ public final class PhotoPreviewPagerViewController: UIViewController {
 
         LiquidGlass.configure(
             selectButton,
-            title: selected ? "已勾选" : "勾选",
+            title: selected ? L10n.tr("preview.selected") : L10n.tr("preview.select"),
             systemImage: selected ? "checkmark.circle.fill" : "circle",
             role: selected ? .prominent : .standard,
             tint: selected ? .systemBlue : .white
         )
 
-        let importTitle = isPair ? "导入 \(activePref.title)" : "导入 \(item.format.badgeText)"
+        let importTitle = isPair
+            ? L10n.tr("preview.import_format", activePref.title)
+            : L10n.tr("preview.import_format", item.format.badgeText)
         LiquidGlass.configure(
             importButton,
             title: importTitle,

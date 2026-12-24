@@ -5,6 +5,7 @@ import UIKit
 @MainActor
 public final class SettingsViewController: UITableViewController {
     private enum Section: Int, CaseIterable {
+        case general
         case connection
         case storage
         case diagnostics
@@ -12,25 +13,32 @@ public final class SettingsViewController: UITableViewController {
 
         var headerTitle: String? {
             switch self {
-            case .connection: return "无线与连接"
-            case .storage: return "导入与存储"
-            case .diagnostics: return "诊断与调试"
-            case .about: return "关于"
+            case .general: return L10n.tr("settings.section.general")
+            case .connection: return L10n.tr("settings.section.connection")
+            case .storage: return L10n.tr("settings.section.storage")
+            case .diagnostics: return L10n.tr("settings.section.diagnostics")
+            case .about: return L10n.tr("settings.section.about")
             }
         }
 
         var footerTitle: String? {
             switch self {
+            case .general:
+                return L10n.tr("settings.footer.general")
             case .connection:
-                return "蓝牙自动开热点支持 S5M2 / S5M2X / S9 / G9II / GH7 / S1II 等 LUMIX Lab 机型；旧款机身可切回手动直连。"
+                return L10n.tr("settings.footer.connection")
             case .storage:
-                return "更多偏好设置将随后续版本逐步扩展。"
+                return L10n.tr("settings.footer.storage")
             case .diagnostics:
-                return "实时记录蓝牙、Wi-Fi 热点、HTTPS 鉴权与 USB 传输日志，方便排查连接问题。"
+                return L10n.tr("settings.footer.diagnostics")
             case .about:
                 return nil
             }
         }
+    }
+
+    private enum GeneralRow: Int, CaseIterable {
+        case language
     }
 
     private enum ConnectionRow: Int, CaseIterable {
@@ -81,7 +89,7 @@ public final class SettingsViewController: UITableViewController {
 
     public override func viewDidLoad() {
         super.viewDidLoad()
-        title = "设置"
+        title = L10n.tr("tab.settings")
         navigationItem.largeTitleDisplayMode = .always
         tableView.register(UITableViewCell.self, forCellReuseIdentifier: "SettingCell")
         logCount = DebugLogger.shared.allEntries().count
@@ -161,6 +169,7 @@ public final class SettingsViewController: UITableViewController {
     public override func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
         guard let sec = Section(rawValue: section) else { return 0 }
         switch sec {
+        case .general: return GeneralRow.allCases.count
         case .connection: return ConnectionRow.allCases.count
         case .storage: return StorageRow.allCases.count
         case .diagnostics: return DiagnosticsRow.allCases.count
@@ -185,6 +194,22 @@ public final class SettingsViewController: UITableViewController {
         guard let section = Section(rawValue: indexPath.section) else { return cell }
 
         switch section {
+        case .general:
+            guard let row = GeneralRow(rawValue: indexPath.row) else { return cell }
+            switch row {
+            case .language:
+                var cfg = UIListContentConfiguration.valueCell()
+                cfg.image = UIImage(systemName: "globe")
+                cfg.imageProperties.tintColor = .systemBlue
+                cfg.text = L10n.tr("settings.row.language")
+                cell.contentConfiguration = cfg
+                cell.selectionStyle = .none
+                cell.accessoryView = makePopupAccessory(
+                    title: L10n.currentLanguage.shortDisplayName,
+                    menu: buildLanguageMenu()
+                )
+            }
+
         case .connection:
             guard let row = ConnectionRow(rawValue: indexPath.row) else { return cell }
             switch row {
@@ -192,7 +217,7 @@ public final class SettingsViewController: UITableViewController {
                 var cfg = UIListContentConfiguration.valueCell()
                 cfg.image = UIImage(systemName: "wifi")
                 cfg.imageProperties.tintColor = .systemBlue
-                cfg.text = "Wi-Fi 连接方式"
+                cfg.text = L10n.tr("settings.row.wifi_mode")
                 cell.contentConfiguration = cfg
                 cell.selectionStyle = .none
                 cell.accessoryView = makePopupAccessory(
@@ -203,15 +228,15 @@ public final class SettingsViewController: UITableViewController {
                 var cfg = UIListContentConfiguration.valueCell()
                 cfg.image = UIImage(systemName: "dot.radiowaves.left.and.right")
                 cfg.imageProperties.tintColor = .systemIndigo
-                cfg.text = "蓝牙已配对相机"
-                cfg.secondaryText = hub.labWiFiSource.bleManager.pairedCamera?.displayName ?? "未配对"
+                cfg.text = L10n.tr("settings.row.paired_camera")
+                cfg.secondaryText = hub.labWiFiSource.bleManager.pairedCamera?.displayName ?? L10n.tr("settings.row.paired_camera.none")
                 cell.contentConfiguration = cfg
                 cell.accessoryType = .disclosureIndicator
             case .manualCameraIP:
                 var cfg = UIListContentConfiguration.valueCell()
                 cfg.image = UIImage(systemName: "network")
                 cfg.imageProperties.tintColor = .systemTeal
-                cfg.text = "手动模式相机 IP"
+                cfg.text = L10n.tr("settings.row.manual_ip")
                 cfg.secondaryText = hub.wifiSource.configuredHost
                 cell.contentConfiguration = cfg
                 cell.accessoryType = .disclosureIndicator
@@ -219,7 +244,7 @@ public final class SettingsViewController: UITableViewController {
                 var cfg = UIListContentConfiguration.cell()
                 cfg.image = UIImage(systemName: "questionmark.circle")
                 cfg.imageProperties.tintColor = .systemOrange
-                cfg.text = "相机连接指南"
+                cfg.text = L10n.tr("settings.row.connection_guide")
                 cell.contentConfiguration = cfg
                 cell.accessoryType = .disclosureIndicator
             }
@@ -231,7 +256,7 @@ public final class SettingsViewController: UITableViewController {
                 var cfg = UIListContentConfiguration.valueCell()
                 cfg.image = UIImage(systemName: "photo.on.rectangle.angled")
                 cfg.imageProperties.tintColor = .systemBlue
-                cfg.text = "导入目标相册"
+                cfg.text = L10n.tr("settings.row.album_target")
                 cell.contentConfiguration = cfg
                 cell.selectionStyle = .none
                 cell.accessoryView = makePopupAccessory(
@@ -244,26 +269,28 @@ public final class SettingsViewController: UITableViewController {
                 var cfg = UIListContentConfiguration.subtitleCell()
                 cfg.image = UIImage(systemName: "internaldrive")
                 cfg.imageProperties.tintColor = .systemPurple
-                cfg.text = "缩略图本地缓存"
-                cfg.secondaryText = (capMB == 0) ? "已关闭（仅内存）" : "已用 \(usedText)"
+                cfg.text = L10n.tr("settings.row.thumbnail_cache")
+                cfg.secondaryText = (capMB == 0)
+                    ? L10n.tr("settings.row.thumbnail_cache.off")
+                    : L10n.tr("settings.row.thumbnail_cache.used", usedText)
                 cfg.secondaryTextProperties.color = .secondaryLabel
                 cell.contentConfiguration = cfg
                 cell.selectionStyle = .none
                 cell.accessoryView = makePopupAccessory(
-                    title: (capMB == 0) ? "关闭" : "\(capMB) MB",
+                    title: (capMB == 0) ? L10n.tr("common.off") : "\(capMB) MB",
                     menu: buildCacheLimitMenu()
                 )
             case .clearThumbnailCache:
                 var cfg = UIListContentConfiguration.cell()
                 cfg.image = UIImage(systemName: "trash")
                 cfg.imageProperties.tintColor = .systemOrange
-                cfg.text = "清空缩略图缓存"
+                cfg.text = L10n.tr("settings.row.clear_cache")
                 cell.contentConfiguration = cfg
             case .resetImportHistory:
                 var cfg = UIListContentConfiguration.cell()
                 cfg.image = UIImage(systemName: "arrow.counterclockwise")
                 cfg.imageProperties.tintColor = .systemRed
-                cfg.text = "重置已导入记录"
+                cfg.text = L10n.tr("settings.row.reset_history")
                 cfg.textProperties.color = .systemRed
                 cell.contentConfiguration = cfg
             }
@@ -272,8 +299,8 @@ public final class SettingsViewController: UITableViewController {
             var cfg = UIListContentConfiguration.valueCell()
             cfg.image = UIImage(systemName: "terminal")
             cfg.imageProperties.tintColor = .systemGreen
-            cfg.text = "Debug 日志"
-            cfg.secondaryText = "\(logCount) 条"
+            cfg.text = L10n.tr("settings.row.debug_log")
+            cfg.secondaryText = L10n.tr("settings.row.debug_log.count", logCount)
             cell.contentConfiguration = cfg
             cell.accessoryType = .disclosureIndicator
 
@@ -281,7 +308,7 @@ public final class SettingsViewController: UITableViewController {
             var cfg = UIListContentConfiguration.valueCell()
             cfg.image = UIImage(systemName: "info.circle")
             cfg.imageProperties.tintColor = .secondaryLabel
-            cfg.text = "版本"
+            cfg.text = L10n.tr("settings.row.version")
             let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
             let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1"
             cfg.secondaryText = "\(ver) (\(build))"
@@ -299,6 +326,9 @@ public final class SettingsViewController: UITableViewController {
         guard let section = Section(rawValue: indexPath.section) else { return }
 
         switch section {
+        case .general:
+            break
+
         case .connection:
             guard let row = ConnectionRow(rawValue: indexPath.row) else { return }
             switch row {
@@ -323,7 +353,7 @@ public final class SettingsViewController: UITableViewController {
                     try? await Task.sleep(nanoseconds: 150_000_000)
                     self?.refreshDiskUsage()
                 }
-                showGlassToast("已清空全部缩略图缓存")
+                showGlassToast(L10n.tr("settings.toast.cache_cleared"))
             case .resetImportHistory:
                 presentResetImportHistoryAlert()
             }
@@ -355,6 +385,31 @@ public final class SettingsViewController: UITableViewController {
         return btn
     }
 
+    private func buildLanguageMenu() -> UIMenu {
+        let current = L10n.currentLanguage
+        let systemAction = UIAction(
+            title: AppLanguage.system.nativeDisplayName,
+            state: (current == .system) ? .on : .off
+        ) { _ in
+            L10n.setLanguage(.system)
+        }
+        let concreteActions = AppLanguage.supportedLanguages.map { lang in
+            UIAction(
+                title: lang.nativeDisplayName,
+                state: (current == lang) ? .on : .off
+            ) { _ in
+                L10n.setLanguage(lang)
+            }
+        }
+        return UIMenu(
+            title: L10n.tr("settings.language.menu_title"),
+            children: [
+                UIMenu(title: "", options: .displayInline, children: [systemAction]),
+                UIMenu(title: "", options: .displayInline, children: concreteActions)
+            ]
+        )
+    }
+
     private func buildWiFiModeMenu() -> UIMenu {
         let actions = WiFiConnectionMode.allCases.map { mode in
             UIAction(
@@ -362,10 +417,10 @@ public final class SettingsViewController: UITableViewController {
                 state: (mode == hub.wifiMode) ? .on : .off
             ) { [weak self] _ in
                 self?.hub.setWiFiMode(mode)
-                self?.showGlassToast("Wi-Fi 连接方式已设为：\(mode.shortTitle)")
+                self?.showGlassToast(L10n.tr("settings.toast.wifi_mode_set", mode.shortTitle))
             }
         }
-        return UIMenu(title: "Wi-Fi 连接方式", children: actions)
+        return UIMenu(title: L10n.tr("wifi_mode.menu_title"), children: actions)
     }
 
     private func buildAlbumTargetMenu() -> UIMenu {
@@ -380,10 +435,10 @@ public final class SettingsViewController: UITableViewController {
                     at: [IndexPath(row: StorageRow.albumTarget.rawValue, section: Section.storage.rawValue)],
                     with: .none
                 )
-                self?.showGlassToast("导入目标相册：\(target.displayTitle)")
+                self?.showGlassToast(L10n.tr("settings.toast.album_target_set", target.displayTitle))
             }
         }
-        return UIMenu(title: "导入目标相册", children: actions)
+        return UIMenu(title: L10n.tr("settings.row.album_target"), children: actions)
     }
 
     private func buildCacheLimitMenu() -> UIMenu {
@@ -391,9 +446,9 @@ public final class SettingsViewController: UITableViewController {
         var actions: [UIAction] = ImageThumbnailCache.presetDiskLimitsMB.map { mb in
             let label: String
             if mb == 0 {
-                label = "关闭本地缓存（仅内存）"
+                label = L10n.tr("settings.cache.option_off")
             } else if mb == ImageThumbnailCache.defaultDiskLimitMB {
-                label = "\(mb) MB（推荐）"
+                label = L10n.tr("settings.cache.option_recommended", mb)
             } else {
                 label = "\(mb) MB"
             }
@@ -410,25 +465,27 @@ public final class SettingsViewController: UITableViewController {
                     try? await Task.sleep(nanoseconds: 150_000_000)
                     self?.refreshDiskUsage()
                 }
-                self?.showGlassToast(mb == 0 ? "已关闭缩略图本地缓存" : "缓存上限已设为 \(mb) MB")
+                self?.showGlassToast(
+                    mb == 0 ? L10n.tr("settings.cache.toast_disabled") : L10n.tr("settings.cache.toast_set", mb)
+                )
             }
         }
         let isCustom = !ImageThumbnailCache.presetDiskLimitsMB.contains(currentCap)
         actions.append(UIAction(
-            title: isCustom ? "自定义容量（当前 \(currentCap) MB）..." : "自定义容量 (MB)...",
+            title: isCustom ? L10n.tr("settings.cache.option_custom_current", currentCap) : L10n.tr("settings.cache.option_custom"),
             image: UIImage(systemName: "slider.horizontal.3"),
             state: isCustom ? .on : .off
         ) { [weak self] _ in
             self?.presentCustomCacheLimitAlert()
         })
-        return UIMenu(title: "缩略图本地缓存上限", children: actions)
+        return UIMenu(title: L10n.tr("settings.cache.menu_title"), children: actions)
     }
 
     private func shortAlbumTitle(_ target: ImportAlbumTarget) -> String {
         switch target {
         case .lumixFast: return "LumixFast"
         case .lumixLab: return "LUMIX Lab"
-        case .systemOnly: return "仅系统相册"
+        case .systemOnly: return L10n.tr("album_target.system_only_short")
         }
     }
 
@@ -436,28 +493,28 @@ public final class SettingsViewController: UITableViewController {
 
     private func presentPairedCameraSheet(sourceIndexPath: IndexPath) {
         let paired = hub.labWiFiSource.bleManager.pairedCamera
-        let title = paired.map { "蓝牙相机：\($0.displayName)" } ?? "尚未配对蓝牙相机"
+        let title = paired.map { L10n.tr("settings.paired_sheet.title_paired", $0.displayName) } ?? L10n.tr("settings.paired_sheet.title_unpaired")
         var lines: [String] = []
         if let paired {
-            if let fw = paired.firmwareVersion, !fw.isEmpty { lines.append("固件版本：v\(fw)") }
-            if let ssid = paired.lastSSID, !ssid.isEmpty { lines.append("机内热点：\(ssid)") }
+            if let fw = paired.firmwareVersion, !fw.isEmpty { lines.append(L10n.tr("settings.paired_sheet.firmware", fw)) }
+            if let ssid = paired.lastSSID, !ssid.isEmpty { lines.append(L10n.tr("settings.paired_sheet.ssid", ssid)) }
         } else {
-            lines.append("请前往「传输 → Wi-Fi 无线连接」扫描并配对你的 Lumix 相机。")
+            lines.append(L10n.tr("settings.paired_sheet.unpaired_hint"))
         }
 
         let sheet = UIAlertController(title: title, message: lines.joined(separator: "\n"), preferredStyle: .actionSheet)
         if paired != nil {
-            sheet.addAction(UIAlertAction(title: "重新连接蓝牙", style: .default) { [weak self] _ in
+            sheet.addAction(UIAlertAction(title: L10n.tr("settings.paired_sheet.reconnect"), style: .default) { [weak self] _ in
                 self?.hub.labWiFiSource.reconnectBLE()
-                self?.showGlassToast("正在重新搜索已配对相机蓝牙...")
+                self?.showGlassToast(L10n.tr("settings.paired_sheet.reconnecting"))
             })
-            sheet.addAction(UIAlertAction(title: "解除蓝牙绑定", style: .destructive) { [weak self] _ in
+            sheet.addAction(UIAlertAction(title: L10n.tr("settings.paired_sheet.unpair"), style: .destructive) { [weak self] _ in
                 self?.hub.labWiFiSource.unpairCamera()
                 self?.tableView.reloadRows(at: [sourceIndexPath], with: .none)
-                self?.showGlassToast("已解除当前相机蓝牙绑定")
+                self?.showGlassToast(L10n.tr("settings.paired_sheet.unpaired"))
             })
         }
-        sheet.addAction(UIAlertAction(title: "取消", style: .cancel))
+        sheet.addAction(UIAlertAction(title: L10n.tr("common.cancel"), style: .cancel))
         if let popover = sheet.popoverPresentationController, let cell = tableView.cellForRow(at: sourceIndexPath) {
             popover.sourceView = cell
             popover.sourceRect = cell.bounds
@@ -467,8 +524,8 @@ public final class SettingsViewController: UITableViewController {
 
     private func presentManualIPAlert() {
         let alert = UIAlertController(
-            title: "设置手动模式相机 IP",
-            message: "Lumix 相机机内热点默认 IP 为 192.168.54.1；若通过路由器连接可填写局域网 IP。",
+            title: L10n.tr("settings.manual_ip.title"),
+            message: L10n.tr("wifi_flow.ip_alert.message"),
             preferredStyle: .alert
         )
         alert.addTextField { [weak self] tf in
@@ -476,43 +533,43 @@ public final class SettingsViewController: UITableViewController {
             tf.placeholder = "192.168.54.1"
             tf.keyboardType = .decimalPad
         }
-        alert.addAction(UIAlertAction(title: "恢复默认", style: .default) { [weak self] _ in
+        alert.addAction(UIAlertAction(title: L10n.tr("common.restore_default"), style: .default) { [weak self] _ in
             self?.hub.wifiSource.configuredHost = LumixSSDPDiscovery.defaultHotspotIP
             self?.tableView.reloadRows(
                 at: [IndexPath(row: ConnectionRow.manualCameraIP.rawValue, section: Section.connection.rawValue)],
                 with: .none
             )
-            self?.showGlassToast("已恢复默认 IP: 192.168.54.1")
+            self?.showGlassToast(L10n.tr("wifi_flow.ip_alert.restored"))
         })
-        alert.addAction(UIAlertAction(title: "保存", style: .default) { [weak self] _ in
+        alert.addAction(UIAlertAction(title: L10n.tr("common.save"), style: .default) { [weak self] _ in
             let text = alert.textFields?.first?.text ?? ""
             self?.hub.wifiSource.configuredHost = text
             self?.tableView.reloadRows(
                 at: [IndexPath(row: ConnectionRow.manualCameraIP.rawValue, section: Section.connection.rawValue)],
                 with: .none
             )
-            self?.showGlassToast("已保存相机 IP: \(self?.hub.wifiSource.configuredHost ?? "")")
+            self?.showGlassToast(L10n.tr("wifi_flow.ip_alert.saved", self?.hub.wifiSource.configuredHost ?? ""))
         })
-        alert.addAction(UIAlertAction(title: "取消", style: .cancel))
+        alert.addAction(UIAlertAction(title: L10n.tr("common.cancel"), style: .cancel))
         present(alert, animated: true)
     }
 
     private func presentCustomCacheLimitAlert() {
         let currentMB = ImageThumbnailCache.shared.diskLimitMB
         let alert = UIAlertController(
-            title: "自定义缩略图本地缓存上限",
-            message: "仅缓存用于网格快速显示的小缩略图（不含预览大图与原片）。输入 0 表示关闭，范围 0 ~ 4096 MB。",
+            title: L10n.tr("settings.cache.alert.title"),
+            message: L10n.tr("settings.cache.alert.message"),
             preferredStyle: .alert
         )
         alert.addTextField { tf in
             tf.text = "\(currentMB)"
-            tf.placeholder = "例如 150"
+            tf.placeholder = L10n.tr("settings.cache.alert.placeholder")
             tf.keyboardType = .numberPad
         }
-        alert.addAction(UIAlertAction(title: "保存", style: .default) { [weak self] _ in
+        alert.addAction(UIAlertAction(title: L10n.tr("common.save"), style: .default) { [weak self] _ in
             let raw = alert.textFields?.first?.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             guard let mb = Int(raw), mb >= 0 else {
-                self?.showGlassToast("请输入有效的数字（MB）")
+                self?.showGlassToast(L10n.tr("settings.cache.alert.invalid"))
                 return
             }
             let clamped = min(4096, mb)
@@ -525,45 +582,38 @@ public final class SettingsViewController: UITableViewController {
                 try? await Task.sleep(nanoseconds: 150_000_000)
                 self?.refreshDiskUsage()
             }
-            self?.showGlassToast(clamped == 0 ? "已关闭缩略图本地缓存" : "缓存上限已设为 \(clamped) MB")
+            self?.showGlassToast(
+                clamped == 0 ? L10n.tr("settings.cache.toast_disabled") : L10n.tr("settings.cache.toast_set", clamped)
+            )
         })
-        alert.addAction(UIAlertAction(title: "取消", style: .cancel))
+        alert.addAction(UIAlertAction(title: L10n.tr("common.cancel"), style: .cancel))
         present(alert, animated: true)
     }
 
     private func presentResetImportHistoryAlert() {
         let alert = UIAlertController(
-            title: "重置已导入记录？",
-            message: "仅清除 App 内的「已导入」去重标记，不会删除手机相册或相机 SD 卡中的任何照片。",
+            title: L10n.tr("settings.reset_history.title"),
+            message: L10n.tr("settings.reset_history.message"),
             preferredStyle: .alert
         )
-        alert.addAction(UIAlertAction(title: "重置", style: .destructive) { [weak self] _ in
+        alert.addAction(UIAlertAction(title: L10n.tr("common.reset"), style: .destructive) { [weak self] _ in
             Task { [weak self] in
                 await ImportHistoryStore.shared.clearAll()
                 self?.hub.notifyImportHistoryReset()
-                self?.showGlassToast("已重置导入去重记录")
+                self?.showGlassToast(L10n.tr("settings.reset_history.done"))
             }
         })
-        alert.addAction(UIAlertAction(title: "取消", style: .cancel))
+        alert.addAction(UIAlertAction(title: L10n.tr("common.cancel"), style: .cancel))
         present(alert, animated: true)
     }
 
     private func presentConnectionGuideAlert() {
-        let msg = """
-        【蓝牙自动开 Wi-Fi（LUMIX Lab · 推荐）】
-        • 兼容 S5M2 / S5M2X / S9 / G9II / GH7 / S1II / S1IIE / S1RII。
-        • 首次在相机进入「菜单 → 蓝牙 → 蓝牙功能 → 配对」，于「传输 → Wi-Fi」扫描配对一次即可。
-        • 免费侧载 / LiveContainer 环境下，首次连接复制密码加入一次热点（开启「自动加入」）；之后户外自动连入、室内下拉控制中心点一下热点即可。
-        • 若遇连接超时，请关闭 VPN（含 LocalDevVPN）及后台官方 LUMIX Lab。
-
-        【USB-C 有线链路】
-        • 相机菜单 → 设置 → IN/OUT → USB：
-          1. USB 供电 = 关 (OFF)
-          2. USB 模式 = PC(Storage)
-        • 插 UHS-II 读卡器选择卷目录可达 150–260 MB/s。
-        """
-        let alert = UIAlertController(title: "Lumix 相机连接指南", message: msg, preferredStyle: .alert)
-        alert.addAction(UIAlertAction(title: "知道了", style: .default))
+        let alert = UIAlertController(
+            title: L10n.tr("settings.guide.title"),
+            message: L10n.tr("settings.guide.message"),
+            preferredStyle: .alert
+        )
+        alert.addAction(UIAlertAction(title: L10n.tr("common.got_it"), style: .default))
         present(alert, animated: true)
     }
 }
