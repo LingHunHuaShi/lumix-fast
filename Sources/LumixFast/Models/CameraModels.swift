@@ -37,21 +37,28 @@ public enum SDSlot: String, Sendable, CaseIterable {
     }
 }
 
-/// Filter options shown in the gallery toolbar.
+/// Filter options shown in the gallery popup menu (paired with an independent "Unimported only" toggle).
 public enum PhotoFilter: Int, Sendable, CaseIterable {
     case all = 0
-    case unimported = 1
-    case jpg = 2
-    case raw = 3
-    case rawPlusJpg = 4
+    case raw = 1
+    case jpeg = 2
+    case video = 3
 
     public var title: String {
         switch self {
         case .all: return L10n.tr("filter.all")
-        case .unimported: return L10n.tr("filter.unimported")
-        case .jpg: return "JPG"
         case .raw: return "RAW"
-        case .rawPlusJpg: return "RAW+J"
+        case .jpeg: return "JPEG"
+        case .video: return L10n.tr("filter.video")
+        }
+    }
+
+    public var systemImage: String {
+        switch self {
+        case .all: return "square.grid.2x2"
+        case .raw: return "camera.aperture"
+        case .jpeg: return "photo"
+        case .video: return "video"
         }
     }
 }
@@ -65,10 +72,19 @@ public enum PhotoMediaFormat: String, Sendable, Hashable {
 
     public var badgeText: String {
         switch self {
-        case .jpg: return "JPG"
+        case .jpg: return "JPEG"
         case .raw: return "RAW"
         case .rawPlusJpg: return "RAW+J"
-        case .video: return "MOV"
+        case .video: return L10n.tr("filter.video")
+        }
+    }
+
+    /// Corner format badge shown over grid thumbnails (nil for plain JPEG and video, which uses a duration badge).
+    public var gridBadgeText: String? {
+        switch self {
+        case .raw: return "RAW"
+        case .rawPlusJpg: return "RAW+J"
+        case .jpg, .video: return nil
         }
     }
 
@@ -81,6 +97,41 @@ public enum PhotoMediaFormat: String, Sendable, Hashable {
     }
 }
 
+/// Shared duration formatting helper for camera and Photos library video items.
+public enum MediaDurationFormatter {
+    public static func format(seconds: TimeInterval) -> String {
+        let total = max(0, Int(seconds.rounded()))
+        let hours = total / 3600
+        let minutes = (total % 3600) / 60
+        let secs = total % 60
+        if hours > 0 {
+            return String(format: "%d:%02d:%02d", hours, minutes, secs)
+        }
+        return String(format: "%d:%02d", minutes, secs)
+    }
+
+    /// Normalizes camera strings like `"00:00:15"`, `"00:01:08"`, `"01:02:03"`, or `"15"` to concise `"0:15"` / `"1:08"`.
+    public static func normalizeCameraText(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return nil
+        }
+        let parts = trimmed.split(separator: ":").compactMap { Int($0) }
+        if parts.count == 3 {
+            let total = parts[0] * 3600 + parts[1] * 60 + parts[2]
+            return total > 0 ? format(seconds: TimeInterval(total)) : nil
+        }
+        if parts.count == 2 {
+            let total = parts[0] * 60 + parts[1]
+            return total > 0 ? format(seconds: TimeInterval(total)) : nil
+        }
+        if let secs = Double(trimmed), secs > 0 {
+            return format(seconds: secs)
+        }
+        return trimmed
+    }
+}
+
 /// User-selected download format preference when importing RAW+JPG pairs.
 public enum ImportFormatPreference: Int, Sendable, CaseIterable {
     case originalAll = 0
@@ -90,6 +141,14 @@ public enum ImportFormatPreference: Int, Sendable, CaseIterable {
     public var title: String {
         switch self {
         case .originalAll: return L10n.tr("format.original_all")
+        case .jpgOnly: return L10n.tr("format.jpg_only")
+        case .rawOnly: return L10n.tr("format.raw_only")
+        }
+    }
+
+    public var shortTitle: String {
+        switch self {
+        case .originalAll: return L10n.tr("format.original_short")
         case .jpgOnly: return L10n.tr("format.jpg_only")
         case .rawOnly: return L10n.tr("format.raw_only")
         }
@@ -147,6 +206,8 @@ public struct CameraPhotoItem: Sendable, Hashable {
     public let previewResource: PhotoResource?
     /// Optional video resource.
     public let videoResource: PhotoResource?
+    /// Optional normalized video duration text (e.g., `"0:15"`).
+    public let durationText: String?
 
     public init(
         id: String,
@@ -159,7 +220,8 @@ public struct CameraPhotoItem: Sendable, Hashable {
         rawResource: PhotoResource? = nil,
         thumbnailResource: PhotoResource? = nil,
         previewResource: PhotoResource? = nil,
-        videoResource: PhotoResource? = nil
+        videoResource: PhotoResource? = nil,
+        durationText: String? = nil
     ) {
         self.id = id
         self.title = title
@@ -172,6 +234,7 @@ public struct CameraPhotoItem: Sendable, Hashable {
         self.thumbnailResource = thumbnailResource
         self.previewResource = previewResource
         self.videoResource = videoResource
+        self.durationText = durationText
     }
 
     /// Total size in bytes across original files matching the chosen import preference.

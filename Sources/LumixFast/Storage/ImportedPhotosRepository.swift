@@ -1,3 +1,4 @@
+@preconcurrency import AVFoundation
 import Foundation
 import ImageIO
 import Photos
@@ -47,11 +48,11 @@ public enum ImportedPhotoFormat: String, Sendable, Hashable {
     case jpg
     case video
 
-    /// Badge text shown in the top-right corner of preview thumbnails (nil for plain JPEG).
+    /// Badge text shown in the top-right corner of preview thumbnails (nil for plain JPEG and video).
     public var badgeText: String? {
         switch self {
         case .raw: return "RAW"
-        case .rawPlusJpg: return "RAW+JPG"
+        case .rawPlusJpg: return "RAW+J"
         case .jpg, .video: return nil
         }
     }
@@ -60,25 +61,42 @@ public enum ImportedPhotoFormat: String, Sendable, Hashable {
         switch self {
         case .raw: return "RAW"
         case .rawPlusJpg: return "RAW+JPG"
-        case .jpg: return "JPG"
-        case .video: return "VIDEO"
+        case .jpg: return "JPEG"
+        case .video: return L10n.tr("filter.video")
         }
+    }
+
+    public var hasRAW: Bool {
+        self == .raw || self == .rawPlusJpg
+    }
+
+    public var hasJPG: Bool {
+        self == .jpg || self == .rawPlusJpg
     }
 }
 
-/// Filter options for the Imported Library toolbar.
+/// Filter options for the Imported Library menu (unified across Transfer and Albums).
 public enum ImportedPhotoFilter: Int, CaseIterable, Sendable {
     case all = 0
     case raw = 1
-    case rawPlusJpg = 2
-    case jpg = 3
+    case jpeg = 2
+    case video = 3
 
     public var title: String {
         switch self {
         case .all: return L10n.tr("filter.all")
         case .raw: return "RAW"
-        case .rawPlusJpg: return "RAW+JPG"
-        case .jpg: return "JPG"
+        case .jpeg: return "JPEG"
+        case .video: return L10n.tr("filter.video")
+        }
+    }
+
+    public var systemImage: String {
+        switch self {
+        case .all: return "square.grid.2x2"
+        case .raw: return "camera.aperture"
+        case .jpeg: return "photo"
+        case .video: return "video"
         }
     }
 }
@@ -317,7 +335,7 @@ public enum ImportedPhotosRepository {
             }
             let guardObj = ResumeGuard()
 
-            PHImageManager.default().requestImageDataAndOrientation(for: box.asset, options: options) { data, _, _, _ in
+            PHImageManager.default().requestImageDataAndOrientation(for: box.asset, options: options) { @Sendable data, _, _, _ in
                 guardObj.resumeOnce {
                     guard let data,
                           let source = CGImageSourceCreateWithData(data as CFData, nil),
@@ -373,5 +391,122 @@ public enum ImportedPhotosRepository {
                 }
             }
         }
+    }
+
+    /// Nonisolated wrapper around `PHPhotoLibrary.performChanges` for deleting assets.
+    /// Running outside `@MainActor` with an explicit `@Sendable` block prevents Swift 6's
+    /// SE-0423 dynamic main-actor isolation assertion (`_dispatch_assert_queue_fail` / SIGTRAP)
+    /// when PhotoKit invokes the change block on its private background serial queue.
+    public static func deleteAssets(_ assetBoxes: [SendablePHAsset]) async throws {
+        guard !assetBoxes.isEmpty else { return }
+        try await PHPhotoLibrary.shared().performChanges { @Sendable in
+            let assets = assetBoxes.map(\.asset)
+            PHAssetChangeRequest.deleteAssets(assets as NSFastEnumeration)
+        }
+    }
+
+    /// Nonisolated wrapper around `PHPhotoLibrary.performChanges` for toggling favorite status.
+    public static func setFavorite(_ isFavorite: Bool, for assetBox: SendablePHAsset) async throws {
+        try await PHPhotoLibrary.shared().performChanges { @Sendable in
+            let req = PHAssetChangeRequest(for: assetBox.asset)
+            req.isFavorite = isFavorite
+        }
+    }
+
+    /// Nonisolated high-quality `UIImage` loader for sharing photos without MainActor callback traps.
+    public static func loadShareImage(for box: SendablePHAsset) async -> UIImage? {
+        await withCheckedContinuation { continuation in
+            let options = PHImageRequestOptions()
+            options.version = .current
+            options.isNetworkAccessAllowed = true
+            options.deliveryMode = .highQualityFormat
+
+            final class ResumeGuard: @unchecked Sendable {
+                private let lock = NSLock()
+                private var resumed = false
+                func runOnce(_ block: () -> Void) {
+                    lock.lock()
+                    defer { lock.unlock() }
+                    guard !resumed else { return }
+                    resumed = true
+                    block()
+                }
+            }
+            let guardObj = ResumeGuard()
+
+            PHImageManager.default().requestImageDataAndOrientation(for: box.asset, options: options) { @Sendable data, _, _, _ in
+                guardObj.runOnce {
+                    continuation.resume(returning: data.flatMap { UIImage(data: $0) })
+                }
+            }
+        }
+    }
+
+    /// Nonisolated video file URL loader for sharing videos without MainActor callback traps.
+    public static func loadShareVideoURL(for box: SendablePHAsset) async -> URL? {
+        await withCheckedContinuation { continuation in
+            let options = PHVideoRequestOptions()
+            options.version = .current
+            options.isNetworkAccessAllowed = true
+            options.deliveryMode = .highQualityFormat
+
+            final class ResumeGuard: @unchecked Sendable {
+                private let lock = NSLock()
+                private var resumed = false
+                func runOnce(_ block: () -> Void) {
+                    lock.lock()
+                    defer { lock.unlock() }
+                    guard !resumed else { return }
+                    resumed = true
+                    block()
+                }
+            }
+            let guardObj = ResumeGuard()
+
+            PHImageManager.default().requestAVAsset(forVideo: box.asset, options: options) { @Sendable avAsset, _, _ in
+                guardObj.runOnce {
+                    let url = (avAsset as? AVURLAsset)?.url
+                    continuation.resume(returning: url)
+                }
+            }
+        }
+    }
+
+    /// Nonisolated `AVPlayerItem` loader for native `AVPlayerViewController` playback.
+    public static func loadPlayerItem(for box: SendablePHAsset) async -> SendableAVPlayerItem? {
+        await withCheckedContinuation { continuation in
+            let options = PHVideoRequestOptions()
+            options.version = .current
+            options.isNetworkAccessAllowed = true
+            options.deliveryMode = .automatic
+
+            final class ResumeGuard: @unchecked Sendable {
+                private let lock = NSLock()
+                private var resumed = false
+                func runOnce(_ block: () -> Void) {
+                    lock.lock()
+                    defer { lock.unlock() }
+                    guard !resumed else { return }
+                    resumed = true
+                    block()
+                }
+            }
+            let guardObj = ResumeGuard()
+
+            PHImageManager.default().requestPlayerItem(forVideo: box.asset, options: options) { @Sendable playerItem, _ in
+                let boxed = playerItem.map(SendableAVPlayerItem.init)
+                guardObj.runOnce {
+                    continuation.resume(returning: boxed)
+                }
+            }
+        }
+    }
+}
+
+/// Sendable box around `AVPlayerItem` for crossing PhotoKit's background callback safely in Swift 6.
+public struct SendableAVPlayerItem: @unchecked Sendable {
+    public let item: AVPlayerItem
+    public init(_ item: AVPlayerItem) {
+        self.item = item
     }
 }

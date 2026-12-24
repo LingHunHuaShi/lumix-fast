@@ -1,7 +1,7 @@
 import UIKit
 
-/// Native iOS `.insetGrouped` **设置** tab hosting wireless preferences, import & cache preferences,
-/// and the relocated full-screen **Debug 日志** entry.
+/// Native iOS `.insetGrouped` Settings tab combining uniform Apple Settings 29×29 rounded icon badges,
+/// the live 5-language switcher, inline native popup menus, and the relocated full-screen Debug Log entry.
 @MainActor
 public final class SettingsViewController: UITableViewController {
     private enum Section: Int, CaseIterable {
@@ -27,11 +27,7 @@ public final class SettingsViewController: UITableViewController {
                 return L10n.tr("settings.footer.general")
             case .connection:
                 return L10n.tr("settings.footer.connection")
-            case .storage:
-                return L10n.tr("settings.footer.storage")
-            case .diagnostics:
-                return L10n.tr("settings.footer.diagnostics")
-            case .about:
+            case .storage, .diagnostics, .about:
                 return nil
             }
         }
@@ -199,8 +195,7 @@ public final class SettingsViewController: UITableViewController {
             switch row {
             case .language:
                 var cfg = UIListContentConfiguration.valueCell()
-                cfg.image = UIImage(systemName: "globe")
-                cfg.imageProperties.tintColor = .systemBlue
+                cfg.image = LumixTheme.settingsIcon(systemName: "globe", backgroundColor: .systemBlue)
                 cfg.text = L10n.tr("settings.row.language")
                 cell.contentConfiguration = cfg
                 cell.selectionStyle = .none
@@ -215,8 +210,7 @@ public final class SettingsViewController: UITableViewController {
             switch row {
             case .wifiMode:
                 var cfg = UIListContentConfiguration.valueCell()
-                cfg.image = UIImage(systemName: "wifi")
-                cfg.imageProperties.tintColor = .systemBlue
+                cfg.image = LumixTheme.settingsIcon(systemName: "wifi", backgroundColor: .systemBlue)
                 cfg.text = L10n.tr("settings.row.wifi_mode")
                 cell.contentConfiguration = cfg
                 cell.selectionStyle = .none
@@ -226,24 +220,21 @@ public final class SettingsViewController: UITableViewController {
                 )
             case .pairedBluetoothCamera:
                 var cfg = UIListContentConfiguration.valueCell()
-                cfg.image = UIImage(systemName: "dot.radiowaves.left.and.right")
-                cfg.imageProperties.tintColor = .systemIndigo
+                cfg.image = LumixTheme.settingsIcon(systemName: "dot.radiowaves.left.and.right", backgroundColor: .systemIndigo)
                 cfg.text = L10n.tr("settings.row.paired_camera")
                 cfg.secondaryText = hub.labWiFiSource.bleManager.pairedCamera?.displayName ?? L10n.tr("settings.row.paired_camera.none")
                 cell.contentConfiguration = cfg
                 cell.accessoryType = .disclosureIndicator
             case .manualCameraIP:
                 var cfg = UIListContentConfiguration.valueCell()
-                cfg.image = UIImage(systemName: "network")
-                cfg.imageProperties.tintColor = .systemTeal
+                cfg.image = LumixTheme.settingsIcon(systemName: "network", backgroundColor: .systemTeal)
                 cfg.text = L10n.tr("settings.row.manual_ip")
                 cfg.secondaryText = hub.wifiSource.configuredHost
                 cell.contentConfiguration = cfg
                 cell.accessoryType = .disclosureIndicator
             case .connectionGuide:
                 var cfg = UIListContentConfiguration.cell()
-                cfg.image = UIImage(systemName: "questionmark.circle")
-                cfg.imageProperties.tintColor = .systemOrange
+                cfg.image = LumixTheme.settingsIcon(systemName: "questionmark", backgroundColor: .systemOrange)
                 cfg.text = L10n.tr("settings.row.connection_guide")
                 cell.contentConfiguration = cfg
                 cell.accessoryType = .disclosureIndicator
@@ -254,8 +245,7 @@ public final class SettingsViewController: UITableViewController {
             switch row {
             case .albumTarget:
                 var cfg = UIListContentConfiguration.valueCell()
-                cfg.image = UIImage(systemName: "photo.on.rectangle.angled")
-                cfg.imageProperties.tintColor = .systemBlue
+                cfg.image = LumixTheme.settingsIcon(systemName: "photo.on.rectangle", backgroundColor: .systemBlue)
                 cfg.text = L10n.tr("settings.row.album_target")
                 cell.contentConfiguration = cfg
                 cell.selectionStyle = .none
@@ -267,8 +257,7 @@ public final class SettingsViewController: UITableViewController {
                 let capMB = ImageThumbnailCache.shared.diskLimitMB
                 let usedText = ByteCountFormatter.string(fromByteCount: cachedDiskUsageBytes, countStyle: .file)
                 var cfg = UIListContentConfiguration.subtitleCell()
-                cfg.image = UIImage(systemName: "internaldrive")
-                cfg.imageProperties.tintColor = .systemPurple
+                cfg.image = LumixTheme.settingsIcon(systemName: "internaldrive", backgroundColor: .systemPurple)
                 cfg.text = L10n.tr("settings.row.thumbnail_cache")
                 cfg.secondaryText = (capMB == 0)
                     ? L10n.tr("settings.row.thumbnail_cache.off")
@@ -282,14 +271,12 @@ public final class SettingsViewController: UITableViewController {
                 )
             case .clearThumbnailCache:
                 var cfg = UIListContentConfiguration.cell()
-                cfg.image = UIImage(systemName: "trash")
-                cfg.imageProperties.tintColor = .systemOrange
+                cfg.image = LumixTheme.settingsIcon(systemName: "trash", backgroundColor: .systemOrange)
                 cfg.text = L10n.tr("settings.row.clear_cache")
                 cell.contentConfiguration = cfg
             case .resetImportHistory:
                 var cfg = UIListContentConfiguration.cell()
-                cfg.image = UIImage(systemName: "arrow.counterclockwise")
-                cfg.imageProperties.tintColor = .systemRed
+                cfg.image = LumixTheme.settingsIcon(systemName: "arrow.counterclockwise", backgroundColor: .systemRed)
                 cfg.text = L10n.tr("settings.row.reset_history")
                 cfg.textProperties.color = .systemRed
                 cell.contentConfiguration = cfg
@@ -297,8 +284,7 @@ public final class SettingsViewController: UITableViewController {
 
         case .diagnostics:
             var cfg = UIListContentConfiguration.valueCell()
-            cfg.image = UIImage(systemName: "terminal")
-            cfg.imageProperties.tintColor = .systemGreen
+            cfg.image = LumixTheme.settingsIcon(systemName: "terminal", backgroundColor: .systemGreen)
             cfg.text = L10n.tr("settings.row.debug_log")
             cfg.secondaryText = L10n.tr("settings.row.debug_log.count", logCount)
             cell.contentConfiguration = cfg
@@ -306,8 +292,7 @@ public final class SettingsViewController: UITableViewController {
 
         case .about:
             var cfg = UIListContentConfiguration.valueCell()
-            cfg.image = UIImage(systemName: "info.circle")
-            cfg.imageProperties.tintColor = .secondaryLabel
+            cfg.image = LumixTheme.settingsIcon(systemName: "info", backgroundColor: .systemGray)
             cfg.text = L10n.tr("settings.row.version")
             let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
             let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1"
@@ -339,7 +324,7 @@ public final class SettingsViewController: UITableViewController {
             case .manualCameraIP:
                 presentManualIPAlert()
             case .connectionGuide:
-                presentConnectionGuideAlert()
+                presentConnectionGuideSheet()
             }
 
         case .storage:
@@ -472,7 +457,9 @@ public final class SettingsViewController: UITableViewController {
         }
         let isCustom = !ImageThumbnailCache.presetDiskLimitsMB.contains(currentCap)
         actions.append(UIAction(
-            title: isCustom ? L10n.tr("settings.cache.option_custom_current", currentCap) : L10n.tr("settings.cache.option_custom"),
+            title: isCustom
+                ? L10n.tr("settings.cache.option_custom_current", currentCap)
+                : L10n.tr("settings.cache.option_custom"),
             image: UIImage(systemName: "slider.horizontal.3"),
             state: isCustom ? .on : .off
         ) { [weak self] _ in
@@ -493,11 +480,16 @@ public final class SettingsViewController: UITableViewController {
 
     private func presentPairedCameraSheet(sourceIndexPath: IndexPath) {
         let paired = hub.labWiFiSource.bleManager.pairedCamera
-        let title = paired.map { L10n.tr("settings.paired_sheet.title_paired", $0.displayName) } ?? L10n.tr("settings.paired_sheet.title_unpaired")
+        let title = paired.map { L10n.tr("settings.paired_sheet.title_paired", $0.displayName) }
+            ?? L10n.tr("settings.paired_sheet.title_unpaired")
         var lines: [String] = []
         if let paired {
-            if let fw = paired.firmwareVersion, !fw.isEmpty { lines.append(L10n.tr("settings.paired_sheet.firmware", fw)) }
-            if let ssid = paired.lastSSID, !ssid.isEmpty { lines.append(L10n.tr("settings.paired_sheet.ssid", ssid)) }
+            if let fw = paired.firmwareVersion, !fw.isEmpty {
+                lines.append(L10n.tr("settings.paired_sheet.firmware", fw))
+            }
+            if let ssid = paired.lastSSID, !ssid.isEmpty {
+                lines.append(L10n.tr("settings.paired_sheet.ssid", ssid))
+            }
         } else {
             lines.append(L10n.tr("settings.paired_sheet.unpaired_hint"))
         }
@@ -607,13 +599,11 @@ public final class SettingsViewController: UITableViewController {
         present(alert, animated: true)
     }
 
-    private func presentConnectionGuideAlert() {
-        let alert = UIAlertController(
-            title: L10n.tr("settings.guide.title"),
-            message: L10n.tr("settings.guide.message"),
-            preferredStyle: .alert
-        )
-        alert.addAction(UIAlertAction(title: L10n.tr("common.got_it"), style: .default))
-        present(alert, animated: true)
+    private func presentConnectionGuideSheet() {
+        let sections = ConnectionHelpSheets.wifiSections(
+            isBLEMode: true,
+            configuredHost: hub.wifiSource.configuredHost
+        ) + ConnectionHelpSheets.usbSections()
+        InfoSheetViewController.present(from: self, title: L10n.tr("settings.row.connection_guide"), sections: sections)
     }
 }

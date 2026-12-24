@@ -2,11 +2,9 @@ import UIKit
 
 /// Dedicated Wi-Fi connection flow screen pushed from `TransferHubViewController`.
 ///
-/// - In `.bluetoothLab` mode: hosts the full step-by-step `LumixBLEGuideCardView` (BLE pairing,
-///   5GHz band toggle, remote Wi-Fi AP activation, password copy, and TLS-verified auto-join detection).
-/// - In `.manualLegacy` mode: presents clean numbered manual hotspot instructions for older Lumix bodies.
-/// - Includes a native Navigation Bar popup menu (`ellipsis.circle`) for switching Wi-Fi modes,
-///   managing Bluetooth pairing, or configuring a custom camera IP.
+/// - `.bluetoothLab` mode: hosts the clean grouped `LumixBLEGuideCardView`.
+/// - `.manualLegacy` mode: minimal single-card direct connection with editable camera IP.
+/// - Top-right Navigation Bar hosts a `?` native `.medium()` help sheet and `...` mode/device menu.
 @MainActor
 public final class WiFiConnectFlowViewController: UIViewController {
     private let hub: CameraSessionHub
@@ -31,44 +29,26 @@ public final class WiFiConnectFlowViewController: UIViewController {
         return sv
     }()
 
-    private let manualCard: UIView = {
+    private let manualStack: UIStackView = {
+        let s = UIStackView()
+        s.axis = .vertical
+        s.spacing = 14
+        s.alignment = .fill
+        s.translatesAutoresizingMaskIntoConstraints = false
+        return s
+    }()
+
+    private let manualHeroCard: UIView = {
         let v = UIView()
         v.backgroundColor = .secondarySystemGroupedBackground
-        v.layer.cornerRadius = 22
+        v.layer.cornerRadius = LumixTheme.cardCornerRadius
         v.layer.cornerCurve = .continuous
-        v.translatesAutoresizingMaskIntoConstraints = false
         return v
-    }()
-
-    private let manualIconView: UIImageView = {
-        let cfg = UIImage.SymbolConfiguration(pointSize: 38, weight: .medium)
-        let iv = UIImageView(image: UIImage(systemName: "wifi", withConfiguration: cfg))
-        iv.tintColor = .systemBlue
-        iv.contentMode = .scaleAspectFit
-        return iv
-    }()
-
-    private let manualTitleLabel: UILabel = {
-        let l = UILabel()
-        l.text = L10n.tr("wifi_flow.manual.title")
-        l.font = .systemFont(ofSize: 19, weight: .semibold)
-        l.textColor = .label
-        l.textAlignment = .center
-        return l
-    }()
-
-    private let manualSubtitleLabel: UILabel = {
-        let l = UILabel()
-        l.text = L10n.tr("wifi_flow.manual.subtitle")
-        l.font = .systemFont(ofSize: 13, weight: .regular)
-        l.textColor = .secondaryLabel
-        l.textAlignment = .center
-        return l
     }()
 
     private let manualStatusBanner: UIView = {
         let v = UIView()
-        v.backgroundColor = UIColor.systemBlue.withAlphaComponent(0.12)
+        v.backgroundColor = UIColor.systemBlue.withAlphaComponent(0.10)
         v.layer.cornerRadius = 12
         v.layer.cornerCurve = .continuous
         v.isHidden = true
@@ -85,28 +65,36 @@ public final class WiFiConnectFlowViewController: UIViewController {
 
     private let manualStatusLabel: UILabel = {
         let l = UILabel()
-        l.font = .systemFont(ofSize: 13, weight: .semibold)
+        l.font = .systemFont(ofSize: 13.5, weight: .medium)
         l.textColor = .systemBlue
         l.numberOfLines = 0
         l.translatesAutoresizingMaskIntoConstraints = false
         return l
     }()
 
-    private let manualStepsBox: UIView = {
+    private let manualHostCard: UIView = {
         let v = UIView()
-        v.backgroundColor = UIColor.secondarySystemFill.withAlphaComponent(0.38)
-        v.layer.cornerRadius = 14
+        v.backgroundColor = .secondarySystemGroupedBackground
+        v.layer.cornerRadius = LumixTheme.cardCornerRadius
         v.layer.cornerCurve = .continuous
         return v
     }()
 
-    private let manualStepsLabel: UILabel = {
+    private let manualHostValueLabel: UILabel = {
         let l = UILabel()
-        l.font = .systemFont(ofSize: 13.5, weight: .regular)
-        l.textColor = .label
-        l.numberOfLines = 0
-        l.translatesAutoresizingMaskIntoConstraints = false
+        l.font = .monospacedDigitSystemFont(ofSize: 15, weight: .medium)
+        l.textColor = .secondaryLabel
         return l
+    }()
+
+    private let manualEditIPButton: UIButton = {
+        var cfg = UIButton.Configuration.plain()
+        cfg.baseForegroundColor = .systemBlue
+        cfg.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: 8, bottom: 6, trailing: 0)
+        var attr = AttributedString(L10n.tr("common.edit"))
+        attr.font = .systemFont(ofSize: 14.5, weight: .medium)
+        cfg.attributedTitle = attr
+        return UIButton(configuration: cfg)
     }()
 
     private let manualConnectButton: UIButton = {
@@ -116,7 +104,7 @@ public final class WiFiConnectFlowViewController: UIViewController {
             role: .prominent,
             tint: .systemBlue
         )
-        b.heightAnchor.constraint(greaterThanOrEqualToConstant: 46).isActive = true
+        b.heightAnchor.constraint(greaterThanOrEqualToConstant: 48).isActive = true
         return b
     }()
 
@@ -127,29 +115,8 @@ public final class WiFiConnectFlowViewController: UIViewController {
             role: .standard,
             tint: .systemBlue
         )
-        b.heightAnchor.constraint(greaterThanOrEqualToConstant: 42).isActive = true
+        b.heightAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
         return b
-    }()
-
-    private let manualIPButton: UIButton = {
-        let b = LiquidGlass.makeButton(
-            title: L10n.tr("wifi_flow.manual.ip_button"),
-            systemImage: "network",
-            role: .standard,
-            tint: .label
-        )
-        b.heightAnchor.constraint(greaterThanOrEqualToConstant: 42).isActive = true
-        return b
-    }()
-
-    private let switchToBLEButton: UIButton = {
-        var cfg = UIButton.Configuration.plain()
-        cfg.buttonSize = .small
-        cfg.baseForegroundColor = .systemBlue
-        var attr = AttributedString(L10n.tr("wifi_flow.manual.switch_ble"))
-        attr.font = .systemFont(ofSize: 13, weight: .medium)
-        cfg.attributedTitle = attr
-        return UIButton(configuration: cfg)
     }()
 
     // MARK: - Init & Lifecycle
@@ -179,7 +146,7 @@ public final class WiFiConnectFlowViewController: UIViewController {
         setupLayout()
         setupBindings()
         observeHub()
-        rebuildModeMenu()
+        rebuildNavigationBarItems()
         refreshModeUI()
 
         if hub.wifiMode == .bluetoothLab {
@@ -189,7 +156,6 @@ public final class WiFiConnectFlowViewController: UIViewController {
 
     public override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
-        // Clear temporary legacy state callback if leaving while not connected
         if isMovingFromParent {
             hub.wifiSource.onStateChange = nil
         }
@@ -201,41 +167,64 @@ public final class WiFiConnectFlowViewController: UIViewController {
         bleGuideCard.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(bleGuideCard)
         view.addSubview(manualScrollView)
-        manualScrollView.addSubview(manualCard)
+        manualScrollView.addSubview(manualStack)
 
+        // Manual Hero Card
+        let manualIcon = UIImageView(image: LumixTheme.settingsIcon(systemName: "wifi", backgroundColor: .systemBlue, size: 46))
+        manualIcon.translatesAutoresizingMaskIntoConstraints = false
+        manualIcon.widthAnchor.constraint(equalToConstant: 46).isActive = true
+        manualIcon.heightAnchor.constraint(equalToConstant: 46).isActive = true
+
+        let manualTitle = UILabel()
+        manualTitle.text = L10n.tr("wifi_flow.manual.title_short")
+        manualTitle.font = .systemFont(ofSize: 19, weight: .semibold)
+        manualTitle.textColor = .label
+        manualTitle.textAlignment = .center
+
+        let manualSub = UILabel()
+        manualSub.text = L10n.tr("wifi_flow.manual.subtitle_short")
+        manualSub.font = .systemFont(ofSize: 14, weight: .regular)
+        manualSub.textColor = .secondaryLabel
+        manualSub.textAlignment = .center
+        manualSub.numberOfLines = 0
+
+        let heroInner = UIStackView(arrangedSubviews: [manualIcon, manualTitle, manualSub])
+        heroInner.axis = .vertical
+        heroInner.alignment = .center
+        heroInner.spacing = 6
+        heroInner.setCustomSpacing(14, after: manualIcon)
+        heroInner.translatesAutoresizingMaskIntoConstraints = false
+        manualHeroCard.addSubview(heroInner)
+
+        // Manual Status Banner
         manualStatusBanner.addSubview(manualStatusSpinner)
         manualStatusBanner.addSubview(manualStatusLabel)
-        manualStepsBox.addSubview(manualStepsLabel)
 
-        let secondaryRow = UIStackView(arrangedSubviews: [manualSettingsButton, manualIPButton])
-        secondaryRow.axis = .horizontal
-        secondaryRow.distribution = .fillEqually
-        secondaryRow.spacing = 10
+        // Manual Host Row Card
+        let hostKey = UILabel()
+        hostKey.text = L10n.tr("wifi_flow.manual.host_label")
+        hostKey.font = .systemFont(ofSize: 15, weight: .regular)
+        hostKey.textColor = .label
+        let hostSpacer = UIView()
+        hostSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        let hostRow = UIStackView(arrangedSubviews: [hostKey, hostSpacer, manualHostValueLabel, manualEditIPButton])
+        hostRow.axis = .horizontal
+        hostRow.alignment = .center
+        hostRow.spacing = 8
+        hostRow.translatesAutoresizingMaskIntoConstraints = false
+        manualHostCard.addSubview(hostRow)
 
-        let manualStack = UIStackView(arrangedSubviews: [
-            manualIconView,
-            manualTitleLabel,
-            manualSubtitleLabel,
-            manualStatusBanner,
-            manualStepsBox,
-            manualConnectButton,
-            secondaryRow,
-            switchToBLEButton
-        ])
-        manualStack.axis = .vertical
-        manualStack.alignment = .fill
-        manualStack.spacing = 12
-        manualStack.setCustomSpacing(4, after: manualTitleLabel)
-        manualStack.setCustomSpacing(16, after: manualSubtitleLabel)
-        manualStack.setCustomSpacing(16, after: manualStepsBox)
-        manualStack.translatesAutoresizingMaskIntoConstraints = false
-        manualCard.addSubview(manualStack)
+        manualStack.addArrangedSubview(manualHeroCard)
+        manualStack.addArrangedSubview(manualStatusBanner)
+        manualStack.addArrangedSubview(manualHostCard)
+        manualStack.addArrangedSubview(manualConnectButton)
+        manualStack.addArrangedSubview(manualSettingsButton)
 
         NSLayoutConstraint.activate([
-            bleGuideCard.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 6),
-            bleGuideCard.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
-            bleGuideCard.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
-            bleGuideCard.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -10),
+            bleGuideCard.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
+            bleGuideCard.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            bleGuideCard.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            bleGuideCard.bottomAnchor.constraint(equalTo: view.bottomAnchor),
 
             manualScrollView.topAnchor.constraint(equalTo: view.topAnchor),
             manualScrollView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
@@ -243,27 +232,27 @@ public final class WiFiConnectFlowViewController: UIViewController {
             manualScrollView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
             manualScrollView.contentLayoutGuide.widthAnchor.constraint(equalTo: manualScrollView.frameLayoutGuide.widthAnchor),
 
-            manualCard.topAnchor.constraint(equalTo: manualScrollView.contentLayoutGuide.topAnchor, constant: 16),
-            manualCard.bottomAnchor.constraint(equalTo: manualScrollView.contentLayoutGuide.bottomAnchor, constant: -24),
-            manualCard.leadingAnchor.constraint(equalTo: manualScrollView.contentLayoutGuide.leadingAnchor, constant: 20),
-            manualCard.trailingAnchor.constraint(equalTo: manualScrollView.contentLayoutGuide.trailingAnchor, constant: -20),
+            manualStack.topAnchor.constraint(equalTo: manualScrollView.contentLayoutGuide.topAnchor, constant: 16),
+            manualStack.bottomAnchor.constraint(equalTo: manualScrollView.contentLayoutGuide.bottomAnchor, constant: -28),
+            manualStack.leadingAnchor.constraint(equalTo: manualScrollView.contentLayoutGuide.leadingAnchor, constant: 16),
+            manualStack.trailingAnchor.constraint(equalTo: manualScrollView.contentLayoutGuide.trailingAnchor, constant: -16),
 
-            manualStack.topAnchor.constraint(equalTo: manualCard.topAnchor, constant: 22),
-            manualStack.bottomAnchor.constraint(equalTo: manualCard.bottomAnchor, constant: -18),
-            manualStack.leadingAnchor.constraint(equalTo: manualCard.leadingAnchor, constant: 18),
-            manualStack.trailingAnchor.constraint(equalTo: manualCard.trailingAnchor, constant: -18),
+            heroInner.topAnchor.constraint(equalTo: manualHeroCard.topAnchor, constant: 24),
+            heroInner.bottomAnchor.constraint(equalTo: manualHeroCard.bottomAnchor, constant: -22),
+            heroInner.leadingAnchor.constraint(equalTo: manualHeroCard.leadingAnchor, constant: 20),
+            heroInner.trailingAnchor.constraint(equalTo: manualHeroCard.trailingAnchor, constant: -20),
+
+            hostRow.topAnchor.constraint(equalTo: manualHostCard.topAnchor, constant: 10),
+            hostRow.bottomAnchor.constraint(equalTo: manualHostCard.bottomAnchor, constant: -10),
+            hostRow.leadingAnchor.constraint(equalTo: manualHostCard.leadingAnchor, constant: 16),
+            hostRow.trailingAnchor.constraint(equalTo: manualHostCard.trailingAnchor, constant: -14),
 
             manualStatusSpinner.leadingAnchor.constraint(equalTo: manualStatusBanner.leadingAnchor, constant: 12),
             manualStatusSpinner.centerYAnchor.constraint(equalTo: manualStatusBanner.centerYAnchor),
             manualStatusLabel.topAnchor.constraint(equalTo: manualStatusBanner.topAnchor, constant: 10),
             manualStatusLabel.bottomAnchor.constraint(equalTo: manualStatusBanner.bottomAnchor, constant: -10),
             manualStatusLabel.leadingAnchor.constraint(equalTo: manualStatusSpinner.trailingAnchor, constant: 8),
-            manualStatusLabel.trailingAnchor.constraint(equalTo: manualStatusBanner.trailingAnchor, constant: -12),
-
-            manualStepsLabel.topAnchor.constraint(equalTo: manualStepsBox.topAnchor, constant: 14),
-            manualStepsLabel.bottomAnchor.constraint(equalTo: manualStepsBox.bottomAnchor, constant: -14),
-            manualStepsLabel.leadingAnchor.constraint(equalTo: manualStepsBox.leadingAnchor, constant: 14),
-            manualStepsLabel.trailingAnchor.constraint(equalTo: manualStepsBox.trailingAnchor, constant: -14)
+            manualStatusLabel.trailingAnchor.constraint(equalTo: manualStatusBanner.trailingAnchor, constant: -12)
         ])
     }
 
@@ -311,14 +300,16 @@ public final class WiFiConnectFlowViewController: UIViewController {
         bleGuideCard.onSwitchToManualModeTapped = { [weak self] in
             self?.hub.setWiFiMode(.manualLegacy)
         }
+        bleGuideCard.onHelpTapped = { [weak self] in
+            self?.didTapHelp()
+        }
         bleGuideCard.onShowToast = { [weak self] msg in
             self?.showGlassToast(msg)
         }
 
         manualConnectButton.addTarget(self, action: #selector(didTapManualConnect), for: .touchUpInside)
         manualSettingsButton.addTarget(self, action: #selector(didTapOpenSettings), for: .touchUpInside)
-        manualIPButton.addTarget(self, action: #selector(didTapEditIP), for: .touchUpInside)
-        switchToBLEButton.addTarget(self, action: #selector(didTapSwitchToBLE), for: .touchUpInside)
+        manualEditIPButton.addTarget(self, action: #selector(didTapEditIP), for: .touchUpInside)
     }
 
     private func observeHub() {
@@ -332,7 +323,7 @@ public final class WiFiConnectFlowViewController: UIViewController {
                 if self.hub.wifiMode == .bluetoothLab {
                     self.bleGuideCard.render(state: self.hub.latestBLEWorkflowState)
                 }
-                self.rebuildModeMenu()
+                self.rebuildNavigationBarItems()
             }
         }
 
@@ -342,15 +333,15 @@ public final class WiFiConnectFlowViewController: UIViewController {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.rebuildModeMenu()
+                self?.rebuildNavigationBarItems()
                 self?.refreshModeUI()
             }
         }
     }
 
-    // MARK: - Native Navigation Bar Popup Menu
+    // MARK: - Navigation Bar (? Help Sheet + Mode Popup Menu)
 
-    private func rebuildModeMenu() {
+    private func rebuildNavigationBarItems() {
         let modeActions = WiFiConnectionMode.allCases.map { mode in
             UIAction(
                 title: mode.displayTitle,
@@ -368,7 +359,7 @@ public final class WiFiConnectFlowViewController: UIViewController {
             })
             if hub.labWiFiSource.bleManager.pairedCamera != nil {
                 toolActions.append(UIAction(
-                    title: L10n.tr("wifi_flow.menu.unpair"),
+                    title: L10n.tr("settings.paired_sheet.unpair"),
                     image: UIImage(systemName: "trash"),
                     attributes: .destructive
                 ) { [weak self] _ in
@@ -385,11 +376,17 @@ public final class WiFiConnectFlowViewController: UIViewController {
         }
 
         let toolsSection = UIMenu(title: "", options: .displayInline, children: toolActions)
-        let menu = UIMenu(children: [modeSection, toolsSection])
-        navigationItem.rightBarButtonItem = UIBarButtonItem(
+        let moreBtn = UIBarButtonItem(
             image: UIImage(systemName: "ellipsis.circle"),
-            menu: menu
+            menu: UIMenu(children: [modeSection, toolsSection])
         )
+        let helpBtn = UIBarButtonItem(
+            image: UIImage(systemName: "questionmark.circle"),
+            style: .plain,
+            target: self,
+            action: #selector(didTapHelp)
+        )
+        navigationItem.rightBarButtonItems = [moreBtn, helpBtn]
     }
 
     private func refreshModeUI() {
@@ -400,12 +397,16 @@ public final class WiFiConnectFlowViewController: UIViewController {
         if isBLE {
             bleGuideCard.render(state: hub.latestBLEWorkflowState)
         } else {
-            refreshManualStepsText()
+            manualHostValueLabel.text = hub.wifiSource.configuredHost
         }
     }
 
-    private func refreshManualStepsText() {
-        manualStepsLabel.text = L10n.tr("wifi_flow.manual.steps", hub.wifiSource.configuredHost)
+    @objc private func didTapHelp() {
+        let sections = ConnectionHelpSheets.wifiSections(
+            isBLEMode: hub.wifiMode == .bluetoothLab,
+            configuredHost: hub.wifiSource.configuredHost
+        )
+        InfoSheetViewController.present(from: self, title: L10n.tr("wifi_flow.help.title"), sections: sections)
     }
 
     // MARK: - Connection Execution
@@ -444,11 +445,11 @@ public final class WiFiConnectFlowViewController: UIViewController {
                 guard let self else { return }
                 self.manualStatusLabel.text = state.statusSummary
                 if case .awaitingCameraApproval = state {
-                    self.manualStatusBanner.backgroundColor = UIColor.systemOrange.withAlphaComponent(0.14)
+                    self.manualStatusBanner.backgroundColor = UIColor.systemOrange.withAlphaComponent(0.12)
                     self.manualStatusLabel.textColor = .systemOrange
                     self.manualStatusSpinner.color = .systemOrange
                 } else {
-                    self.manualStatusBanner.backgroundColor = UIColor.systemBlue.withAlphaComponent(0.12)
+                    self.manualStatusBanner.backgroundColor = UIColor.systemBlue.withAlphaComponent(0.10)
                     self.manualStatusLabel.textColor = .systemBlue
                     self.manualStatusSpinner.color = .systemBlue
                 }
@@ -480,10 +481,6 @@ public final class WiFiConnectFlowViewController: UIViewController {
         }
     }
 
-    @objc private func didTapSwitchToBLE() {
-        hub.setWiFiMode(.bluetoothLab)
-    }
-
     @objc private func didTapEditIP() {
         let alert = UIAlertController(
             title: L10n.tr("wifi_flow.ip_alert.title"),
@@ -497,15 +494,15 @@ public final class WiFiConnectFlowViewController: UIViewController {
         }
         alert.addAction(UIAlertAction(title: L10n.tr("common.restore_default"), style: .default) { [weak self] _ in
             self?.hub.wifiSource.configuredHost = LumixSSDPDiscovery.defaultHotspotIP
-            self?.refreshManualStepsText()
-            self?.rebuildModeMenu()
+            self?.manualHostValueLabel.text = self?.hub.wifiSource.configuredHost
+            self?.rebuildNavigationBarItems()
             self?.showGlassToast(L10n.tr("wifi_flow.ip_alert.restored"))
         })
         alert.addAction(UIAlertAction(title: L10n.tr("common.save"), style: .default) { [weak self] _ in
             let text = alert.textFields?.first?.text ?? ""
             self?.hub.wifiSource.configuredHost = text
-            self?.refreshManualStepsText()
-            self?.rebuildModeMenu()
+            self?.manualHostValueLabel.text = self?.hub.wifiSource.configuredHost
+            self?.rebuildNavigationBarItems()
             self?.showGlassToast(L10n.tr("wifi_flow.ip_alert.saved", self?.hub.wifiSource.configuredHost ?? ""))
         })
         alert.addAction(UIAlertAction(title: L10n.tr("common.cancel"), style: .cancel))
@@ -521,7 +518,7 @@ public final class WiFiConnectFlowViewController: UIViewController {
         )
         alert.addAction(UIAlertAction(title: L10n.tr("wifi_flow.unpair_alert.confirm"), style: .destructive) { [weak self] _ in
             self?.hub.labWiFiSource.unpairCamera()
-            self?.rebuildModeMenu()
+            self?.rebuildNavigationBarItems()
             self?.showGlassToast(L10n.tr("wifi_flow.unpair_alert.done", name))
         })
         alert.addAction(UIAlertAction(title: L10n.tr("common.cancel"), style: .cancel))

@@ -1,34 +1,40 @@
 import Photos
 import UIKit
 
-/// Native iOS Photos-style **相册** tab displaying imported camera photos grouped by shooting date,
-/// with top-right `RAW` / `RAW+JPG` badges, full-screen EXIF preview, and native Navigation Bar
-/// popup menus for source scope and format filtering (zero stacked top segmented bars).
+/// Native iOS Photos-style **相册** tab displaying imported camera photos & videos grouped by shooting date:
+/// - Edge-to-edge sharp-corner `1.5pt` grid with pinch-to-zoom (`1 / 2 / 4 / 8` columns) and Square / Aspect-Fit switching.
+/// - Unified `全部 / RAW / JPEG / 视频` format filter inside Navigation Bar popup menu.
+/// - Video-aware batch sharing and full-screen EXIF / AVPlayer playback preview.
 @MainActor
 public final class ImportedGalleryViewController: UIViewController {
-    private struct DateSection: Hashable {
-        let key: String
-        let title: String
-        let items: [ImportedPhotoItem]
-    }
-
     /// Invoked when the user taps "去传输页导入" from the empty state.
     public var onRequestSwitchToTransferTab: (() -> Void)?
 
     // MARK: - State
 
+    private let gridPrefs = GalleryGridPreferences(storageKey: "albums")
+    private var gridColumns: GalleryGridColumns
+    private var aspectMode: GalleryAspectMode
+
     private var activeScope: ImportedPhotoScope = .allImported
     private var activeFilter: ImportedPhotoFilter = .all
     private var allItems: [ImportedPhotoItem] = []
     private var filteredItems: [ImportedPhotoItem] = []
-    private var sections: [DateSection] = []
+    private var sections: [GalleryDateSection<ImportedPhotoItem>] = []
     private var itemsByID: [String: ImportedPhotoItem] = [:]
     private var selectedIDs: Set<String> = []
-    private var isSelectionMode = false
+    private var isSelectionMode = false {
+        didSet {
+            dragSelectHandler?.isEnabled = isSelectionMode && !isPinchZooming
+        }
+    }
+    private var isPinchZooming = false
     private var isActionBarShown = false
     private var authStatus: PHAuthorizationStatus = PHPhotoLibrary.authorizationStatus(for: .readWrite)
 
     private let imageManager = PHCachingImageManager()
+    private var pinchZoomHandler: GalleryPinchZoomHandler?
+    private var dragSelectHandler: GalleryDragSelectHandler?
     nonisolated(unsafe) private var loadTask: Task<Void, Never>?
     nonisolated(unsafe) private var debouncedReloadTask: Task<Void, Never>?
     private var needsReloadOnAppear = false
@@ -44,7 +50,6 @@ public final class ImportedGalleryViewController: UIViewController {
     private var dataSource: UICollectionViewDiffableDataSource<String, String>!
     private let refreshControl = UIRefreshControl()
 
-    // Clean native empty / permission state view
     private let emptyStateView: UIView = {
         let v = UIView()
         v.isHidden = true
@@ -88,7 +93,7 @@ public final class ImportedGalleryViewController: UIViewController {
         return b
     }()
 
-    // Floating Liquid Glass batch selection action dock
+    // Floating single-row Liquid Glass batch selection capsule
     private let selectionActionGlass = GlassView(style: .regular, shape: .capsule, interactive: false)
 
     private let selectionCountLabel: UILabel = {
@@ -110,27 +115,18 @@ public final class ImportedGalleryViewController: UIViewController {
         return b
     }()
 
-    private func makeSameYearDateFormatter() -> DateFormatter {
-        let f = DateFormatter()
-        f.locale = L10n.locale
-        f.dateFormat = DateFormatter.dateFormat(fromTemplate: "MMMd", options: 0, locale: L10n.locale)
-        return f
+    // MARK: - Init & Lifecycle
+
+    public init() {
+        self.gridColumns = gridPrefs.columns
+        self.aspectMode = gridPrefs.aspectMode
+        super.init(nibName: nil, bundle: nil)
     }
 
-    private func makeOtherYearDateFormatter() -> DateFormatter {
-        let f = DateFormatter()
-        f.locale = L10n.locale
-        f.dateFormat = DateFormatter.dateFormat(fromTemplate: "yMMMd", options: 0, locale: L10n.locale)
-        return f
+    @available(*, unavailable)
+    public required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
     }
-
-    private static let dayKeyFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.dateFormat = "yyyy-MM-dd"
-        return f
-    }()
-
-    // MARK: - Lifecycle
 
     deinit {
         loadTask?.cancel()
@@ -202,11 +198,42 @@ public final class ImportedGalleryViewController: UIViewController {
 
     public override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
-        let bottomInset: CGFloat = isActionBarShown ? 84 : 16
+        let bottomInset: CGFloat = isActionBarShown ? 78 : 16
         if abs(collectionView.contentInset.bottom - bottomInset) > 0.5 {
             collectionView.contentInset.bottom = bottomInset
             collectionView.verticalScrollIndicatorInsets.bottom = bottomInset
         }
+    }
+
+    // MARK: - Grid Zoom & Layout Switching
+
+    private func setGridColumns(_ next: GalleryGridColumns, anchorIndexPath: IndexPath? = nil) {
+        pinchZoomHandler?.cancelActiveTransitionIfNeeded()
+        guard gridColumns != next else { return }
+        let zoomingLarger = next.rawValue < gridColumns.rawValue
+        let badgeVisibilityChanged = (gridColumns.showsCornerBadges != next.showsCornerBadges)
+            || (gridColumns.showsCompactSelection != next.showsCompactSelection)
+        gridColumns = next
+        gridPrefs.columns = next
+
+        GalleryGridLayoutFactory.applyTransition(
+            to: collectionView,
+            columns: next,
+            anchorIndexPath: anchorIndexPath,
+            includeDateHeaders: true
+        )
+        if zoomingLarger || badgeVisibilityChanged {
+            reconfigureVisibleCells()
+        }
+        rebuildNavigationMenus()
+    }
+
+    private func setAspectMode(_ mode: GalleryAspectMode) {
+        guard aspectMode != mode else { return }
+        aspectMode = mode
+        gridPrefs.aspectMode = mode
+        reconfigureVisibleCells()
+        rebuildNavigationMenus()
     }
 
     // MARK: - Setup & Native Navigation Menus
@@ -221,7 +248,6 @@ public final class ImportedGalleryViewController: UIViewController {
     }
 
     private func rebuildNavigationMenus() {
-        // Left bar item: Source Scope pull-down Popup Menu
         let scopeActions = ImportedPhotoScope.allCases.map { scope in
             UIAction(
                 title: scope.title,
@@ -244,7 +270,6 @@ public final class ImportedGalleryViewController: UIViewController {
             menu: UIMenu(title: L10n.tr("scope.menu_title"), children: scopeActions)
         )
 
-        // Right bar items: Select/Done + Native Format Filter Popup Menu
         let selectBtn = UIBarButtonItem(
             title: isSelectionMode ? L10n.tr("common.done") : L10n.tr("common.select"),
             style: isSelectionMode ? .done : .plain,
@@ -252,9 +277,11 @@ public final class ImportedGalleryViewController: UIViewController {
             action: #selector(didTapToggleSelectionMode)
         )
 
+        // 1. Unified Media Format filter (全部 / RAW / JPEG / 视频)
         let filterActions = ImportedPhotoFilter.allCases.map { filter in
             UIAction(
                 title: filter.title,
+                image: UIImage(systemName: filter.systemImage),
                 state: (filter == activeFilter) ? .on : .off
             ) { [weak self] _ in
                 guard let self, self.activeFilter != filter else { return }
@@ -263,7 +290,37 @@ public final class ImportedGalleryViewController: UIViewController {
                 self.rebuildNavigationMenus()
             }
         }
-        let filterSection = UIMenu(title: L10n.tr("filter.menu_title"), options: .displayInline, children: filterActions)
+        let filterSection = UIMenu(title: L10n.tr("filter.media_menu_title"), options: .displayInline, children: filterActions)
+
+        // 2. View & Layout submenu (Square vs Aspect-Fit + 1 / 2 / 4 / 8 columns)
+        let aspectActions = GalleryAspectMode.allCases.map { mode in
+            UIAction(
+                title: mode.title,
+                image: UIImage(systemName: mode.systemImage),
+                state: (mode == aspectMode) ? .on : .off
+            ) { [weak self] _ in
+                self?.setAspectMode(mode)
+            }
+        }
+        let columnActions = GalleryGridColumns.allCases.map { cols in
+            UIAction(
+                title: cols.title,
+                state: (cols == gridColumns) ? .on : .off
+            ) { [weak self] _ in
+                self?.setGridColumns(cols)
+            }
+        }
+        let layoutSubmenu = UIMenu(
+            title: L10n.tr("grid.layout.menu_title", gridColumns.shortLabel),
+            image: UIImage(systemName: "square.grid.2x2"),
+            children: [
+                UIMenu(title: L10n.tr("grid.layout.aspect_section"), options: .displayInline, children: aspectActions),
+                UIMenu(title: L10n.tr("grid.layout.columns_section"), options: .displayInline, children: columnActions)
+            ]
+        )
+        let layoutSection = UIMenu(title: "", options: .displayInline, children: [layoutSubmenu])
+
+        // 3. Refresh action
         let refreshSection = UIMenu(title: "", options: .displayInline, children: [
             UIAction(title: L10n.tr("albums.action.refresh"), image: UIImage(systemName: "arrow.clockwise")) { [weak self] _ in
                 self?.reloadLibrary()
@@ -276,7 +333,7 @@ public final class ImportedGalleryViewController: UIViewController {
             : "line.3.horizontal.decrease.circle"
         let filterBtn = UIBarButtonItem(
             image: UIImage(systemName: filterIcon),
-            menu: UIMenu(children: [filterSection, refreshSection])
+            menu: UIMenu(children: [filterSection, layoutSection, refreshSection])
         )
         filterBtn.tintColor = isFiltered ? .systemBlue : nil
 
@@ -284,50 +341,16 @@ public final class ImportedGalleryViewController: UIViewController {
     }
 
     private func setupCollectionView() {
-        let layout = UICollectionViewCompositionalLayout { _, env in
-            let width = env.container.effectiveContentSize.width
-            let columns: Int = width >= 410 ? 4 : 3
-            let spacing: CGFloat = 3
-            let fraction = 1.0 / CGFloat(columns)
-
-            let itemSize = NSCollectionLayoutSize(
-                widthDimension: .fractionalWidth(fraction),
-                heightDimension: .fractionalHeight(1.0)
-            )
-            let item = NSCollectionLayoutItem(layoutSize: itemSize)
-
-            let groupSize = NSCollectionLayoutSize(
-                widthDimension: .fractionalWidth(1.0),
-                heightDimension: .fractionalWidth(fraction)
-            )
-            let group = NSCollectionLayoutGroup.horizontal(layoutSize: groupSize, subitems: [item])
-            group.interItemSpacing = .fixed(spacing)
-
-            let section = NSCollectionLayoutSection(group: group)
-            section.interGroupSpacing = spacing
-            section.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 3, bottom: 16, trailing: 3)
-
-            let headerSize = NSCollectionLayoutSize(
-                widthDimension: .fractionalWidth(1.0),
-                heightDimension: .absolute(32)
-            )
-            let header = NSCollectionLayoutBoundarySupplementaryItem(
-                layoutSize: headerSize,
-                elementKind: UICollectionView.elementKindSectionHeader,
-                alignment: .top
-            )
-            section.boundarySupplementaryItems = [header]
-            return section
-        }
+        let layout = GalleryGridLayoutFactory.makeLayout(columns: gridColumns, includeDateHeaders: true)
 
         collectionView = UICollectionView(frame: .zero, collectionViewLayout: layout)
         collectionView.backgroundColor = .clear
         collectionView.translatesAutoresizingMaskIntoConstraints = false
         collectionView.register(ImportedPhotoCell.self, forCellWithReuseIdentifier: ImportedPhotoCell.reuseIdentifier)
         collectionView.register(
-            ImportedSectionHeaderView.self,
+            GalleryDateHeaderView.self,
             forSupplementaryViewOfKind: UICollectionView.elementKindSectionHeader,
-            withReuseIdentifier: ImportedSectionHeaderView.reuseIdentifier
+            withReuseIdentifier: GalleryDateHeaderView.reuseIdentifier
         )
         collectionView.delegate = self
         collectionView.alwaysBounceVertical = true
@@ -337,6 +360,61 @@ public final class ImportedGalleryViewController: UIViewController {
         let longPress = UILongPressGestureRecognizer(target: self, action: #selector(handleLongPress(_:)))
         longPress.minimumPressDuration = 0.35
         collectionView.addGestureRecognizer(longPress)
+
+        pinchZoomHandler = GalleryPinchZoomHandler(
+            collectionView: collectionView,
+            includeDateHeaders: true,
+            currentColumns: { [weak self] in self?.gridColumns ?? .defaultColumns },
+            onApplyColumnsImmediate: { [weak self] next in
+                guard let self else { return }
+                self.gridColumns = next
+                self.gridPrefs.columns = next
+            },
+            onPinchStateChanged: { [weak self] active in
+                guard let self else { return }
+                self.isPinchZooming = active
+                self.dragSelectHandler?.isEnabled = self.isSelectionMode && !active
+            },
+            onInteractionEnded: { [weak self] finalCols in
+                guard let self else { return }
+                self.gridColumns = finalCols
+                self.gridPrefs.columns = finalCols
+                self.reconfigureVisibleCells()
+                self.refreshVisibleDateHeaders()
+                self.rebuildNavigationMenus()
+            }
+        )
+
+        dragSelectHandler = GalleryDragSelectHandler(
+            collectionView: collectionView,
+            orderedItemIDs: { [weak self] in
+                self?.dataSource.snapshot().itemIdentifiers ?? []
+            },
+            itemIDAtIndexPath: { [weak self] indexPath in
+                self?.dataSource.itemIdentifier(for: indexPath)
+            },
+            currentSelectedIDs: { [weak self] in
+                self?.selectedIDs ?? []
+            },
+            onApplySelection: { [weak self] newSelection, changedIDs in
+                guard let self else { return }
+                self.selectedIDs = newSelection
+                var snapshot = self.dataSource.snapshot()
+                let visibleChanged = self.collectionView.indexPathsForVisibleItems.compactMap { ip -> String? in
+                    guard let id = self.dataSource.itemIdentifier(for: ip),
+                          changedIDs.contains(id),
+                          snapshot.indexOfItem(id) != nil else { return nil }
+                    return id
+                }
+                if !visibleChanged.isEmpty {
+                    snapshot.reconfigureItems(visibleChanged)
+                    self.dataSource.apply(snapshot, animatingDifferences: false)
+                }
+                self.refreshVisibleDateHeaders()
+                self.refreshSelectionActionBar()
+            }
+        )
+        dragSelectHandler?.isEnabled = isSelectionMode && !isPinchZooming
 
         dataSource = UICollectionViewDiffableDataSource<String, String>(collectionView: collectionView) { [weak self] cv, indexPath, itemID in
             guard let cell = cv.dequeueReusableCell(
@@ -353,7 +431,11 @@ public final class ImportedGalleryViewController: UIViewController {
                 targetSize: targetSize,
                 imageManager: self.imageManager,
                 isSelectionMode: self.isSelectionMode,
-                isItemSelected: self.selectedIDs.contains(item.id)
+                isItemSelected: self.selectedIDs.contains(item.id),
+                aspectMode: self.aspectMode,
+                showsCornerBadges: self.gridColumns.showsCornerBadges && !self.isPinchZooming,
+                compactSelection: self.gridColumns.showsCompactSelection,
+                fastDeliveryOnly: self.isPinchZooming
             )
             return cell
         }
@@ -362,19 +444,35 @@ public final class ImportedGalleryViewController: UIViewController {
             guard kind == UICollectionView.elementKindSectionHeader,
                   let header = cv.dequeueReusableSupplementaryView(
                       ofKind: kind,
-                      withReuseIdentifier: ImportedSectionHeaderView.reuseIdentifier,
+                      withReuseIdentifier: GalleryDateHeaderView.reuseIdentifier,
                       for: indexPath
-                  ) as? ImportedSectionHeaderView,
+                  ) as? GalleryDateHeaderView,
                   let self,
                   indexPath.section < self.sections.count else {
                 return UICollectionReusableView()
             }
-            let section = self.sections[indexPath.section]
-            let subtitleSuffix = (indexPath.section == 0 && self.activeFilter != .all)
-                ? " · \(L10n.tr("filter.prefix", self.activeFilter.title))"
-                : ""
-            header.configure(title: section.title + subtitleSuffix, count: section.items.count)
+            self.configureDateHeader(header, at: indexPath.section)
             return header
+        }
+    }
+
+    private func configureDateHeader(_ header: GalleryDateHeaderView, at sectionIndex: Int) {
+        let section = sections[sectionIndex]
+        let titleSuffix = (sectionIndex == 0 && activeFilter != .all) ? " · \(activeFilter.title)" : ""
+        if isSelectionMode {
+            let sectionIDs = section.items.map(\.id)
+            let allSelected = !sectionIDs.isEmpty && sectionIDs.allSatisfy { selectedIDs.contains($0) }
+            let sectionKey = section.key
+            header.configure(
+                title: section.title + titleSuffix,
+                count: section.items.count,
+                selectionActionTitle: allSelected ? L10n.tr("grid.section.deselect_day") : L10n.tr("grid.section.select_day"),
+                onSelectionAction: { [weak self] in
+                    self?.toggleSelectionForDateSection(key: sectionKey)
+                }
+            )
+        } else {
+            header.configure(title: section.title + titleSuffix, count: section.items.count)
         }
     }
 
@@ -427,10 +525,10 @@ public final class ImportedGalleryViewController: UIViewController {
             selectionActionGlass.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
             selectionActionGlass.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
             selectionActionGlass.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -10),
-            selectionActionGlass.heightAnchor.constraint(equalToConstant: 56),
+            selectionActionGlass.heightAnchor.constraint(equalToConstant: 54),
 
             actionRow.leadingAnchor.constraint(equalTo: selectionActionGlass.contentView.leadingAnchor, constant: 18),
-            actionRow.trailingAnchor.constraint(equalTo: selectionActionGlass.contentView.trailingAnchor, constant: -12),
+            actionRow.trailingAnchor.constraint(equalTo: selectionActionGlass.contentView.trailingAnchor, constant: -10),
             actionRow.centerYAnchor.constraint(equalTo: selectionActionGlass.contentView.centerYAnchor)
         ])
     }
@@ -500,15 +598,15 @@ public final class ImportedGalleryViewController: UIViewController {
             case .all:
                 return true
             case .raw:
-                return item.format == .raw
-            case .rawPlusJpg:
-                return item.format == .rawPlusJpg
-            case .jpg:
-                return item.format == .jpg
+                return item.format.hasRAW
+            case .jpeg:
+                return item.format.hasJPG
+            case .video:
+                return item.format == .video
             }
         }
 
-        sections = groupByDate(filteredItems)
+        sections = GalleryDateGrouping.group(filteredItems, dateOf: \.creationDate)
 
         var snapshot = NSDiffableDataSourceSnapshot<String, String>()
         for section in sections {
@@ -518,50 +616,8 @@ public final class ImportedGalleryViewController: UIViewController {
         dataSource.apply(snapshot, animatingDifferences: false)
 
         updateEmptyStateUI()
+        refreshVisibleDateHeaders()
         refreshSelectionActionBar()
-    }
-
-    private func groupByDate(_ items: [ImportedPhotoItem]) -> [DateSection] {
-        guard !items.isEmpty else { return [] }
-        let calendar = Calendar.current
-        let currentYear = calendar.component(.year, from: Date())
-        let sameYearFormatter = makeSameYearDateFormatter()
-        let otherYearFormatter = makeOtherYearDateFormatter()
-
-        var orderedKeys: [String] = []
-        var grouped: [String: [ImportedPhotoItem]] = [:]
-        var titles: [String: String] = [:]
-
-        for item in items {
-            let date = item.creationDate
-            let key: String
-            let title: String
-            if date == .distantPast {
-                key = "unknown"
-                title = L10n.tr("albums.date.unknown")
-            } else {
-                key = Self.dayKeyFormatter.string(from: date)
-                if calendar.isDateInToday(date) {
-                    title = L10n.tr("albums.date.today")
-                } else if calendar.isDateInYesterday(date) {
-                    title = L10n.tr("albums.date.yesterday")
-                } else if calendar.component(.year, from: date) == currentYear {
-                    title = sameYearFormatter.string(from: date)
-                } else {
-                    title = otherYearFormatter.string(from: date)
-                }
-            }
-            if grouped[key] == nil {
-                orderedKeys.append(key)
-                titles[key] = title
-            }
-            grouped[key, default: []].append(item)
-        }
-
-        return orderedKeys.compactMap { key in
-            guard let groupItems = grouped[key], let title = titles[key] else { return nil }
-            return DateSection(key: key, title: title, items: groupItems)
-        }
     }
 
     private func updateEmptyStateUI() {
@@ -571,7 +627,7 @@ public final class ImportedGalleryViewController: UIViewController {
             emptyStateView.isHidden = false
             emptyIconView.image = UIImage(systemName: "photo.badge.checkmark", withConfiguration: symCfg)
             emptyTitleLabel.text = L10n.tr("albums.empty.auth_prompt.title")
-            emptySubtitleLabel.text = L10n.tr("albums.empty.auth_prompt.subtitle")
+            emptySubtitleLabel.text = L10n.tr("albums.empty.auth_prompt_media.subtitle")
             LiquidGlass.configure(emptyPrimaryButton, title: L10n.tr("albums.empty.auth_prompt.button"), systemImage: "checkmark.shield.fill", role: .prominent, tint: .systemBlue)
             emptySecondaryButton.isHidden = true
             return
@@ -581,7 +637,7 @@ public final class ImportedGalleryViewController: UIViewController {
             emptyStateView.isHidden = false
             emptyIconView.image = UIImage(systemName: "lock.rectangle.stack", withConfiguration: symCfg)
             emptyTitleLabel.text = L10n.tr("albums.empty.auth_denied.title")
-            emptySubtitleLabel.text = L10n.tr("albums.empty.auth_denied.subtitle")
+            emptySubtitleLabel.text = L10n.tr("albums.empty.auth_denied_short.subtitle")
             LiquidGlass.configure(emptyPrimaryButton, title: L10n.tr("albums.empty.auth_denied.button"), systemImage: "gearshape.fill", role: .prominent, tint: .systemBlue)
             emptySecondaryButton.isHidden = true
             return
@@ -595,14 +651,14 @@ public final class ImportedGalleryViewController: UIViewController {
         emptyStateView.isHidden = false
         if !allItems.isEmpty && activeFilter != .all {
             emptyIconView.image = UIImage(systemName: "line.3.horizontal.decrease.circle", withConfiguration: symCfg)
-            emptyTitleLabel.text = L10n.tr("albums.empty.filtered.title", activeFilter.title)
-            emptySubtitleLabel.text = L10n.tr("albums.empty.filtered.subtitle", activeScope.title, allItems.count)
-            LiquidGlass.configure(emptyPrimaryButton, title: L10n.tr("albums.empty.filtered.button"), systemImage: "photo.stack", role: .prominent, tint: .systemBlue)
+            emptyTitleLabel.text = L10n.tr("albums.empty.filtered_media.title", activeFilter.title)
+            emptySubtitleLabel.text = L10n.tr("albums.empty.filtered_media.subtitle", activeScope.title, allItems.count)
+            LiquidGlass.configure(emptyPrimaryButton, title: L10n.tr("common.show_all"), systemImage: "photo.stack", role: .prominent, tint: .systemBlue)
             emptySecondaryButton.isHidden = true
         } else {
             emptyIconView.image = UIImage(systemName: "photo.on.rectangle.angled", withConfiguration: symCfg)
-            emptyTitleLabel.text = L10n.tr("albums.empty.no_photos.title")
-            emptySubtitleLabel.text = L10n.tr("albums.empty.no_photos.subtitle")
+            emptyTitleLabel.text = L10n.tr("albums.empty.no_media.title")
+            emptySubtitleLabel.text = L10n.tr("albums.empty.no_media.subtitle")
             LiquidGlass.configure(emptyPrimaryButton, title: L10n.tr("albums.empty.no_photos.primary_button"), systemImage: "arrow.down.circle.fill", role: .prominent, tint: .systemBlue)
             emptySecondaryButton.isHidden = (activeScope == .systemAllPhotos)
         }
@@ -610,7 +666,7 @@ public final class ImportedGalleryViewController: UIViewController {
 
     private func refreshSelectionActionBar() {
         let shouldShow = isSelectionMode && !selectedIDs.isEmpty
-        selectionCountLabel.text = L10n.tr("albums.selection.count", selectedIDs.count)
+        selectionCountLabel.text = L10n.tr("albums.selection.items_count", selectedIDs.count)
 
         guard isActionBarShown != shouldShow else { return }
         isActionBarShown = shouldShow
@@ -641,17 +697,33 @@ public final class ImportedGalleryViewController: UIViewController {
 
     private func thumbnailTargetSize() -> CGSize {
         let width = max(view.bounds.width, 375)
-        let columns: CGFloat = width >= 410 ? 4 : 3
-        let scale = max(view.window?.screen.scale ?? 3.0, 2.0)
-        let side = ((width - 6 - (columns - 1) * 3) / columns) * scale
-        return CGSize(width: side, height: side)
+        let columns = CGFloat(gridColumns.rawValue)
+        let scale = max(traitCollection.displayScale, 2.0)
+        let rawSide = (width / columns) * scale
+        let clamped = min(1280, max(120, rawSide))
+        return CGSize(width: clamped, height: clamped)
     }
 
     private func reconfigureVisibleCells() {
         var snapshot = dataSource.snapshot()
         let visibleIDs = collectionView.indexPathsForVisibleItems.compactMap { dataSource.itemIdentifier(for: $0) }
+        guard !visibleIDs.isEmpty else { return }
         snapshot.reconfigureItems(visibleIDs)
         dataSource.apply(snapshot, animatingDifferences: false)
+    }
+
+    private func refreshVisibleDateHeaders() {
+        let visibleHeaderIPs = collectionView.indexPathsForVisibleSupplementaryElements(
+            ofKind: UICollectionView.elementKindSectionHeader
+        )
+        for ip in visibleHeaderIPs where ip.section < sections.count {
+            if let header = collectionView.supplementaryView(
+                forElementKind: UICollectionView.elementKindSectionHeader,
+                at: ip
+            ) as? GalleryDateHeaderView {
+                configureDateHeader(header, at: ip.section)
+            }
+        }
     }
 
     private func reconfigureItem(_ id: String) {
@@ -671,6 +743,22 @@ public final class ImportedGalleryViewController: UIViewController {
         }
         rebuildNavigationMenus()
         reconfigureVisibleCells()
+        refreshVisibleDateHeaders()
+        refreshSelectionActionBar()
+    }
+
+    private func toggleSelectionForDateSection(key: String) {
+        guard let section = sections.first(where: { $0.key == key }) else { return }
+        let ids = section.items.map(\.id)
+        let allSelected = !ids.isEmpty && ids.allSatisfy { selectedIDs.contains($0) }
+        if allSelected {
+            selectedIDs.subtract(ids)
+        } else {
+            selectedIDs.formUnion(ids)
+        }
+        haptic.selectionChanged()
+        reconfigureVisibleCells()
+        refreshVisibleDateHeaders()
         refreshSelectionActionBar()
     }
 
@@ -690,6 +778,7 @@ public final class ImportedGalleryViewController: UIViewController {
         selectedIDs.insert(itemID)
         haptic.selectionChanged()
         reconfigureVisibleCells()
+        refreshVisibleDateHeaders()
         refreshSelectionActionBar()
     }
 
@@ -725,18 +814,21 @@ public final class ImportedGalleryViewController: UIViewController {
         guard !chosen.isEmpty else { return }
         batchShareButton.isEnabled = false
 
-        let assetBoxes = chosen.map { SendablePHAsset($0.asset) }
+        let pairs = chosen.map { (format: $0.format, box: SendablePHAsset($0.asset)) }
         Task { [weak self] in
-            var images: [UIImage] = []
-            for box in assetBoxes {
-                if let img = await Self.loadShareImage(for: box) {
-                    images.append(img)
+            defer { self?.batchShareButton.isEnabled = true }
+            var activityItems: [Any] = []
+            for entry in pairs {
+                if entry.format == .video {
+                    if let url = await ImportedPhotosRepository.loadShareVideoURL(for: entry.box) {
+                        activityItems.append(url)
+                    }
+                } else if let img = await ImportedPhotosRepository.loadShareImage(for: entry.box) {
+                    activityItems.append(img)
                 }
             }
-            guard let self else { return }
-            self.batchShareButton.isEnabled = true
-            guard !images.isEmpty else { return }
-            let sheet = UIActivityViewController(activityItems: images, applicationActivities: nil)
+            guard let self, !activityItems.isEmpty else { return }
+            let sheet = UIActivityViewController(activityItems: activityItems, applicationActivities: nil)
             sheet.popoverPresentationController?.sourceView = self.batchShareButton
             self.present(sheet, animated: true)
         }
@@ -747,49 +839,23 @@ public final class ImportedGalleryViewController: UIViewController {
         guard !chosen.isEmpty else { return }
         let assetBoxes = chosen.map { SendablePHAsset($0.asset) }
         let deletedIDs = Set(chosen.map(\.id))
+        batchDeleteButton.isEnabled = false
 
         Task { [weak self] in
+            defer { self?.batchDeleteButton.isEnabled = true }
             do {
-                try await PHPhotoLibrary.shared().performChanges {
-                    let assets = assetBoxes.map(\.asset)
-                    PHAssetChangeRequest.deleteAssets(assets as NSFastEnumeration)
-                }
+                try await ImportedPhotosRepository.deleteAssets(assetBoxes)
                 await ImportHistoryStore.shared.removeAssetIdentifiers(deletedIDs)
                 guard let self else { return }
                 self.notificationHaptic.notificationOccurred(.success)
                 self.selectedIDs.subtract(deletedIDs)
                 self.isSelectionMode = false
                 self.rebuildNavigationMenus()
+                self.refreshSelectionActionBar()
                 self.reloadLibrary()
             } catch {
-                // Cancelled or failed
-            }
-        }
-    }
-
-    private static func loadShareImage(for box: SendablePHAsset) async -> UIImage? {
-        return await withCheckedContinuation { continuation in
-            let options = PHImageRequestOptions()
-            options.version = .current
-            options.isNetworkAccessAllowed = true
-            options.deliveryMode = .highQualityFormat
-
-            final class ResumeGuard: @unchecked Sendable {
-                private let lock = NSLock()
-                private var resumed = false
-                func runOnce(_ block: () -> Void) {
-                    lock.lock()
-                    defer { lock.unlock() }
-                    guard !resumed else { return }
-                    resumed = true
-                    block()
-                }
-            }
-            let guardObj = ResumeGuard()
-
-            PHImageManager.default().requestImageDataAndOrientation(for: box.asset, options: options) { data, _, _, _ in
-                guardObj.runOnce {
-                    continuation.resume(returning: data.flatMap { UIImage(data: $0) })
+                if (error as? PHPhotosError)?.code != .userCancelled {
+                    DebugLogger.shared.warn("Library", "批量删除照片失败: \(error.localizedDescription)")
                 }
             }
         }
@@ -810,14 +876,15 @@ extension ImportedGalleryViewController: UICollectionViewDelegate {
             }
             haptic.selectionChanged()
             reconfigureItem(itemID)
+            refreshVisibleDateHeaders()
             refreshSelectionActionBar()
             return
         }
 
-        guard let flatIndex = filteredItems.firstIndex(where: { $0.id == itemID }) else { return }
+        guard let index = filteredItems.firstIndex(where: { $0.id == itemID }) else { return }
         let previewVC = ImportedPhotoPreviewViewController(
             items: filteredItems,
-            initialIndex: flatIndex,
+            initialIndex: index,
             onLibraryMutated: { [weak self] in
                 self?.reloadLibrary()
             }
@@ -831,7 +898,7 @@ extension ImportedGalleryViewController: UICollectionViewDelegate {
 // MARK: - PHPhotoLibraryChangeObserver
 
 extension ImportedGalleryViewController: PHPhotoLibraryChangeObserver {
-    public nonisolated func photoLibraryDidChange(_ changeInstance: PHChange) {
+    nonisolated public func photoLibraryDidChange(_ changeInstance: PHChange) {
         Task { @MainActor [weak self] in
             self?.scheduleExternalLibraryReload()
         }

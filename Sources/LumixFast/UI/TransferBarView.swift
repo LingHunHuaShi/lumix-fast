@@ -1,7 +1,8 @@
 import UIKit
 
-/// Compact floating Liquid Glass bottom dock handling both selection actions (native iOS format
-/// popup menu + 1-tap import) and real-time high-speed transfer progress (MB/s + file count + cancel).
+/// Single-row ~56pt floating Liquid Glass capsule dock for the connected transfer gallery:
+/// - Selection state: `[5 项 · 182 MB]` + optional `[原片 ⌄]` popup + prominent `[导入]` capsule.
+/// - Transferring state: `[3/12 · 28.4 MB/s]` + thin progress bar + compact `×` cancel button.
 @MainActor
 public final class TransferBarView: UIView {
     public var onImportTapped: (() -> Void)?
@@ -10,13 +11,15 @@ public final class TransferBarView: UIView {
 
     private var currentPreference: ImportFormatPreference = .originalAll
 
-    private let glassView = GlassView(style: .regular, shape: .rounded(24), interactive: false)
+    private let glassView = GlassView(style: .regular, shape: .capsule, interactive: false)
 
-    // Idle / selection state stack
-    private let idleStack: UIStackView = {
+    // MARK: - Idle Selection Row
+
+    private let idleRow: UIStackView = {
         let s = UIStackView()
-        s.axis = .vertical
-        s.spacing = 10
+        s.axis = .horizontal
+        s.alignment = .center
+        s.spacing = 8
         s.translatesAutoresizingMaskIntoConstraints = false
         return s
     }()
@@ -25,12 +28,13 @@ public final class TransferBarView: UIView {
         let l = UILabel()
         l.font = .monospacedDigitSystemFont(ofSize: 13.5, weight: .semibold)
         l.textColor = .label
+        l.lineBreakMode = .byTruncatingTail
         l.setContentHuggingPriority(.defaultLow, for: .horizontal)
         l.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         return l
     }()
 
-    /// Native iOS Pop-Up button for selecting import format (`原片全部` / `仅 JPG` / `仅 RAW`).
+    /// Compact native popup button shown only when selection contains RAW+JPG pairs.
     private let formatPopupButton: UIButton = {
         var cfg = UIButton.Configuration.tinted()
         cfg.cornerStyle = .capsule
@@ -40,7 +44,6 @@ public final class TransferBarView: UIView {
         cfg.indicator = .popup
         let btn = UIButton(configuration: cfg)
         btn.showsMenuAsPrimaryAction = true
-        btn.changesSelectionAsPrimaryAction = true
         btn.setContentHuggingPriority(.required, for: .horizontal)
         btn.setContentCompressionResistancePriority(.required, for: .horizontal)
         return btn
@@ -48,20 +51,24 @@ public final class TransferBarView: UIView {
 
     private let importButton: UIButton = {
         let btn = LiquidGlass.makeButton(
-            title: L10n.tr("transfer_bar.import_default"),
+            title: L10n.tr("common.import"),
             systemImage: "arrow.down.circle.fill",
             role: .prominent,
-            tint: .systemBlue
+            tint: .systemBlue,
+            compact: true
         )
-        btn.heightAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
+        btn.setContentHuggingPriority(.required, for: .horizontal)
+        btn.setContentCompressionResistancePriority(.required, for: .horizontal)
         return btn
     }()
 
-    // Transferring state stack
-    private let activeStack: UIStackView = {
+    // MARK: - Active Transfer Row
+
+    private let activeRow: UIStackView = {
         let s = UIStackView()
-        s.axis = .vertical
-        s.spacing = 8
+        s.axis = .horizontal
+        s.alignment = .center
+        s.spacing = 12
         s.isHidden = true
         s.translatesAutoresizingMaskIntoConstraints = false
         return s
@@ -69,46 +76,45 @@ public final class TransferBarView: UIView {
 
     private let progressTitleLabel: UILabel = {
         let l = UILabel()
-        l.font = .monospacedDigitSystemFont(ofSize: 13.5, weight: .semibold)
+        l.font = .monospacedDigitSystemFont(ofSize: 13, weight: .semibold)
         l.textColor = .label
         return l
     }()
 
     private let speedLabel: UILabel = {
         let l = UILabel()
-        l.font = .monospacedDigitSystemFont(ofSize: 13.5, weight: .bold)
+        l.font = .monospacedDigitSystemFont(ofSize: 12.5, weight: .semibold)
         l.textColor = .systemGreen
         l.textAlignment = .right
+        l.setContentHuggingPriority(.required, for: .horizontal)
         return l
     }()
 
     private let progressView: UIProgressView = {
         let pv = UIProgressView(progressViewStyle: .default)
         pv.progressTintColor = .systemBlue
-        pv.trackTintColor = UIColor.tertiarySystemFill.withAlphaComponent(0.55)
-        pv.layer.cornerRadius = 3
+        pv.trackTintColor = UIColor.tertiarySystemFill.withAlphaComponent(0.60)
+        pv.layer.cornerRadius = 2
         pv.clipsToBounds = true
-        pv.heightAnchor.constraint(equalToConstant: 6).isActive = true
+        pv.heightAnchor.constraint(equalToConstant: 4).isActive = true
         return pv
     }()
 
-    private let currentFileLabel: UILabel = {
-        let l = UILabel()
-        l.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
-        l.textColor = .secondaryLabel
-        return l
-    }()
-
     private let cancelButton: UIButton = {
-        let btn = LiquidGlass.makeButton(
-            title: L10n.tr("common.cancel"),
-            systemImage: "xmark",
-            role: .standard,
-            tint: .systemRed,
-            compact: true
+        var cfg = UIButton.Configuration.tinted()
+        cfg.cornerStyle = .capsule
+        cfg.buttonSize = .small
+        cfg.image = UIImage(
+            systemName: "xmark",
+            withConfiguration: UIImage.SymbolConfiguration(pointSize: 12, weight: .bold)
         )
+        cfg.baseForegroundColor = .systemRed
+        cfg.baseBackgroundColor = .systemRed
+        let btn = UIButton(configuration: cfg)
         btn.setContentHuggingPriority(.required, for: .horizontal)
         btn.setContentCompressionResistancePriority(.required, for: .horizontal)
+        btn.widthAnchor.constraint(equalToConstant: 34).isActive = true
+        btn.heightAnchor.constraint(equalToConstant: 34).isActive = true
         return btn
     }()
 
@@ -128,44 +134,39 @@ public final class TransferBarView: UIView {
     private func setupLayout() {
         addSubview(glassView)
 
-        let topRow = UIStackView(arrangedSubviews: [summaryLabel, formatPopupButton])
-        topRow.axis = .horizontal
-        topRow.alignment = .center
-        topRow.spacing = 8
-        idleStack.addArrangedSubview(topRow)
-        idleStack.addArrangedSubview(importButton)
+        idleRow.addArrangedSubview(summaryLabel)
+        idleRow.addArrangedSubview(formatPopupButton)
+        idleRow.addArrangedSubview(importButton)
 
-        let activeTop = UIStackView(arrangedSubviews: [progressTitleLabel, speedLabel])
-        activeTop.axis = .horizontal
-        activeTop.distribution = .fill
+        let activeLabelsRow = UIStackView(arrangedSubviews: [progressTitleLabel, speedLabel])
+        activeLabelsRow.axis = .horizontal
+        activeLabelsRow.alignment = .center
+        activeLabelsRow.spacing = 8
 
-        let activeBottom = UIStackView(arrangedSubviews: [currentFileLabel, cancelButton])
-        activeBottom.axis = .horizontal
-        activeBottom.alignment = .center
-        activeBottom.spacing = 8
+        let progressStack = UIStackView(arrangedSubviews: [activeLabelsRow, progressView])
+        progressStack.axis = .vertical
+        progressStack.spacing = 6
 
-        activeStack.addArrangedSubview(activeTop)
-        activeStack.addArrangedSubview(progressView)
-        activeStack.addArrangedSubview(activeBottom)
+        activeRow.addArrangedSubview(progressStack)
+        activeRow.addArrangedSubview(cancelButton)
 
-        glassView.contentView.addSubview(idleStack)
-        glassView.contentView.addSubview(activeStack)
+        glassView.contentView.addSubview(idleRow)
+        glassView.contentView.addSubview(activeRow)
 
         NSLayoutConstraint.activate([
             glassView.topAnchor.constraint(equalTo: topAnchor),
             glassView.leadingAnchor.constraint(equalTo: leadingAnchor),
             glassView.trailingAnchor.constraint(equalTo: trailingAnchor),
             glassView.bottomAnchor.constraint(equalTo: bottomAnchor),
+            glassView.heightAnchor.constraint(equalToConstant: 56),
 
-            idleStack.topAnchor.constraint(equalTo: glassView.contentView.topAnchor, constant: 12),
-            idleStack.leadingAnchor.constraint(equalTo: glassView.contentView.leadingAnchor, constant: 16),
-            idleStack.trailingAnchor.constraint(equalTo: glassView.contentView.trailingAnchor, constant: -16),
-            idleStack.bottomAnchor.constraint(equalTo: glassView.contentView.bottomAnchor, constant: -12),
+            idleRow.leadingAnchor.constraint(equalTo: glassView.contentView.leadingAnchor, constant: 18),
+            idleRow.trailingAnchor.constraint(equalTo: glassView.contentView.trailingAnchor, constant: -10),
+            idleRow.centerYAnchor.constraint(equalTo: glassView.contentView.centerYAnchor),
 
-            activeStack.topAnchor.constraint(equalTo: glassView.contentView.topAnchor, constant: 12),
-            activeStack.leadingAnchor.constraint(equalTo: glassView.contentView.leadingAnchor, constant: 16),
-            activeStack.trailingAnchor.constraint(equalTo: glassView.contentView.trailingAnchor, constant: -16),
-            activeStack.bottomAnchor.constraint(equalTo: glassView.contentView.bottomAnchor, constant: -12)
+            activeRow.leadingAnchor.constraint(equalTo: glassView.contentView.leadingAnchor, constant: 18),
+            activeRow.trailingAnchor.constraint(equalTo: glassView.contentView.trailingAnchor, constant: -11),
+            activeRow.centerYAnchor.constraint(equalTo: glassView.contentView.centerYAnchor)
         ])
     }
 
@@ -175,6 +176,12 @@ public final class TransferBarView: UIView {
     }
 
     private func rebuildFormatMenu() {
+        var cfg = formatPopupButton.configuration ?? .tinted()
+        var attr = AttributedString(currentPreference.shortTitle)
+        attr.font = .systemFont(ofSize: 12.5, weight: .semibold)
+        cfg.attributedTitle = attr
+        formatPopupButton.configuration = cfg
+
         let actions = ImportFormatPreference.allCases.map { pref in
             UIAction(
                 title: pref.title,
@@ -182,10 +189,11 @@ public final class TransferBarView: UIView {
             ) { [weak self] _ in
                 guard let self else { return }
                 self.currentPreference = pref
+                self.rebuildFormatMenu()
                 self.onFormatPreferenceChanged?(pref)
             }
         }
-        formatPopupButton.menu = UIMenu(title: L10n.tr("format.menu_title"), children: actions)
+        formatPopupButton.menu = UIMenu(title: L10n.tr("transfer_bar.format_menu_title"), children: actions)
     }
 
     @objc private func didTapImport() {
@@ -196,37 +204,32 @@ public final class TransferBarView: UIView {
         onCancelTapped?()
     }
 
-    public func updateSelection(count: Int, totalBytes: Int64, preference: ImportFormatPreference) {
-        idleStack.isHidden = false
-        activeStack.isHidden = true
+    public func updateSelection(
+        count: Int,
+        totalBytes: Int64,
+        preference: ImportFormatPreference,
+        showFormatSelector: Bool = true
+    ) {
+        idleRow.isHidden = false
+        activeRow.isHidden = true
+        formatPopupButton.isHidden = !showFormatSelector
         if currentPreference != preference {
             currentPreference = preference
             rebuildFormatMenu()
         }
 
         let sizeText = ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file)
-        summaryLabel.text = L10n.tr("transfer_bar.selection_summary", count, sizeText)
-        LiquidGlass.configure(
-            importButton,
-            title: L10n.tr("transfer_bar.import_count", count, preference.title),
-            systemImage: "arrow.down.circle.fill",
-            role: .prominent,
-            tint: .systemBlue
-        )
+        summaryLabel.text = L10n.tr("transfer_bar.compact_summary", count, sizeText)
         importButton.isEnabled = count > 0
     }
 
     public func updateTransferProgress(_ snapshot: TransferProgressSnapshot) {
-        idleStack.isHidden = true
-        activeStack.isHidden = false
+        idleRow.isHidden = true
+        activeRow.isHidden = false
 
         let done = snapshot.completedItems + snapshot.failedCount
-        progressTitleLabel.text = L10n.tr("transfer_bar.importing_progress", done, snapshot.totalItems)
+        progressTitleLabel.text = L10n.tr("transfer_bar.compact_progress", done, snapshot.totalItems, snapshot.currentFilename)
         speedLabel.text = snapshot.formattedSpeed
         progressView.setProgress(Float(snapshot.fractionCompleted), animated: true)
-
-        let bytesDone = ByteCountFormatter.string(fromByteCount: snapshot.bytesTransferred, countStyle: .file)
-        let bytesTotal = ByteCountFormatter.string(fromByteCount: snapshot.totalBytes, countStyle: .file)
-        currentFileLabel.text = "\(snapshot.currentFilename) (\(bytesDone) / \(bytesTotal))"
     }
 }

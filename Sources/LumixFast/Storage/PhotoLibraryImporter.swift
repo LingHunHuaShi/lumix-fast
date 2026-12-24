@@ -42,11 +42,7 @@ private actor PhotosAlbumResolver {
             return existing
         }
 
-        var createdLocalID: String?
-        try await PHPhotoLibrary.shared().performChanges {
-            let createReq = PHAssetCollectionChangeRequest.creationRequestForAssetCollection(withTitle: albumName)
-            createdLocalID = createReq.placeholderForCreatedAssetCollection.localIdentifier
-        }
+        let createdLocalID = try await Self.createAlbum(named: albumName)
 
         if let createdLocalID,
            let created = PHAssetCollection.fetchAssetCollections(withLocalIdentifiers: [createdLocalID], options: nil).firstObject {
@@ -73,6 +69,18 @@ private actor PhotosAlbumResolver {
             }
         }
         return match
+    }
+
+    private static func createAlbum(named albumName: String) async throws -> String? {
+        final class CreatedIDBox: @unchecked Sendable {
+            var localID: String?
+        }
+        let box = CreatedIDBox()
+        try await PHPhotoLibrary.shared().performChanges { @Sendable in
+            let createReq = PHAssetCollectionChangeRequest.creationRequestForAssetCollection(withTitle: albumName)
+            box.localID = createReq.placeholderForCreatedAssetCollection.localIdentifier
+        }
+        return box.localID
     }
 }
 

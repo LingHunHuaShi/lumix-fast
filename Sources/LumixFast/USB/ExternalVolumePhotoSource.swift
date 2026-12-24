@@ -1,3 +1,4 @@
+@preconcurrency import AVFoundation
 import Foundation
 import UIKit
 import ImageIO
@@ -200,6 +201,15 @@ public final class ExternalVolumePhotoSource: CameraPhotoSource, @unchecked Send
             defer { self.demandController.endActivity(priority: effectivePriority) }
 
             let targetURL = item.jpgResource?.url ?? item.rawResource?.url
+            if targetURL == nil, let videoURL = item.videoResource?.url {
+                if let videoThumb = await Self.extractVideoThumbnail(
+                    from: videoURL,
+                    maxPixelSize: ThumbnailTier.listMaxPixelSize
+                ) {
+                    return videoThumb
+                }
+                throw CameraSourceError.resourceUnavailable(item.primaryFilename)
+            }
             guard let targetURL else {
                 throw CameraSourceError.resourceUnavailable(item.primaryFilename)
             }
@@ -257,6 +267,15 @@ public final class ExternalVolumePhotoSource: CameraPhotoSource, @unchecked Send
 
             let rawURL = item.rawResource?.url
             let jpgURL = item.jpgResource?.url
+            if rawURL == nil && jpgURL == nil, let videoURL = item.videoResource?.url {
+                if let videoPreview = await Self.extractVideoThumbnail(
+                    from: videoURL,
+                    maxPixelSize: ThumbnailTier.previewMaxPixelSize
+                ) {
+                    return videoPreview
+                }
+                throw CameraSourceError.resourceUnavailable(item.primaryFilename)
+            }
             guard rawURL != nil || jpgURL != nil else {
                 throw CameraSourceError.resourceUnavailable(item.primaryFilename)
             }
@@ -284,6 +303,13 @@ public final class ExternalVolumePhotoSource: CameraPhotoSource, @unchecked Send
     }
 
     public func loadThumbnailData(for item: CameraPhotoItem, highPriority: Bool) async throws -> Data {
+        if item.jpgResource?.url == nil && item.rawResource?.url == nil, let videoURL = item.videoResource?.url {
+            if let img = await Self.extractVideoThumbnail(from: videoURL, maxPixelSize: ThumbnailTier.listMaxPixelSize),
+               let data = img.jpegData(compressionQuality: 0.82) {
+                return data
+            }
+            throw CameraSourceError.resourceUnavailable(item.primaryFilename)
+        }
         let targetURL = item.jpgResource?.url ?? item.rawResource?.url
         guard let targetURL else {
             throw CameraSourceError.resourceUnavailable(item.primaryFilename)
@@ -301,6 +327,13 @@ public final class ExternalVolumePhotoSource: CameraPhotoSource, @unchecked Send
     }
 
     public func loadPreviewData(for item: CameraPhotoItem) async throws -> Data {
+        if item.jpgResource?.url == nil && item.rawResource?.url == nil, let videoURL = item.videoResource?.url {
+            if let img = await Self.extractVideoThumbnail(from: videoURL, maxPixelSize: ThumbnailTier.previewMaxPixelSize),
+               let data = img.jpegData(compressionQuality: 0.85) {
+                return data
+            }
+            throw CameraSourceError.resourceUnavailable(item.primaryFilename)
+        }
         let targetURL = item.jpgResource?.url ?? item.rawResource?.url
         guard let targetURL else {
             throw CameraSourceError.resourceUnavailable(item.primaryFilename)
@@ -314,6 +347,33 @@ public final class ExternalVolumePhotoSource: CameraPhotoSource, @unchecked Send
             }
             throw CameraSourceError.resourceUnavailable(item.primaryFilename)
         }.value
+    }
+
+    private static func extractVideoThumbnail(from url: URL, maxPixelSize: Int) async -> UIImage? {
+        await withCheckedContinuation { continuation in
+            final class Holder: @unchecked Sendable {
+                let lock = NSLock()
+                var resumed = false
+                var generator: AVAssetImageGenerator?
+            }
+            let holder = Holder()
+            let asset = AVURLAsset(url: url)
+            let generator = AVAssetImageGenerator(asset: asset)
+            generator.appliesPreferredTrackTransform = true
+            generator.maximumSize = CGSize(width: maxPixelSize, height: maxPixelSize)
+            holder.generator = generator
+
+            generator.generateCGImageAsynchronously(for: .zero) { cgImage, _, _ in
+                let shouldResume = holder.lock.withLock { () -> Bool in
+                    guard !holder.resumed else { return false }
+                    holder.resumed = true
+                    holder.generator = nil
+                    return true
+                }
+                guard shouldResume else { return }
+                continuation.resume(returning: cgImage.map { UIImage(cgImage: $0) })
+            }
+        }
     }
 
     public func downloadOriginalFiles(
@@ -563,8 +623,8 @@ public final class ExternalVolumePhotoSource: CameraPhotoSource, @unchecked Send
                     linkType: .usbStorage,
                     jpgResource: group.jpg,
                     rawResource: group.raw,
-                    thumbnailResource: group.jpg ?? group.raw,
-                    previewResource: group.jpg ?? group.raw,
+                    thumbnailResource: group.jpg ?? group.raw ?? group.video,
+                    previewResource: group.jpg ?? group.raw ?? group.video,
                     videoResource: group.video
                 )
             )

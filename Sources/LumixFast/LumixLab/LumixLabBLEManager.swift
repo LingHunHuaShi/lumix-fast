@@ -445,7 +445,11 @@ public final class LumixLabBLEManager: NSObject {
         }
     }
 
-    private func connectToPeripheral(_ target: CBPeripheral, isFirstPairing: Bool) {
+    private func connectToPeripheral(
+        _ target: CBPeripheral,
+        isFirstPairing: Bool,
+        enableStandbyScan: Bool = true
+    ) {
         guard let central, central.state == .poweredOn else { return }
         if let existing = peripheral, existing.identifier != target.identifier {
             central.cancelPeripheralConnection(existing)
@@ -453,10 +457,15 @@ public final class LumixLabBLEManager: NSObject {
         resetPeripheralSession()
         peripheral = target
         target.delegate = self
-        usePeripheral(target, central: central, isFirstPairing: isFirstPairing)
+        usePeripheral(target, central: central, isFirstPairing: isFirstPairing, enableStandbyScan: enableStandbyScan)
     }
 
-    private func usePeripheral(_ target: CBPeripheral, central: CBCentralManager, isFirstPairing: Bool) {
+    private func usePeripheral(
+        _ target: CBPeripheral,
+        central: CBCentralManager,
+        isFirstPairing: Bool,
+        enableStandbyScan: Bool = true
+    ) {
         peripheral = target
         target.delegate = self
         switch target.state {
@@ -464,7 +473,7 @@ public final class LumixLabBLEManager: NSObject {
             beginServiceDiscovery(for: target)
         case .connecting:
             setBLEState(.connecting(activeConnectName, isFirstPairing: isFirstPairing))
-            if !isFirstPairing { startStandbyScan() }
+            if !isFirstPairing && enableStandbyScan { startStandbyScan() }
         case .disconnecting:
             setBLEState(.waitingForCamera(activeConnectName))
             scheduleReconnect(after: 1.0)
@@ -472,7 +481,7 @@ public final class LumixLabBLEManager: NSObject {
             setBLEState(isFirstPairing ? .connecting(activeConnectName, isFirstPairing: true) : .waitingForCamera(activeConnectName))
             central.connect(target, options: nil)
             // Also scan by advertising service in case the camera rotated its RPA MAC address after power-cycle.
-            if !isFirstPairing {
+            if !isFirstPairing && enableStandbyScan {
                 startStandbyScan()
             }
         @unknown default:
@@ -1057,7 +1066,11 @@ extension LumixLabBLEManager: CBCentralManagerDelegate {
         }
 
         stopStandbyScan()
-        connectToPeripheral(peripheral, isFirstPairing: false)
+        if self.peripheral?.identifier == peripheral.identifier,
+           (peripheral.state == .connecting || peripheral.state == .connected) {
+            return
+        }
+        connectToPeripheral(peripheral, isFirstPairing: false, enableStandbyScan: false)
     }
 }
 
