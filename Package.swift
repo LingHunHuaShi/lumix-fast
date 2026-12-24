@@ -30,7 +30,9 @@ let package = Package(
                 .linkedFramework("CoreBluetooth", .when(platforms: [.iOS])),
                 .linkedFramework("NetworkExtension", .when(platforms: [.iOS])),
                 .linkedFramework("Network", .when(platforms: [.iOS])),
-                .linkedFramework("Security", .when(platforms: [.iOS]))
+                .linkedFramework("Security", .when(platforms: [.iOS])),
+                .linkedFramework("AVFoundation", .when(platforms: [.iOS])),
+                .linkedFramework("AVKit", .when(platforms: [.iOS]))
             ]
         )
     ]

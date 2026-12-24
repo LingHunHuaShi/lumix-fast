@@ -896,7 +896,8 @@ public struct LumixLabGalleryItem: Codable, Sendable, Equatable {
             rawResource: rawRes,
             thumbnailResource: thumbRes,
             previewResource: previewRes,
-            videoResource: videoRes
+            videoResource: videoRes,
+            durationText: MediaDurationFormatter.normalizeCameraText(durationText)
         )
     }
 }

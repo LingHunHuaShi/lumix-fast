@@ -1,14 +1,11 @@
 import UIKit
 import UniformTypeIdentifiers
 
-/// Embedded Liquid Glass step-by-step guidance card for the LUMIX Lab Bluetooth -> Wi-Fi connection workflow.
+/// Clean native iOS grouped workflow view for the LUMIX Lab Bluetooth -> Wi-Fi connection pipeline.
 ///
-/// Guides users cleanly through:
-/// 1. First-time pure-BLE camera pairing (camera menu path + live discovered camera picker).
-/// 2. Daily auto-BLE reconnect & 5GHz/2.4GHz band selection.
-/// 3. One-tap remote Wi-Fi AP activation via Bluetooth (zero camera menu clicks).
-/// 4. Dual-track hotspot join: system popup (paid cert) OR auto-detection + copy password / Control Center guide
-///    tailored for free Apple ID sideloading & LiveContainer.
+/// Follows iOS 26 HIG strictly: zero Liquid Glass on content cards, clean `.secondarySystemGroupedBackground`
+/// surfaces, a thin 3-segment progress bar, concise 1–2 line daily status copy, and progressive disclosure
+/// via the `?` help sheet for verbose camera menu / VPN / LiveContainer instructions.
 @MainActor
 public final class LumixBLEGuideCardView: UIView {
     // MARK: - Callbacks
@@ -23,6 +20,7 @@ public final class LumixBLEGuideCardView: UIView {
     public var onUnpairTapped: (() -> Void)?
     public var onBandChanged: ((LumixLabFrequencyBand) -> Void)?
     public var onSwitchToManualModeTapped: (() -> Void)?
+    public var onHelpTapped: (() -> Void)?
     public var onShowToast: ((String) -> Void)?
 
     // MARK: - UI Hierarchy
@@ -36,110 +34,114 @@ public final class LumixBLEGuideCardView: UIView {
         return sv
     }()
 
-    private let cardGlass = GlassView(style: .regular, shape: .rounded(26), interactive: false)
-
     private let rootStack: UIStackView = {
         let s = UIStackView()
         s.axis = .vertical
-        s.spacing = 12
+        s.spacing = 14
         s.alignment = .fill
         s.translatesAutoresizingMaskIntoConstraints = false
         return s
     }()
 
-    // 3-Step horizontal stepper
-    private let stepperStack: UIStackView = {
-        let s = UIStackView()
-        s.axis = .horizontal
-        s.distribution = .fillEqually
-        s.spacing = 6
-        return s
-    }()
-    private let step1Pill = StepPillView(index: 1, title: L10n.tr("ble_guide.step.1"))
-    private let step2Pill = StepPillView(index: 2, title: L10n.tr("ble_guide.step.2"))
-    private let step3Pill = StepPillView(index: 3, title: L10n.tr("ble_guide.step.3"))
+    // Thin 3-segment progress bar + caption
+    private let progressBar = StepProgressBarView()
 
-    // Hero header
-    private let heroRow: UIStackView = {
-        let s = UIStackView()
-        s.axis = .horizontal
-        s.alignment = .center
-        s.spacing = 10
-        return s
+    // Main status card (native grouped surface, zero nested glass)
+    private let heroCard: UIView = {
+        let v = UIView()
+        v.backgroundColor = .secondarySystemGroupedBackground
+        v.layer.cornerRadius = LumixTheme.cardCornerRadius
+        v.layer.cornerCurve = .continuous
+        return v
     }()
 
     private let heroIconView: UIImageView = {
         let iv = UIImageView()
         iv.contentMode = .scaleAspectFit
-        iv.tintColor = .systemBlue
         iv.translatesAutoresizingMaskIntoConstraints = false
-        iv.widthAnchor.constraint(equalToConstant: 32).isActive = true
-        iv.heightAnchor.constraint(equalToConstant: 32).isActive = true
+        iv.widthAnchor.constraint(equalToConstant: 46).isActive = true
+        iv.heightAnchor.constraint(equalToConstant: 46).isActive = true
         return iv
+    }()
+
+    private let heroSpinnerBox: UIView = {
+        let v = UIView()
+        v.backgroundColor = .tertiarySystemFill
+        v.layer.cornerRadius = 11
+        v.layer.cornerCurve = .continuous
+        v.isHidden = true
+        v.translatesAutoresizingMaskIntoConstraints = false
+        v.widthAnchor.constraint(equalToConstant: 46).isActive = true
+        v.heightAnchor.constraint(equalToConstant: 46).isActive = true
+        return v
     }()
 
     private let heroSpinner: UIActivityIndicatorView = {
         let ai = UIActivityIndicatorView(style: .medium)
         ai.hidesWhenStopped = true
-        ai.isHidden = true
+        ai.translatesAutoresizingMaskIntoConstraints = false
         return ai
-    }()
-
-    private let heroTitleStack: UIStackView = {
-        let s = UIStackView()
-        s.axis = .vertical
-        s.spacing = 2
-        return s
     }()
 
     private let titleLabel: UILabel = {
         let l = UILabel()
-        l.font = .systemFont(ofSize: 17, weight: .semibold)
+        l.font = .systemFont(ofSize: 19, weight: .semibold)
         l.textColor = .label
+        l.textAlignment = .center
         l.numberOfLines = 2
         return l
     }()
 
-    private let badgeLabel: UILabel = {
+    private let subtitleLabel: UILabel = {
         let l = UILabel()
-        l.font = .monospacedSystemFont(ofSize: 11.5, weight: .medium)
+        l.font = .systemFont(ofSize: 14, weight: .regular)
         l.textColor = .secondaryLabel
-        l.numberOfLines = 2
+        l.textAlignment = .center
+        l.numberOfLines = 0
         return l
     }()
 
-    // Live auto-detect pulsing banner (shown in awaitingHotspotJoin)
-    private let liveBannerContainer: UIView = {
+    private let metaLabel: UILabel = {
+        let l = UILabel()
+        l.font = .monospacedDigitSystemFont(ofSize: 12.5, weight: .medium)
+        l.textColor = .tertiaryLabel
+        l.textAlignment = .center
+        l.isHidden = true
+        return l
+    }()
+
+    // Subtle live probing row (shown inside awaitingHotspotJoin)
+    private let liveStatusRow: UIView = {
         let v = UIView()
-        v.backgroundColor = UIColor.systemBlue.withAlphaComponent(0.12)
+        v.backgroundColor = UIColor.systemBlue.withAlphaComponent(0.10)
         v.layer.cornerRadius = 12
         v.layer.cornerCurve = .continuous
         v.isHidden = true
         return v
     }()
 
-    private let liveBannerSpinner: UIActivityIndicatorView = {
+    private let liveSpinner: UIActivityIndicatorView = {
         let ai = UIActivityIndicatorView(style: .medium)
-        ai.transform = CGAffineTransform(scaleX: 0.78, y: 0.78)
+        ai.transform = CGAffineTransform(scaleX: 0.76, y: 0.76)
         ai.color = .systemBlue
         ai.translatesAutoresizingMaskIntoConstraints = false
         return ai
     }()
 
-    private let liveBannerLabel: UILabel = {
+    private let liveLabel: UILabel = {
         let l = UILabel()
-        l.font = .systemFont(ofSize: 12.5, weight: .semibold)
+        l.font = .systemFont(ofSize: 13, weight: .medium)
         l.textColor = .systemBlue
         l.numberOfLines = 2
         l.translatesAutoresizingMaskIntoConstraints = false
         return l
     }()
 
-    // Wi-Fi frequency band row (shown in bleReady)
-    private let bandRowContainer: UIView = {
+    // Clean grouped setting row for Wi-Fi frequency band (shown in bleReady)
+    private let bandCard: UIView = {
         let v = UIView()
-        v.backgroundColor = UIColor.secondarySystemFill.withAlphaComponent(0.45)
-        v.layer.cornerRadius = 12
+        v.backgroundColor = .secondarySystemGroupedBackground
+        v.layer.cornerRadius = LumixTheme.cardCornerRadius
         v.layer.cornerCurve = .continuous
         v.isHidden = true
         return v
@@ -148,7 +150,7 @@ public final class LumixBLEGuideCardView: UIView {
     private let bandTitleLabel: UILabel = {
         let l = UILabel()
         l.text = L10n.tr("ble_guide.band.title")
-        l.font = .systemFont(ofSize: 13, weight: .medium)
+        l.font = .systemFont(ofSize: 15, weight: .regular)
         l.textColor = .label
         l.translatesAutoresizingMaskIntoConstraints = false
         return l
@@ -158,18 +160,18 @@ public final class LumixBLEGuideCardView: UIView {
         var cfg = UIButton.Configuration.plain()
         cfg.baseForegroundColor = .systemBlue
         cfg.indicator = .popup
-        cfg.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: 8, bottom: 6, trailing: 4)
+        cfg.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: 8, bottom: 6, trailing: 2)
         let btn = UIButton(configuration: cfg)
         btn.showsMenuAsPrimaryAction = true
         btn.translatesAutoresizingMaskIntoConstraints = false
         return btn
     }()
 
-    // Credentials panel (shown in awaitingHotspotJoin)
-    private let credentialsContainer: UIView = {
+    // Clean grouped 2-row credentials card (shown in awaitingHotspotJoin)
+    private let credentialsCard: UIView = {
         let v = UIView()
-        v.backgroundColor = UIColor.secondarySystemFill.withAlphaComponent(0.55)
-        v.layer.cornerRadius = 14
+        v.backgroundColor = .secondarySystemGroupedBackground
+        v.layer.cornerRadius = LumixTheme.cardCornerRadius
         v.layer.cornerCurve = .continuous
         v.isHidden = true
         return v
@@ -177,14 +179,15 @@ public final class LumixBLEGuideCardView: UIView {
 
     private let ssidValueLabel: UILabel = {
         let l = UILabel()
-        l.font = .monospacedSystemFont(ofSize: 14, weight: .bold)
+        l.font = .monospacedSystemFont(ofSize: 15, weight: .semibold)
         l.textColor = .label
+        l.textAlignment = .right
         return l
     }()
 
     private let passwordValueLabel: UILabel = {
         let l = UILabel()
-        l.font = .monospacedSystemFont(ofSize: 14, weight: .semibold)
+        l.font = .monospacedSystemFont(ofSize: 15, weight: .semibold)
         l.textColor = .label
         return l
     }()
@@ -198,60 +201,44 @@ public final class LumixBLEGuideCardView: UIView {
     }()
 
     private let copyPasswordInlineButton: UIButton = {
-        let b = LiquidGlass.makeButton(
-            title: L10n.tr("ble_guide.creds.copy_password"),
-            systemImage: "doc.on.doc",
-            role: .standard,
-            tint: .systemBlue,
-            compact: true
-        )
-        return b
+        var cfg = UIButton.Configuration.tinted()
+        cfg.cornerStyle = .capsule
+        cfg.buttonSize = .mini
+        cfg.baseForegroundColor = .systemBlue
+        cfg.baseBackgroundColor = .systemBlue
+        var attr = AttributedString(L10n.tr("common.copy"))
+        attr.font = .systemFont(ofSize: 12.5, weight: .semibold)
+        cfg.attributedTitle = attr
+        return UIButton(configuration: cfg)
     }()
 
-    // Step-by-step instructions container
-    private let guideBox: UIView = {
+    // Discovered cameras grouped list (shown during scanning)
+    private let discoveredCard: UIView = {
         let v = UIView()
-        v.backgroundColor = UIColor.secondarySystemFill.withAlphaComponent(0.38)
-        v.layer.cornerRadius = 14
+        v.backgroundColor = .secondarySystemGroupedBackground
+        v.layer.cornerRadius = LumixTheme.cardCornerRadius
         v.layer.cornerCurve = .continuous
+        v.isHidden = true
         return v
     }()
 
-    private let guideHeaderLabel: UILabel = {
-        let l = UILabel()
-        l.font = .systemFont(ofSize: 12.5, weight: .semibold)
-        l.textColor = .secondaryLabel
-        l.translatesAutoresizingMaskIntoConstraints = false
-        return l
-    }()
-
-    private let guideBodyLabel: UILabel = {
-        let l = UILabel()
-        l.font = .systemFont(ofSize: 13, weight: .regular)
-        l.textColor = .label
-        l.numberOfLines = 0
-        l.translatesAutoresizingMaskIntoConstraints = false
-        return l
-    }()
-
-    // Discovered BLE cameras list (during scanning)
     private let discoveredListStack: UIStackView = {
         let s = UIStackView()
         s.axis = .vertical
-        s.spacing = 8
-        s.isHidden = true
+        s.spacing = 0
+        s.translatesAutoresizingMaskIntoConstraints = false
         return s
     }()
 
-    // Action buttons area
+    // Primary + Secondary action controls
     private let primaryButton: UIButton = {
         let b = LiquidGlass.makeButton(
-            title: L10n.tr("ble_guide.action.scan_nearby"),
-            systemImage: "dot.radiowaves.left.and.right",
+            title: L10n.tr("ble.action.scan_short"),
+            systemImage: "magnifyingglass",
             role: .prominent,
             tint: .systemBlue
         )
-        b.heightAnchor.constraint(greaterThanOrEqualToConstant: 46).isActive = true
+        b.heightAnchor.constraint(greaterThanOrEqualToConstant: 48).isActive = true
         return b
     }()
 
@@ -259,20 +246,19 @@ public final class LumixBLEGuideCardView: UIView {
         let s = UIStackView()
         s.axis = .horizontal
         s.distribution = .fillEqually
-        s.spacing = 8
+        s.spacing = 10
         s.isHidden = true
         return s
     }()
 
     private let secondaryLeftButton: UIButton = {
         let b = LiquidGlass.makeButton(
-            title: L10n.tr("common.open_settings"),
+            title: L10n.tr("common.system_settings"),
             systemImage: "gear",
             role: .standard,
-            tint: .systemBlue,
-            compact: false
+            tint: .systemBlue
         )
-        b.heightAnchor.constraint(greaterThanOrEqualToConstant: 42).isActive = true
+        b.heightAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
         return b
     }()
 
@@ -281,38 +267,19 @@ public final class LumixBLEGuideCardView: UIView {
             title: L10n.tr("ble_guide.action.probe_now"),
             systemImage: "arrow.clockwise",
             role: .standard,
-            tint: .label,
-            compact: false
+            tint: .label
         )
-        b.heightAnchor.constraint(greaterThanOrEqualToConstant: 42).isActive = true
+        b.heightAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
         return b
     }()
 
-    private let footerStack: UIStackView = {
-        let s = UIStackView()
-        s.axis = .horizontal
-        s.distribution = .equalSpacing
-        s.alignment = .center
-        return s
-    }()
-
-    private let switchManualButton: UIButton = {
+    private let helpLinkButton: UIButton = {
         var cfg = UIButton.Configuration.plain()
-        cfg.buttonSize = .mini
+        cfg.buttonSize = .small
         cfg.baseForegroundColor = .secondaryLabel
-        var attr = AttributedString(L10n.tr("ble_guide.footer.switch_manual"))
-        attr.font = .systemFont(ofSize: 12, weight: .medium)
-        cfg.attributedTitle = attr
-        return UIButton(configuration: cfg)
-    }()
-
-    private let managePairButton: UIButton = {
-        var cfg = UIButton.Configuration.plain()
-        cfg.buttonSize = .mini
-        cfg.baseForegroundColor = .systemOrange
-        var attr = AttributedString(L10n.tr("ble_guide.footer.manage_pair"))
-        attr.font = .systemFont(ofSize: 12, weight: .medium)
-        cfg.attributedTitle = attr
+        cfg.image = UIImage(systemName: "questionmark.circle")
+        cfg.imagePadding = 5
+        cfg.preferredSymbolConfigurationForImage = UIImage.SymbolConfiguration(pointSize: 12, weight: .medium)
         let b = UIButton(configuration: cfg)
         b.isHidden = true
         return b
@@ -344,6 +311,7 @@ public final class LumixBLEGuideCardView: UIView {
         case cancelWiFi
         case copyPassword
         case rescan
+        case switchManual
     }
 
     // MARK: - Init
@@ -365,60 +333,87 @@ public final class LumixBLEGuideCardView: UIView {
 
     private func setupLayout() {
         addSubview(scrollView)
-        scrollView.addSubview(cardGlass)
-        cardGlass.contentView.addSubview(rootStack)
+        scrollView.addSubview(rootStack)
 
-        stepperStack.addArrangedSubview(step1Pill)
-        stepperStack.addArrangedSubview(step2Pill)
-        stepperStack.addArrangedSubview(step3Pill)
+        heroSpinnerBox.addSubview(heroSpinner)
 
-        heroTitleStack.addArrangedSubview(titleLabel)
-        heroTitleStack.addArrangedSubview(badgeLabel)
-        heroRow.addArrangedSubview(heroSpinner)
-        heroRow.addArrangedSubview(heroIconView)
-        heroRow.addArrangedSubview(heroTitleStack)
+        let heroStack = UIStackView(arrangedSubviews: [
+            heroIconView,
+            heroSpinnerBox,
+            titleLabel,
+            subtitleLabel,
+            metaLabel
+        ])
+        heroStack.axis = .vertical
+        heroStack.alignment = .center
+        heroStack.spacing = 6
+        heroStack.setCustomSpacing(14, after: heroIconView)
+        heroStack.setCustomSpacing(14, after: heroSpinnerBox)
+        heroStack.translatesAutoresizingMaskIntoConstraints = false
+        heroCard.addSubview(heroStack)
 
-        liveBannerContainer.addSubview(liveBannerSpinner)
-        liveBannerContainer.addSubview(liveBannerLabel)
+        liveStatusRow.addSubview(liveSpinner)
+        liveStatusRow.addSubview(liveLabel)
 
-        bandRowContainer.addSubview(bandTitleLabel)
-        bandRowContainer.addSubview(bandPopupButton)
+        bandCard.addSubview(bandTitleLabel)
+        bandCard.addSubview(bandPopupButton)
 
-        // Credentials inner stack
-        let ssidTitle = makeMiniCaption(L10n.tr("ble_guide.creds.ssid_caption"))
-        let passTitle = makeMiniCaption(L10n.tr("ble_guide.creds.password_caption"))
-        let passRow = UIStackView(arrangedSubviews: [passwordValueLabel, togglePasswordButton, UIView(), copyPasswordInlineButton])
+        // Credentials 2-row native grouped card
+        let ssidKey = UILabel()
+        ssidKey.text = L10n.tr("ble.creds.ssid_short")
+        ssidKey.font = .systemFont(ofSize: 15, weight: .regular)
+        ssidKey.textColor = .secondaryLabel
+        ssidKey.setContentHuggingPriority(.required, for: .horizontal)
+
+        let ssidRow = UIStackView(arrangedSubviews: [ssidKey, ssidValueLabel])
+        ssidRow.axis = .horizontal
+        ssidRow.alignment = .center
+        ssidRow.spacing = 12
+
+        let passKey = UILabel()
+        passKey.text = L10n.tr("ble.creds.password_short")
+        passKey.font = .systemFont(ofSize: 15, weight: .regular)
+        passKey.textColor = .secondaryLabel
+        passKey.setContentHuggingPriority(.required, for: .horizontal)
+
+        let passControls = UIStackView(arrangedSubviews: [passwordValueLabel, togglePasswordButton, copyPasswordInlineButton])
+        passControls.axis = .horizontal
+        passControls.alignment = .center
+        passControls.spacing = 6
+
+        let passSpacer = UIView()
+        passSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        let passRow = UIStackView(arrangedSubviews: [passKey, passSpacer, passControls])
         passRow.axis = .horizontal
         passRow.alignment = .center
-        passRow.spacing = 6
-        let credStack = UIStackView(arrangedSubviews: [ssidTitle, ssidValueLabel, passTitle, passRow])
-        credStack.axis = .vertical
-        credStack.spacing = 4
-        credStack.setCustomSpacing(8, after: ssidValueLabel)
-        credStack.translatesAutoresizingMaskIntoConstraints = false
-        credentialsContainer.addSubview(credStack)
+        passRow.spacing = 8
 
-        guideBox.addSubview(guideHeaderLabel)
-        guideBox.addSubview(guideBodyLabel)
+        let credDivider = UIView()
+        credDivider.backgroundColor = .separator
+        credDivider.heightAnchor.constraint(equalToConstant: 0.5).isActive = true
+
+        let credStack = UIStackView(arrangedSubviews: [ssidRow, credDivider, passRow])
+        credStack.axis = .vertical
+        credStack.spacing = 12
+        credStack.translatesAutoresizingMaskIntoConstraints = false
+        credentialsCard.addSubview(credStack)
+
+        discoveredCard.addSubview(discoveredListStack)
 
         secondaryActionRow.addArrangedSubview(secondaryLeftButton)
         secondaryActionRow.addArrangedSubview(secondaryRightButton)
 
-        footerStack.addArrangedSubview(switchManualButton)
-        footerStack.addArrangedSubview(managePairButton)
-
-        rootStack.addArrangedSubview(stepperStack)
-        rootStack.addArrangedSubview(heroRow)
-        rootStack.addArrangedSubview(liveBannerContainer)
-        rootStack.addArrangedSubview(bandRowContainer)
-        rootStack.addArrangedSubview(credentialsContainer)
-        rootStack.addArrangedSubview(discoveredListStack)
-        rootStack.addArrangedSubview(guideBox)
+        rootStack.addArrangedSubview(progressBar)
+        rootStack.addArrangedSubview(heroCard)
+        rootStack.addArrangedSubview(liveStatusRow)
+        rootStack.addArrangedSubview(bandCard)
+        rootStack.addArrangedSubview(credentialsCard)
+        rootStack.addArrangedSubview(discoveredCard)
         rootStack.addArrangedSubview(primaryButton)
         rootStack.addArrangedSubview(secondaryActionRow)
-        rootStack.addArrangedSubview(footerStack)
+        rootStack.addArrangedSubview(helpLinkButton)
 
-        LiquidGlass.hideSystemTopEdgeEffect(of: scrollView)
+        rootStack.setCustomSpacing(18, after: discoveredCard)
 
         NSLayoutConstraint.activate([
             scrollView.topAnchor.constraint(equalTo: topAnchor),
@@ -427,46 +422,42 @@ public final class LumixBLEGuideCardView: UIView {
             scrollView.bottomAnchor.constraint(equalTo: bottomAnchor),
             scrollView.contentLayoutGuide.widthAnchor.constraint(equalTo: scrollView.frameLayoutGuide.widthAnchor),
 
-            cardGlass.topAnchor.constraint(equalTo: scrollView.contentLayoutGuide.topAnchor, constant: 6),
-            cardGlass.bottomAnchor.constraint(equalTo: scrollView.contentLayoutGuide.bottomAnchor, constant: -10),
-            cardGlass.centerXAnchor.constraint(equalTo: scrollView.contentLayoutGuide.centerXAnchor),
-            cardGlass.leadingAnchor.constraint(greaterThanOrEqualTo: scrollView.contentLayoutGuide.leadingAnchor),
-            cardGlass.trailingAnchor.constraint(lessThanOrEqualTo: scrollView.contentLayoutGuide.trailingAnchor),
-            cardGlass.widthAnchor.constraint(equalTo: scrollView.frameLayoutGuide.widthAnchor).withPriority(.defaultHigh),
-            cardGlass.widthAnchor.constraint(lessThanOrEqualToConstant: 400),
+            rootStack.topAnchor.constraint(equalTo: scrollView.contentLayoutGuide.topAnchor, constant: 12),
+            rootStack.bottomAnchor.constraint(equalTo: scrollView.contentLayoutGuide.bottomAnchor, constant: -28),
+            rootStack.leadingAnchor.constraint(equalTo: scrollView.contentLayoutGuide.leadingAnchor, constant: 16),
+            rootStack.trailingAnchor.constraint(equalTo: scrollView.contentLayoutGuide.trailingAnchor, constant: -16),
 
-            rootStack.topAnchor.constraint(equalTo: cardGlass.contentView.topAnchor, constant: 18),
-            rootStack.leadingAnchor.constraint(equalTo: cardGlass.contentView.leadingAnchor, constant: 18),
-            rootStack.trailingAnchor.constraint(equalTo: cardGlass.contentView.trailingAnchor, constant: -18),
-            rootStack.bottomAnchor.constraint(equalTo: cardGlass.contentView.bottomAnchor, constant: -14),
+            heroSpinner.centerXAnchor.constraint(equalTo: heroSpinnerBox.centerXAnchor),
+            heroSpinner.centerYAnchor.constraint(equalTo: heroSpinnerBox.centerYAnchor),
 
-            liveBannerSpinner.leadingAnchor.constraint(equalTo: liveBannerContainer.leadingAnchor, constant: 12),
-            liveBannerSpinner.centerYAnchor.constraint(equalTo: liveBannerContainer.centerYAnchor),
-            liveBannerLabel.topAnchor.constraint(equalTo: liveBannerContainer.topAnchor, constant: 10),
-            liveBannerLabel.bottomAnchor.constraint(equalTo: liveBannerContainer.bottomAnchor, constant: -10),
-            liveBannerLabel.leadingAnchor.constraint(equalTo: liveBannerSpinner.trailingAnchor, constant: 8),
-            liveBannerLabel.trailingAnchor.constraint(equalTo: liveBannerContainer.trailingAnchor, constant: -12),
+            heroStack.topAnchor.constraint(equalTo: heroCard.topAnchor, constant: 24),
+            heroStack.bottomAnchor.constraint(equalTo: heroCard.bottomAnchor, constant: -22),
+            heroStack.leadingAnchor.constraint(equalTo: heroCard.leadingAnchor, constant: 20),
+            heroStack.trailingAnchor.constraint(equalTo: heroCard.trailingAnchor, constant: -20),
 
-            bandTitleLabel.leadingAnchor.constraint(equalTo: bandRowContainer.leadingAnchor, constant: 12),
-            bandTitleLabel.centerYAnchor.constraint(equalTo: bandRowContainer.centerYAnchor),
-            bandPopupButton.topAnchor.constraint(equalTo: bandRowContainer.topAnchor, constant: 4),
-            bandPopupButton.bottomAnchor.constraint(equalTo: bandRowContainer.bottomAnchor, constant: -4),
-            bandPopupButton.trailingAnchor.constraint(equalTo: bandRowContainer.trailingAnchor, constant: -8),
+            liveSpinner.leadingAnchor.constraint(equalTo: liveStatusRow.leadingAnchor, constant: 14),
+            liveSpinner.centerYAnchor.constraint(equalTo: liveStatusRow.centerYAnchor),
+            liveLabel.topAnchor.constraint(equalTo: liveStatusRow.topAnchor, constant: 11),
+            liveLabel.bottomAnchor.constraint(equalTo: liveStatusRow.bottomAnchor, constant: -11),
+            liveLabel.leadingAnchor.constraint(equalTo: liveSpinner.trailingAnchor, constant: 10),
+            liveLabel.trailingAnchor.constraint(equalTo: liveStatusRow.trailingAnchor, constant: -14),
+
+            bandTitleLabel.leadingAnchor.constraint(equalTo: bandCard.leadingAnchor, constant: 16),
+            bandTitleLabel.centerYAnchor.constraint(equalTo: bandCard.centerYAnchor),
+            bandPopupButton.topAnchor.constraint(equalTo: bandCard.topAnchor, constant: 7),
+            bandPopupButton.bottomAnchor.constraint(equalTo: bandCard.bottomAnchor, constant: -7),
+            bandPopupButton.trailingAnchor.constraint(equalTo: bandCard.trailingAnchor, constant: -12),
             bandPopupButton.leadingAnchor.constraint(greaterThanOrEqualTo: bandTitleLabel.trailingAnchor, constant: 8),
 
-            credStack.topAnchor.constraint(equalTo: credentialsContainer.topAnchor, constant: 12),
-            credStack.bottomAnchor.constraint(equalTo: credentialsContainer.bottomAnchor, constant: -12),
-            credStack.leadingAnchor.constraint(equalTo: credentialsContainer.leadingAnchor, constant: 12),
-            credStack.trailingAnchor.constraint(equalTo: credentialsContainer.trailingAnchor, constant: -12),
+            credStack.topAnchor.constraint(equalTo: credentialsCard.topAnchor, constant: 14),
+            credStack.bottomAnchor.constraint(equalTo: credentialsCard.bottomAnchor, constant: -14),
+            credStack.leadingAnchor.constraint(equalTo: credentialsCard.leadingAnchor, constant: 16),
+            credStack.trailingAnchor.constraint(equalTo: credentialsCard.trailingAnchor, constant: -16),
 
-            guideHeaderLabel.topAnchor.constraint(equalTo: guideBox.topAnchor, constant: 11),
-            guideHeaderLabel.leadingAnchor.constraint(equalTo: guideBox.leadingAnchor, constant: 12),
-            guideHeaderLabel.trailingAnchor.constraint(equalTo: guideBox.trailingAnchor, constant: -12),
-
-            guideBodyLabel.topAnchor.constraint(equalTo: guideHeaderLabel.bottomAnchor, constant: 6),
-            guideBodyLabel.leadingAnchor.constraint(equalTo: guideBox.leadingAnchor, constant: 12),
-            guideBodyLabel.trailingAnchor.constraint(equalTo: guideBox.trailingAnchor, constant: -12),
-            guideBodyLabel.bottomAnchor.constraint(equalTo: guideBox.bottomAnchor, constant: -12)
+            discoveredListStack.topAnchor.constraint(equalTo: discoveredCard.topAnchor),
+            discoveredListStack.bottomAnchor.constraint(equalTo: discoveredCard.bottomAnchor),
+            discoveredListStack.leadingAnchor.constraint(equalTo: discoveredCard.leadingAnchor),
+            discoveredListStack.trailingAnchor.constraint(equalTo: discoveredCard.trailingAnchor)
         ])
     }
 
@@ -476,8 +467,7 @@ public final class LumixBLEGuideCardView: UIView {
         secondaryRightButton.addTarget(self, action: #selector(didTapSecondaryRight), for: .touchUpInside)
         togglePasswordButton.addTarget(self, action: #selector(didTapTogglePassword), for: .touchUpInside)
         copyPasswordInlineButton.addTarget(self, action: #selector(didTapCopyPassword), for: .touchUpInside)
-        switchManualButton.addTarget(self, action: #selector(didTapSwitchManual), for: .touchUpInside)
-        managePairButton.addTarget(self, action: #selector(didTapManagePair), for: .touchUpInside)
+        helpLinkButton.addTarget(self, action: #selector(didTapHelp), for: .touchUpInside)
     }
 
     // MARK: - Rendering
@@ -485,263 +475,217 @@ public final class LumixBLEGuideCardView: UIView {
     public func render(state: LumixLabWorkflowState) {
         currentState = state
 
-        // Reset optional sections
+        // Reset optional views
         heroSpinner.stopAnimating()
-        heroSpinner.isHidden = true
+        heroSpinnerBox.isHidden = true
         heroIconView.isHidden = false
-        liveBannerSpinner.stopAnimating()
-        liveBannerContainer.isHidden = true
-        bandRowContainer.isHidden = true
-        credentialsContainer.isHidden = true
-        discoveredListStack.isHidden = true
+        metaLabel.isHidden = true
+        liveSpinner.stopAnimating()
+        liveStatusRow.isHidden = true
+        bandCard.isHidden = true
+        credentialsCard.isHidden = true
+        discoveredCard.isHidden = true
         secondaryActionRow.isHidden = true
-        managePairButton.isHidden = true
-        guideBox.backgroundColor = UIColor.secondarySystemFill.withAlphaComponent(0.38)
-
-        let symCfg = UIImage.SymbolConfiguration(pointSize: 24, weight: .semibold)
+        helpLinkButton.isHidden = true
 
         switch state {
         case .bluetoothUnavailable(let reason):
-            updateStepper(s1: .pending, s2: .pending, s3: .pending)
-            heroIconView.image = UIImage(systemName: "exclamationmark.triangle.fill", withConfiguration: symCfg)
-            heroIconView.tintColor = .systemOrange
-            titleLabel.text = L10n.tr("ble_guide.bt_unavailable.title")
-            badgeLabel.text = L10n.tr("ble_guide.bt_unavailable.badge")
-            guideHeaderLabel.text = L10n.tr("ble_guide.bt_unavailable.header")
-            guideBodyLabel.text = L10n.tr("ble_guide.bt_unavailable.body", reason)
+            progressBar.configure(activeStep: 1, completedCount: 0, caption: L10n.tr("ble.step.bt_perm"))
+            heroIconView.image = LumixTheme.settingsIcon(systemName: "exclamationmark.triangle.fill", backgroundColor: .systemOrange, size: 46)
+            titleLabel.text = L10n.tr("ble.title.bt_perm")
+            subtitleLabel.text = reason
             primaryActionKind = .openSettings
             LiquidGlass.configure(primaryButton, title: L10n.tr("common.open_settings"), systemImage: "gear", role: .prominent, tint: .systemBlue)
+            secondaryLeftKind = .switchManual
+            LiquidGlass.configure(secondaryLeftButton, title: L10n.tr("ble.action.switch_manual"), systemImage: "wifi", role: .standard, tint: .systemBlue)
+            secondaryRightKind = .rescan
+            LiquidGlass.configure(secondaryRightButton, title: L10n.tr("common.retry"), systemImage: "arrow.clockwise", role: .standard, tint: .label)
+            secondaryActionRow.isHidden = false
 
         case .unpaired:
-            updateStepper(s1: .active, s2: .pending, s3: .pending)
-            heroIconView.image = UIImage(systemName: "dot.radiowaves.left.and.right", withConfiguration: symCfg)
-            heroIconView.tintColor = .systemBlue
-            titleLabel.text = L10n.tr("ble_guide.unpaired.title")
-            badgeLabel.text = L10n.tr("ble_guide.unpaired.badge")
-            guideHeaderLabel.text = L10n.tr("ble_guide.unpaired.header")
-            guideBodyLabel.text = L10n.tr("ble_guide.unpaired.body")
+            progressBar.configure(activeStep: 1, completedCount: 0, caption: L10n.tr("ble.step.first_pair"))
+            heroIconView.image = LumixTheme.settingsIcon(systemName: "dot.radiowaves.left.and.right", backgroundColor: .systemBlue, size: 46)
+            titleLabel.text = L10n.tr("ble.title.pair_camera")
+            subtitleLabel.text = L10n.tr("ble.sub.pair_camera")
             primaryActionKind = .startScan
-            LiquidGlass.configure(primaryButton, title: L10n.tr("ble_guide.action.scan_nearby"), systemImage: "magnifyingglass", role: .prominent, tint: .systemBlue)
+            LiquidGlass.configure(primaryButton, title: L10n.tr("ble.action.scan_short"), systemImage: "magnifyingglass", role: .prominent, tint: .systemBlue)
+            setHelpLink(title: L10n.tr("ble.help.pairing_path"))
 
         case .scanning(let discovered):
-            updateStepper(s1: .active, s2: .pending, s3: .pending)
-            heroIconView.isHidden = true
-            heroSpinner.isHidden = false
-            heroSpinner.startAnimating()
-            titleLabel.text = discovered.isEmpty
-                ? L10n.tr("ble_guide.scanning.title_empty")
-                : L10n.tr("ble_guide.scanning.title_found", discovered.count)
-            badgeLabel.text = discovered.isEmpty
-                ? L10n.tr("ble_guide.scanning.badge_empty")
-                : L10n.tr("ble_guide.scanning.badge_found")
+            progressBar.configure(activeStep: 1, completedCount: 0, caption: L10n.tr("ble.step.scanning"))
+            showHeroSpinner()
+            titleLabel.text = discovered.isEmpty ? L10n.tr("ble.title.scanning") : L10n.tr("ble.title.found_count", discovered.count)
+            subtitleLabel.text = discovered.isEmpty
+                ? L10n.tr("ble.sub.scan_empty")
+                : L10n.tr("ble.sub.scan_found")
             rebuildDiscoveredList(discovered)
-            discoveredListStack.isHidden = false
-            guideHeaderLabel.text = L10n.tr("ble_guide.scanning.header")
-            guideBodyLabel.text = L10n.tr("ble_guide.scanning.body")
+            discoveredCard.isHidden = false
             primaryActionKind = .stopScan
-            LiquidGlass.configure(primaryButton, title: L10n.tr("ble_guide.action.stop_scan"), systemImage: "stop.circle", role: .standard, tint: .label)
+            LiquidGlass.configure(primaryButton, title: L10n.tr("ble_guide.action.stop_scan"), role: .standard, tint: .label)
+            setHelpLink(title: L10n.tr("ble.help.not_found"))
 
         case .bleConnecting(let cameraName, let isFirst):
-            updateStepper(s1: .active, s2: .pending, s3: .pending)
-            heroIconView.isHidden = true
-            heroSpinner.isHidden = false
-            heroSpinner.startAnimating()
-            titleLabel.text = L10n.tr("ble_guide.connecting.title", cameraName)
-            badgeLabel.text = isFirst ? L10n.tr("ble_guide.connecting.badge_first") : L10n.tr("ble_guide.connecting.badge_auto")
-            guideHeaderLabel.text = isFirst ? L10n.tr("ble_guide.connecting.header_first") : L10n.tr("ble_guide.connecting.header_auto")
-            guideBodyLabel.text = isFirst
-                ? L10n.tr("ble_guide.connecting.body_first")
-                : L10n.tr("ble_guide.connecting.body_auto")
+            progressBar.configure(activeStep: 1, completedCount: 0, caption: L10n.tr("ble.step.connecting"))
+            showHeroSpinner()
+            titleLabel.text = L10n.tr("ble.title.connecting", cameraName)
+            subtitleLabel.text = isFirst ? L10n.tr("ble_guide.connecting.badge_first") : L10n.tr("ble_guide.connecting.badge_auto")
             primaryActionKind = .cancelWiFi
             LiquidGlass.configure(primaryButton, title: L10n.tr("common.cancel"), role: .standard, tint: .secondaryLabel)
-            managePairButton.isHidden = false
 
         case .bleHandshaking(let cameraName, let isFirst):
-            updateStepper(s1: .active, s2: .pending, s3: .pending)
-            heroIconView.isHidden = true
-            heroSpinner.isHidden = false
-            heroSpinner.startAnimating()
-            titleLabel.text = isFirst ? L10n.tr("ble_guide.handshaking.title_first") : L10n.tr("ble_guide.handshaking.title_auto", cameraName)
-            badgeLabel.text = L10n.tr("ble_guide.handshaking.badge")
-            guideBox.backgroundColor = isFirst
-                ? UIColor.systemOrange.withAlphaComponent(0.14)
-                : UIColor.secondarySystemFill.withAlphaComponent(0.38)
-            guideHeaderLabel.text = isFirst ? L10n.tr("ble_guide.handshaking.header_first") : L10n.tr("ble_guide.handshaking.header_auto")
-            guideBodyLabel.text = isFirst
-                ? L10n.tr("ble_guide.handshaking.body_first", cameraName)
-                : L10n.tr("ble_guide.handshaking.body_auto")
+            progressBar.configure(activeStep: 1, completedCount: 0, caption: L10n.tr("ble.step.handshake"))
+            showHeroSpinner()
+            titleLabel.text = isFirst ? L10n.tr("ble.title.confirm_on_camera") : L10n.tr("ble.title.syncing", cameraName)
+            subtitleLabel.text = isFirst
+                ? L10n.tr("ble.sub.handshake_first")
+                : L10n.tr("ble.sub.handshake_auto")
             primaryActionKind = .cancelWiFi
             LiquidGlass.configure(primaryButton, title: L10n.tr("common.cancel"), role: .standard, tint: .secondaryLabel)
-            managePairButton.isHidden = false
 
         case .waitingForPairedCamera(let cameraName):
-            updateStepper(s1: .active, s2: .pending, s3: .pending)
-            heroIconView.isHidden = true
-            heroSpinner.isHidden = false
-            heroSpinner.startAnimating()
-            titleLabel.text = L10n.tr("ble_guide.waiting.title", cameraName)
-            badgeLabel.text = L10n.tr("ble_guide.waiting.badge")
-            guideHeaderLabel.text = L10n.tr("ble_guide.waiting.header")
-            guideBodyLabel.text = L10n.tr("ble_guide.waiting.body")
+            progressBar.configure(activeStep: 1, completedCount: 0, caption: L10n.tr("ble.step.waiting"))
+            showHeroSpinner()
+            titleLabel.text = L10n.tr("ble.title.waiting_power", cameraName)
+            subtitleLabel.text = L10n.tr("ble.sub.waiting_power")
             primaryActionKind = .reconnectBLE
             LiquidGlass.configure(primaryButton, title: L10n.tr("ble_guide.action.reconnect_ble"), systemImage: "arrow.clockwise", role: .prominent, tint: .systemBlue)
-            managePairButton.isHidden = false
+            setHelpLink(title: L10n.tr("ble.help.timeout"))
 
         case .bleReady(let telemetry, let hasOnce):
-            updateStepper(s1: .done, s2: .active, s3: .pending)
-            heroIconView.image = UIImage(systemName: "checkmark.circle.fill", withConfiguration: symCfg)
-            heroIconView.tintColor = .systemGreen
-            titleLabel.text = L10n.tr("ble_guide.ready.title", telemetry.displayName)
+            progressBar.configure(activeStep: 2, completedCount: 1, caption: L10n.tr("ble.step.start_ap"))
+            heroIconView.image = LumixTheme.settingsIcon(systemName: "checkmark", backgroundColor: .systemGreen, size: 46)
+            titleLabel.text = L10n.tr("ble.title.ready", telemetry.displayName)
+            subtitleLabel.text = hasOnce
+                ? L10n.tr("ble.sub.ready_returning")
+                : L10n.tr("ble.sub.ready_first")
 
-            var meta: [String] = []
-            if let m = telemetry.modelName, !m.isEmpty { meta.append(m) }
-            if let fw = telemetry.firmwareVersion, !fw.isEmpty { meta.append("v\(fw)") }
-            let slotTags = telemetry.sdCardSlots.filter(\.isInserted).map(\.name)
-            if !slotTags.isEmpty { meta.append(slotTags.joined(separator: "+")) }
-            badgeLabel.text = meta.isEmpty ? L10n.tr("ble_guide.ready.badge_default") : meta.joined(separator: " · ")
+            var metaParts: [String] = []
+            if let fw = telemetry.firmwareVersion, !fw.isEmpty { metaParts.append(L10n.tr("ble.meta.firmware", fw)) }
+            let slots = telemetry.sdCardSlots.filter(\.isInserted).map(\.name)
+            if !slots.isEmpty { metaParts.append(slots.joined(separator: " + ")) }
+            if !metaParts.isEmpty {
+                metaLabel.text = metaParts.joined(separator: " · ")
+                metaLabel.isHidden = false
+            }
 
             if let band = telemetry.frequencyBand {
-                bandRowContainer.isHidden = false
+                bandCard.isHidden = false
                 configureBandPopupMenu(currentBand: band)
             }
 
-            guideHeaderLabel.text = hasOnce ? L10n.tr("ble_guide.ready.header_returning") : L10n.tr("ble_guide.ready.header_first")
-            guideBodyLabel.text = hasOnce
-                ? L10n.tr("ble_guide.ready.body_returning")
-                : L10n.tr("ble_guide.ready.body_first")
             primaryActionKind = .connectWiFi
-            LiquidGlass.configure(primaryButton, title: L10n.tr("ble_guide.action.start_wifi"), systemImage: "wifi", role: .prominent, tint: .systemBlue)
-            managePairButton.isHidden = false
+            LiquidGlass.configure(primaryButton, title: L10n.tr("ble.action.start_wifi_short"), systemImage: "wifi", role: .prominent, tint: .systemBlue)
 
         case .readingCredentials(let cameraName):
-            updateStepper(s1: .done, s2: .active, s3: .pending)
-            heroIconView.isHidden = true
-            heroSpinner.isHidden = false
-            heroSpinner.startAnimating()
-            titleLabel.text = L10n.tr("ble_guide.reading_creds.title")
-            badgeLabel.text = L10n.tr("ble_guide.reading_creds.badge", cameraName)
-            guideHeaderLabel.text = L10n.tr("ble_guide.reading_creds.header")
-            guideBodyLabel.text = L10n.tr("ble_guide.reading_creds.body")
+            progressBar.configure(activeStep: 2, completedCount: 1, caption: L10n.tr("ble.step.reading_creds"))
+            showHeroSpinner()
+            titleLabel.text = L10n.tr("ble.title.reading_creds")
+            subtitleLabel.text = L10n.tr("ble.sub.reading_creds", cameraName)
             primaryActionKind = .cancelWiFi
             LiquidGlass.configure(primaryButton, title: L10n.tr("common.cancel"), role: .standard, tint: .secondaryLabel)
 
         case .startingCameraAP(let cameraName, let ssid):
-            updateStepper(s1: .done, s2: .active, s3: .pending)
-            heroIconView.isHidden = true
-            heroSpinner.isHidden = false
-            heroSpinner.startAnimating()
-            titleLabel.text = L10n.tr("ble_guide.starting_ap.title")
-            badgeLabel.text = L10n.tr("ble_guide.starting_ap.badge", cameraName, ssid)
-            guideHeaderLabel.text = L10n.tr("ble_guide.starting_ap.header")
-            guideBodyLabel.text = L10n.tr("ble_guide.starting_ap.body")
+            progressBar.configure(activeStep: 2, completedCount: 1, caption: L10n.tr("ble.step.waking_ap"))
+            showHeroSpinner()
+            titleLabel.text = L10n.tr("ble.title.starting_ap")
+            subtitleLabel.text = L10n.tr("ble.sub.starting_ap", cameraName, ssid)
             primaryActionKind = .cancelWiFi
             LiquidGlass.configure(primaryButton, title: L10n.tr("common.cancel"), role: .standard, tint: .secondaryLabel)
 
         case .joiningHotspotAuto(let ssid):
-            updateStepper(s1: .done, s2: .done, s3: .active)
-            heroIconView.isHidden = true
-            heroSpinner.isHidden = false
-            heroSpinner.startAnimating()
-            titleLabel.text = L10n.tr("ble_guide.joining_auto.title", ssid)
-            badgeLabel.text = L10n.tr("ble_guide.joining_auto.badge")
-            guideHeaderLabel.text = L10n.tr("ble_guide.joining_auto.header")
-            guideBodyLabel.text = L10n.tr("ble_guide.joining_auto.body", ssid)
+            progressBar.configure(activeStep: 3, completedCount: 2, caption: L10n.tr("ble.step.joining"))
+            showHeroSpinner()
+            titleLabel.text = L10n.tr("ble.title.joining", ssid)
+            subtitleLabel.text = L10n.tr("ble.sub.joining")
             primaryActionKind = .cancelWiFi
             LiquidGlass.configure(primaryButton, title: L10n.tr("ble_guide.action.cancel_and_close_ap"), role: .standard, tint: .secondaryLabel)
 
         case .awaitingHotspotJoin(let creds, let isFirstTime, _):
             currentCredentials = creds
-            updateStepper(s1: .done, s2: .done, s3: .active)
-            heroIconView.image = UIImage(systemName: "wifi.circle.fill", withConfiguration: symCfg)
-            heroIconView.tintColor = .systemBlue
-            titleLabel.text = L10n.tr("ble_guide.awaiting_join.title")
-            badgeLabel.text = L10n.tr("ble_guide.awaiting_join.badge")
+            progressBar.configure(activeStep: 3, completedCount: 2, caption: L10n.tr("ble.step.awaiting_join"))
+            heroIconView.image = LumixTheme.settingsIcon(systemName: "wifi", backgroundColor: .systemBlue, size: 46)
+            titleLabel.text = L10n.tr("ble.title.hotspot_on")
+            subtitleLabel.text = isFirstTime
+                ? L10n.tr("ble.sub.hotspot_first")
+                : L10n.tr("ble.sub.hotspot_returning")
 
-            liveBannerContainer.isHidden = false
-            liveBannerSpinner.startAnimating()
-            liveBannerLabel.text = L10n.tr("ble_guide.awaiting_join.live_banner", creds.ssid)
+            liveStatusRow.isHidden = false
+            liveSpinner.startAnimating()
+            liveLabel.text = L10n.tr("ble.live.probing", creds.ssid)
 
-            credentialsContainer.isHidden = false
+            credentialsCard.isHidden = false
             ssidValueLabel.text = creds.ssid
             refreshPasswordLabel()
 
-            guideHeaderLabel.text = isFirstTime ? L10n.tr("ble_guide.awaiting_join.header_first") : L10n.tr("ble_guide.awaiting_join.header_returning")
-            guideBodyLabel.text = isFirstTime
-                ? L10n.tr("ble_guide.awaiting_join.body_first", creds.ssid)
-                : L10n.tr("ble_guide.awaiting_join.body_returning", creds.ssid)
-
             if isFirstTime {
                 primaryActionKind = .copyPassword
-                LiquidGlass.configure(primaryButton, title: L10n.tr("ble_guide.action.copy_password_step1"), systemImage: "doc.on.doc.fill", role: .prominent, tint: .systemBlue)
+                LiquidGlass.configure(primaryButton, title: L10n.tr("ble_guide.creds.copy_password"), systemImage: "doc.on.doc.fill", role: .prominent, tint: .systemBlue)
                 secondaryLeftKind = .openSettings
-                LiquidGlass.configure(secondaryLeftButton, title: L10n.tr("ble_guide.action.open_settings_step2"), systemImage: "gear", role: .standard, tint: .systemBlue)
+                LiquidGlass.configure(secondaryLeftButton, title: L10n.tr("common.system_settings"), systemImage: "gear", role: .standard, tint: .systemBlue)
                 secondaryRightKind = .probeNow
-                LiquidGlass.configure(secondaryRightButton, title: L10n.tr("ble_guide.action.joined_probe_now"), systemImage: "checkmark.circle", role: .standard, tint: .systemGreen)
+                LiquidGlass.configure(secondaryRightButton, title: L10n.tr("ble_guide.action.probe_now"), systemImage: "checkmark.circle", role: .standard, tint: .systemGreen)
             } else {
-                // Primary CTA triggers immediate hotspot detection (handled in didTapPrimary for awaitingHotspotJoin).
                 primaryActionKind = .retryWiFi
                 LiquidGlass.configure(primaryButton, title: L10n.tr("ble_guide.action.joined_probe_now"), systemImage: "bolt.horizontal.circle.fill", role: .prominent, tint: .systemBlue)
                 secondaryLeftKind = .openSettings
-                LiquidGlass.configure(secondaryLeftButton, title: L10n.tr("common.open_settings"), systemImage: "gear", role: .standard, tint: .systemBlue)
+                LiquidGlass.configure(secondaryLeftButton, title: L10n.tr("common.system_settings"), systemImage: "gear", role: .standard, tint: .systemBlue)
                 secondaryRightKind = .cancelWiFi
-                LiquidGlass.configure(secondaryRightButton, title: L10n.tr("ble_guide.action.close_hotspot"), systemImage: "xmark.circle", role: .standard, tint: .systemRed)
+                LiquidGlass.configure(secondaryRightButton, title: L10n.tr("ble.action.close_ap_short"), systemImage: "xmark.circle", role: .standard, tint: .systemRed)
             }
             secondaryActionRow.isHidden = false
-            managePairButton.isHidden = false
+            setHelpLink(title: L10n.tr("ble.help.hotspot_stuck"))
 
         case .authenticatingHTTPS(let host, let ssid):
-            updateStepper(s1: .done, s2: .done, s3: .active)
-            heroIconView.isHidden = true
-            heroSpinner.isHidden = false
-            heroSpinner.startAnimating()
-            titleLabel.text = L10n.tr("ble_guide.auth_https.title", ssid)
-            badgeLabel.text = L10n.tr("ble_guide.auth_https.badge", host)
-            guideHeaderLabel.text = L10n.tr("ble_guide.auth_https.header")
-            guideBodyLabel.text = L10n.tr("ble_guide.auth_https.body")
+            progressBar.configure(activeStep: 3, completedCount: 2, caption: L10n.tr("ble.step.auth"))
+            showHeroSpinner()
+            titleLabel.text = L10n.tr("ble.title.authenticating")
+            subtitleLabel.text = L10n.tr("ble.sub.authenticating", ssid, host)
             primaryActionKind = .cancelWiFi
             LiquidGlass.configure(primaryButton, title: L10n.tr("common.cancel"), role: .standard, tint: .secondaryLabel)
 
         case .connected(let status):
-            updateStepper(s1: .done, s2: .done, s3: .done)
-            heroIconView.image = UIImage(systemName: "checkmark.seal.fill", withConfiguration: symCfg)
-            heroIconView.tintColor = .systemGreen
-            titleLabel.text = L10n.tr("ble_guide.connected.title", status.friendlyName)
-            badgeLabel.text = status.endpointDescription
-            guideHeaderLabel.text = L10n.tr("ble_guide.connected.header")
-            guideBodyLabel.text = L10n.tr("ble_guide.connected.body")
+            progressBar.configure(activeStep: 3, completedCount: 3, caption: L10n.tr("common.connected"))
+            heroIconView.image = LumixTheme.settingsIcon(systemName: "checkmark", backgroundColor: .systemGreen, size: 46)
+            titleLabel.text = L10n.tr("ble.title.connected", status.friendlyName)
+            subtitleLabel.text = L10n.tr("ble.sub.opening_gallery")
             primaryActionKind = .cancelWiFi
-            LiquidGlass.configure(primaryButton, title: L10n.tr("ble_guide.action.disconnect_and_close_ap"), role: .standard, tint: .label)
+            LiquidGlass.configure(primaryButton, title: L10n.tr("ble.action.disconnect_short"), role: .standard, tint: .label)
 
         case .failed(let message, let hint, let canRetryWiFi):
-            updateStepper(s1: .done, s2: .pending, s3: .pending)
-            heroIconView.image = UIImage(systemName: "exclamationmark.circle.fill", withConfiguration: symCfg)
-            heroIconView.tintColor = .systemRed
+            progressBar.configure(activeStep: 2, completedCount: 1, caption: L10n.tr("ble_guide.failed.title"))
+            heroIconView.image = LumixTheme.settingsIcon(systemName: "exclamationmark.triangle.fill", backgroundColor: .systemRed, size: 46)
             titleLabel.text = L10n.tr("ble_guide.failed.title")
-            badgeLabel.text = message
-            guideBox.backgroundColor = UIColor.systemRed.withAlphaComponent(0.10)
-            guideHeaderLabel.text = L10n.tr("ble_guide.failed.header")
-            guideBodyLabel.text = hint ?? L10n.tr("ble_guide.failed.default_hint")
+            subtitleLabel.text = hint ?? message
             primaryActionKind = canRetryWiFi ? .retryWiFi : .reconnectBLE
             LiquidGlass.configure(
                 primaryButton,
-                title: canRetryWiFi ? L10n.tr("ble_guide.action.retry_ble_wifi") : L10n.tr("ble_guide.action.reconnect_short"),
+                title: canRetryWiFi ? L10n.tr("ble.action.retry_wifi_short") : L10n.tr("ble_guide.action.reconnect_short"),
                 systemImage: "arrow.clockwise",
                 role: .prominent,
                 tint: .systemBlue
             )
             secondaryLeftKind = .rescan
-            LiquidGlass.configure(secondaryLeftButton, title: L10n.tr("ble_guide.action.rescan_pair"), systemImage: "magnifyingglass", role: .standard, tint: .systemBlue)
+            LiquidGlass.configure(secondaryLeftButton, title: L10n.tr("ble.action.repair_short"), systemImage: "magnifyingglass", role: .standard, tint: .systemBlue)
             secondaryRightKind = .openSettings
             LiquidGlass.configure(secondaryRightButton, title: L10n.tr("common.system_settings"), systemImage: "gear", role: .standard, tint: .label)
             secondaryActionRow.isHidden = false
-            managePairButton.isHidden = false
+            setHelpLink(title: L10n.tr("ble.help.troubleshoot"))
         }
     }
 
-    private func updateStepper(s1: StepPillView.State, s2: StepPillView.State, s3: StepPillView.State) {
-        step1Pill.setState(s1)
-        step2Pill.setState(s2)
-        step3Pill.setState(s3)
+    private func showHeroSpinner() {
+        heroIconView.isHidden = true
+        heroSpinnerBox.isHidden = false
+        heroSpinner.startAnimating()
+    }
+
+    private func setHelpLink(title: String) {
+        var cfg = helpLinkButton.configuration ?? .plain()
+        var attr = AttributedString(title)
+        attr.font = .systemFont(ofSize: 13, weight: .medium)
+        cfg.attributedTitle = attr
+        helpLinkButton.configuration = cfg
+        helpLinkButton.isHidden = false
     }
 
     private func rebuildDiscoveredList(_ cameras: [LumixLabDiscoveredCamera]) {
@@ -751,31 +695,36 @@ public final class LumixBLEGuideCardView: UIView {
         }
 
         if cameras.isEmpty {
+            let wrap = UIView()
             let hint = UILabel()
-            hint.text = L10n.tr("ble_guide.scanning.list_empty")
-            hint.font = .systemFont(ofSize: 12.5, weight: .medium)
+            hint.text = L10n.tr("ble.list.waiting_adv")
+            hint.font = .systemFont(ofSize: 13.5, weight: .regular)
             hint.textColor = .secondaryLabel
             hint.textAlignment = .center
-            hint.numberOfLines = 0
-            discoveredListStack.addArrangedSubview(hint)
+            hint.translatesAutoresizingMaskIntoConstraints = false
+            wrap.addSubview(hint)
+            NSLayoutConstraint.activate([
+                hint.topAnchor.constraint(equalTo: wrap.topAnchor, constant: 18),
+                hint.bottomAnchor.constraint(equalTo: wrap.bottomAnchor, constant: -18),
+                hint.leadingAnchor.constraint(equalTo: wrap.leadingAnchor, constant: 16),
+                hint.trailingAnchor.constraint(equalTo: wrap.trailingAnchor, constant: -16)
+            ])
+            discoveredListStack.addArrangedSubview(wrap)
             return
         }
 
-        for cam in cameras.prefix(6) {
+        let limited = Array(cameras.prefix(6))
+        for (idx, cam) in limited.enumerated() {
             let row = UIView()
-            row.backgroundColor = UIColor.secondarySystemFill.withAlphaComponent(0.55)
-            row.layer.cornerRadius = 12
-            row.layer.cornerCurve = .continuous
-
             let nameLabel = UILabel()
             nameLabel.text = cam.name
-            nameLabel.font = .systemFont(ofSize: 14, weight: .semibold)
+            nameLabel.font = .systemFont(ofSize: 15.5, weight: .semibold)
             nameLabel.textColor = .label
 
             let subLabel = UILabel()
-            let pairingTag = cam.isPairingMode ? L10n.tr("ble_guide.scanning.pairing_tag") : ""
-            subLabel.text = L10n.tr("ble_guide.scanning.signal", pairingTag, cam.rssi)
-            subLabel.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)
+            let pairingTag = cam.isPairingMode ? L10n.tr("ble.list.pairable_tag") : ""
+            subLabel.text = "\(pairingTag)\(cam.rssi) dBm"
+            subLabel.font = .monospacedDigitSystemFont(ofSize: 12.5, weight: .regular)
             subLabel.textColor = cam.isPairingMode ? .systemGreen : .secondaryLabel
 
             let textStack = UIStackView(arrangedSubviews: [nameLabel, subLabel])
@@ -797,14 +746,30 @@ public final class LumixBLEGuideCardView: UIView {
             row.addSubview(textStack)
             row.addSubview(pairBtn)
             NSLayoutConstraint.activate([
-                textStack.topAnchor.constraint(equalTo: row.topAnchor, constant: 10),
-                textStack.bottomAnchor.constraint(equalTo: row.bottomAnchor, constant: -10),
-                textStack.leadingAnchor.constraint(equalTo: row.leadingAnchor, constant: 12),
+                textStack.topAnchor.constraint(equalTo: row.topAnchor, constant: 12),
+                textStack.bottomAnchor.constraint(equalTo: row.bottomAnchor, constant: -12),
+                textStack.leadingAnchor.constraint(equalTo: row.leadingAnchor, constant: 16),
                 pairBtn.centerYAnchor.constraint(equalTo: row.centerYAnchor),
-                pairBtn.trailingAnchor.constraint(equalTo: row.trailingAnchor, constant: -10),
-                pairBtn.leadingAnchor.constraint(greaterThanOrEqualTo: textStack.trailingAnchor, constant: 8)
+                pairBtn.trailingAnchor.constraint(equalTo: row.trailingAnchor, constant: -14),
+                pairBtn.leadingAnchor.constraint(greaterThanOrEqualTo: textStack.trailingAnchor, constant: 10)
             ])
             discoveredListStack.addArrangedSubview(row)
+
+            if idx < limited.count - 1 {
+                let sepWrap = UIView()
+                let sep = UIView()
+                sep.backgroundColor = .separator
+                sep.translatesAutoresizingMaskIntoConstraints = false
+                sepWrap.addSubview(sep)
+                NSLayoutConstraint.activate([
+                    sep.topAnchor.constraint(equalTo: sepWrap.topAnchor),
+                    sep.bottomAnchor.constraint(equalTo: sepWrap.bottomAnchor),
+                    sep.leadingAnchor.constraint(equalTo: sepWrap.leadingAnchor, constant: 16),
+                    sep.trailingAnchor.constraint(equalTo: sepWrap.trailingAnchor),
+                    sep.heightAnchor.constraint(equalToConstant: 0.5)
+                ])
+                discoveredListStack.addArrangedSubview(sepWrap)
+            }
         }
     }
 
@@ -819,14 +784,6 @@ public final class LumixBLEGuideCardView: UIView {
         togglePasswordButton.configuration = cfg
     }
 
-    private func makeMiniCaption(_ text: String) -> UILabel {
-        let l = UILabel()
-        l.text = text
-        l.font = .systemFont(ofSize: 11.5, weight: .medium)
-        l.textColor = .secondaryLabel
-        return l
-    }
-
     private func copyCurrentPasswordToPasteboard() {
         guard let pw = currentCredentials?.password, !pw.isEmpty else { return }
         UIPasteboard.general.setItems(
@@ -838,7 +795,7 @@ public final class LumixBLEGuideCardView: UIView {
         )
         let haptic = UINotificationFeedbackGenerator()
         haptic.notificationOccurred(.success)
-        onShowToast?(L10n.tr("ble_guide.creds.password_copied"))
+        onShowToast?(L10n.tr("ble.toast.password_copied_short"))
     }
 
     private func openSystemSettings() {
@@ -881,22 +838,21 @@ public final class LumixBLEGuideCardView: UIView {
     }
 
     @objc private func didTapSecondaryLeft() {
-        switch secondaryLeftKind {
-        case .openSettings: openSystemSettings()
-        case .probeNow: onProbeHotspotNowTapped?()
-        case .cancelWiFi: onCancelWiFiTapped?()
-        case .copyPassword: copyCurrentPasswordToPasteboard()
-        case .rescan: onStartScanTapped?()
-        }
+        performSecondary(secondaryLeftKind)
     }
 
     @objc private func didTapSecondaryRight() {
-        switch secondaryRightKind {
+        performSecondary(secondaryRightKind)
+    }
+
+    private func performSecondary(_ kind: SecondaryAction) {
+        switch kind {
         case .openSettings: openSystemSettings()
         case .probeNow: onProbeHotspotNowTapped?()
         case .cancelWiFi: onCancelWiFiTapped?()
         case .copyPassword: copyCurrentPasswordToPasteboard()
         case .rescan: onStartScanTapped?()
+        case .switchManual: onSwitchToManualModeTapped?()
         }
     }
 
@@ -909,11 +865,15 @@ public final class LumixBLEGuideCardView: UIView {
         copyCurrentPasswordToPasteboard()
     }
 
+    @objc private func didTapHelp() {
+        onHelpTapped?()
+    }
+
     private func configureBandPopupMenu(currentBand: LumixLabFrequencyBand) {
         var cfg = bandPopupButton.configuration ?? .plain()
         let label = (currentBand == .band5GHz) ? L10n.tr("ble_guide.band.5g_short") : L10n.tr("ble_guide.band.24g_short")
         var attr = AttributedString(label)
-        attr.font = .systemFont(ofSize: 13.5, weight: .semibold)
+        attr.font = .systemFont(ofSize: 15, weight: .regular)
         cfg.attributedTitle = attr
         bandPopupButton.configuration = cfg
 
@@ -929,52 +889,47 @@ public final class LumixBLEGuideCardView: UIView {
         }
         bandPopupButton.menu = UIMenu(title: L10n.tr("ble_guide.band.title"), children: actions)
     }
-
-    @objc private func didTapSwitchManual() {
-        onSwitchToManualModeTapped?()
-    }
-
-    @objc private func didTapManagePair() {
-        onUnpairTapped?()
-    }
 }
 
-// MARK: - Step Pill Subview
+// MARK: - Thin 3-Segment Progress Bar
 
 @MainActor
-private final class StepPillView: UIView {
-    enum State {
-        case pending
-        case active
-        case done
+private final class StepProgressBarView: UIView {
+    private let segments: [UIView] = (0..<3).map { _ in
+        let v = UIView()
+        v.layer.cornerRadius = 1.75
+        v.backgroundColor = .quaternarySystemFill
+        v.translatesAutoresizingMaskIntoConstraints = false
+        v.heightAnchor.constraint(equalToConstant: 3.5).isActive = true
+        return v
     }
 
-    private let index: Int
-    private let title: String
-    private let label: UILabel = {
+    private let captionLabel: UILabel = {
         let l = UILabel()
-        l.font = .systemFont(ofSize: 11.5, weight: .semibold)
-        l.textAlignment = .center
-        l.adjustsFontSizeToFitWidth = true
-        l.minimumScaleFactor = 0.8
-        l.translatesAutoresizingMaskIntoConstraints = false
+        l.font = .systemFont(ofSize: 12.5, weight: .medium)
+        l.textColor = .secondaryLabel
         return l
     }()
 
-    init(index: Int, title: String) {
-        self.index = index
-        self.title = title
-        super.init(frame: .zero)
-        layer.cornerRadius = 10
-        layer.cornerCurve = .continuous
-        addSubview(label)
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        let barRow = UIStackView(arrangedSubviews: segments)
+        barRow.axis = .horizontal
+        barRow.distribution = .fillEqually
+        barRow.spacing = 6
+
+        let stack = UIStackView(arrangedSubviews: [barRow, captionLabel])
+        stack.axis = .vertical
+        stack.spacing = 6
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(stack)
+
         NSLayoutConstraint.activate([
-            label.topAnchor.constraint(equalTo: topAnchor, constant: 6),
-            label.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -6),
-            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6),
-            label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6)
+            stack.topAnchor.constraint(equalTo: topAnchor),
+            stack.bottomAnchor.constraint(equalTo: bottomAnchor),
+            stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 2),
+            stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -2)
         ])
-        setState(.pending)
     }
 
     @available(*, unavailable)
@@ -982,27 +937,19 @@ private final class StepPillView: UIView {
         fatalError("init(coder:) has not been implemented")
     }
 
-    func setState(_ state: State) {
-        switch state {
-        case .pending:
-            backgroundColor = UIColor.secondarySystemFill.withAlphaComponent(0.35)
-            label.textColor = .secondaryLabel
-            label.text = "\(index). \(title)"
-        case .active:
-            backgroundColor = UIColor.systemBlue.withAlphaComponent(0.16)
-            label.textColor = .systemBlue
-            label.text = "\(index). \(title)"
-        case .done:
-            backgroundColor = UIColor.systemGreen.withAlphaComponent(0.16)
-            label.textColor = .systemGreen
-            label.text = "✓ \(title)"
+    func configure(activeStep: Int, completedCount: Int, caption: String) {
+        captionLabel.text = caption
+        UIView.animate(withDuration: 0.22) {
+            for (idx, seg) in self.segments.enumerated() {
+                let stepNum = idx + 1
+                if stepNum <= completedCount {
+                    seg.backgroundColor = .systemGreen
+                } else if stepNum == activeStep {
+                    seg.backgroundColor = .systemBlue
+                } else {
+                    seg.backgroundColor = .quaternarySystemFill
+                }
+            }
         }
-    }
-}
-
-private extension NSLayoutConstraint {
-    func withPriority(_ priority: UILayoutPriority) -> NSLayoutConstraint {
-        self.priority = priority
-        return self
     }
 }

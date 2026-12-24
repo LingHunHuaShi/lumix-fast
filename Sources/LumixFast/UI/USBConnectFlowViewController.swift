@@ -3,9 +3,8 @@ import UniformTypeIdentifiers
 
 /// Dedicated USB-C connection flow screen pushed from `TransferHubViewController`.
 ///
-/// Presents camera USB preparation steps (`USB 供电 = 关`, `USB 模式 = PC(Storage)`) and
-/// clean entry points for both External Storage folder mounting (SD card readers & PC Storage)
-/// and automatic USB-C PTP discovery (`ImageCaptureCore`).
+/// Keeps daily USB workflow crisp and uncluttered: a 1-line preparation callout linking to the
+/// `?` native `.medium()` checklist sheet, plus two clean grouped connection cards.
 @MainActor
 public final class USBConnectFlowViewController: UIViewController {
     private let hub: CameraSessionHub
@@ -22,23 +21,23 @@ public final class USBConnectFlowViewController: UIViewController {
     private let contentStack: UIStackView = {
         let s = UIStackView()
         s.axis = .vertical
-        s.spacing = 16
+        s.spacing = 14
         s.alignment = .fill
         s.translatesAutoresizingMaskIntoConstraints = false
         return s
     }()
 
-    private let checklistCard: UIView = {
-        let v = UIView()
-        v.backgroundColor = .secondarySystemGroupedBackground
-        v.layer.cornerRadius = 20
-        v.layer.cornerCurve = .continuous
-        return v
+    private let tipRow: UIControl = {
+        let c = UIControl()
+        c.backgroundColor = .secondarySystemGroupedBackground
+        c.layer.cornerRadius = 14
+        c.layer.cornerCurve = .continuous
+        return c
     }()
 
     private let statusBanner: UIView = {
         let v = UIView()
-        v.backgroundColor = UIColor.systemIndigo.withAlphaComponent(0.12)
+        v.backgroundColor = UIColor.systemBlue.withAlphaComponent(0.10)
         v.layer.cornerRadius = 12
         v.layer.cornerCurve = .continuous
         v.isHidden = true
@@ -48,15 +47,15 @@ public final class USBConnectFlowViewController: UIViewController {
     private let statusSpinner: UIActivityIndicatorView = {
         let ai = UIActivityIndicatorView(style: .medium)
         ai.transform = CGAffineTransform(scaleX: 0.78, y: 0.78)
-        ai.color = .systemIndigo
+        ai.color = .systemBlue
         ai.translatesAutoresizingMaskIntoConstraints = false
         return ai
     }()
 
     private let statusLabel: UILabel = {
         let l = UILabel()
-        l.font = .systemFont(ofSize: 13, weight: .semibold)
-        l.textColor = .systemIndigo
+        l.font = .systemFont(ofSize: 13.5, weight: .medium)
+        l.textColor = .systemBlue
         l.numberOfLines = 0
         l.translatesAutoresizingMaskIntoConstraints = false
         return l
@@ -64,7 +63,7 @@ public final class USBConnectFlowViewController: UIViewController {
 
     private let pickFolderButton: UIButton = {
         let b = LiquidGlass.makeButton(
-            title: L10n.tr("usb_flow.folder.button"),
+            title: L10n.tr("usb_flow.folder.button_short"),
             systemImage: "folder.fill",
             role: .prominent,
             tint: .systemBlue
@@ -78,7 +77,7 @@ public final class USBConnectFlowViewController: UIViewController {
             title: L10n.tr("usb_flow.ptp.button"),
             systemImage: "cable.connector",
             role: .standard,
-            tint: .systemIndigo
+            tint: .systemBlue
         )
         b.heightAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
         return b
@@ -101,6 +100,13 @@ public final class USBConnectFlowViewController: UIViewController {
         navigationItem.largeTitleDisplayMode = .never
         view.backgroundColor = .systemGroupedBackground
 
+        navigationItem.rightBarButtonItem = UIBarButtonItem(
+            image: UIImage(systemName: "questionmark.circle"),
+            style: .plain,
+            target: self,
+            action: #selector(didTapHelp)
+        )
+
         setupLayout()
         setupActions()
     }
@@ -116,49 +122,55 @@ public final class USBConnectFlowViewController: UIViewController {
         view.addSubview(scrollView)
         scrollView.addSubview(contentStack)
 
-        // 1. Preparation checklist card
-        let checklistTitle = UILabel()
-        checklistTitle.text = L10n.tr("usb_flow.checklist.title")
-        checklistTitle.font = .systemFont(ofSize: 15, weight: .semibold)
-        checklistTitle.textColor = .label
+        // Compact 1-line preparation callout (tapping opens full ? checklist sheet)
+        let tipIcon = UIImageView(image: UIImage(
+            systemName: "info.circle.fill",
+            withConfiguration: UIImage.SymbolConfiguration(pointSize: 16, weight: .medium)
+        ))
+        tipIcon.tintColor = .systemBlue
+        tipIcon.setContentHuggingPriority(.required, for: .horizontal)
 
-        let checklistBody = UILabel()
-        checklistBody.text = L10n.tr("usb_flow.checklist.body")
-        checklistBody.font = .systemFont(ofSize: 13.5, weight: .regular)
-        checklistBody.textColor = .secondaryLabel
-        checklistBody.numberOfLines = 0
+        let tipLabel = UILabel()
+        tipLabel.text = L10n.tr("usb_flow.tip_banner")
+        tipLabel.font = .systemFont(ofSize: 13, weight: .medium)
+        tipLabel.textColor = .secondaryLabel
+        tipLabel.numberOfLines = 2
 
-        let checkStack = UIStackView(arrangedSubviews: [checklistTitle, checklistBody])
-        checkStack.axis = .vertical
-        checkStack.spacing = 8
-        checkStack.translatesAutoresizingMaskIntoConstraints = false
-        checklistCard.addSubview(checkStack)
+        let tipChevron = UIImageView(image: UIImage(
+            systemName: "chevron.right",
+            withConfiguration: UIImage.SymbolConfiguration(pointSize: 12, weight: .semibold)
+        ))
+        tipChevron.tintColor = .tertiaryLabel
+        tipChevron.setContentHuggingPriority(.required, for: .horizontal)
 
-        // 2. Status banner
+        let tipStack = UIStackView(arrangedSubviews: [tipIcon, tipLabel, tipChevron])
+        tipStack.axis = .horizontal
+        tipStack.alignment = .center
+        tipStack.spacing = 10
+        tipStack.isUserInteractionEnabled = false
+        tipStack.translatesAutoresizingMaskIntoConstraints = false
+        tipRow.addSubview(tipStack)
+
         statusBanner.addSubview(statusSpinner)
         statusBanner.addSubview(statusLabel)
 
-        // 3. Option 1: External Storage (Folder Picker) — Recommended
         let folderCard = makeOptionCard(
             icon: "externaldrive.connected.to.line.below",
             tint: .systemBlue,
-            badge: L10n.tr("usb_flow.folder.badge"),
-            title: L10n.tr("usb_flow.folder.title"),
-            detail: L10n.tr("usb_flow.folder.detail"),
+            title: L10n.tr("usb_flow.folder.title_short"),
+            detail: L10n.tr("usb_flow.folder.detail_short"),
             button: pickFolderButton
         )
 
-        // 4. Option 2: USB Auto Discovery (ImageCaptureCore)
         let ptpCard = makeOptionCard(
             icon: "cable.connector",
             tint: .systemIndigo,
-            badge: L10n.tr("usb_flow.ptp.badge"),
-            title: L10n.tr("usb_flow.ptp.title"),
-            detail: L10n.tr("usb_flow.ptp.detail"),
+            title: L10n.tr("usb_flow.ptp.title_short"),
+            detail: L10n.tr("usb_flow.ptp.detail_short"),
             button: autoScanPTPButton
         )
 
-        contentStack.addArrangedSubview(checklistCard)
+        contentStack.addArrangedSubview(tipRow)
         contentStack.addArrangedSubview(statusBanner)
         contentStack.addArrangedSubview(folderCard)
         contentStack.addArrangedSubview(ptpCard)
@@ -171,14 +183,14 @@ public final class USBConnectFlowViewController: UIViewController {
             scrollView.contentLayoutGuide.widthAnchor.constraint(equalTo: scrollView.frameLayoutGuide.widthAnchor),
 
             contentStack.topAnchor.constraint(equalTo: scrollView.contentLayoutGuide.topAnchor, constant: 16),
-            contentStack.bottomAnchor.constraint(equalTo: scrollView.contentLayoutGuide.bottomAnchor, constant: -24),
-            contentStack.leadingAnchor.constraint(equalTo: scrollView.contentLayoutGuide.leadingAnchor, constant: 20),
-            contentStack.trailingAnchor.constraint(equalTo: scrollView.contentLayoutGuide.trailingAnchor, constant: -20),
+            contentStack.bottomAnchor.constraint(equalTo: scrollView.contentLayoutGuide.bottomAnchor, constant: -28),
+            contentStack.leadingAnchor.constraint(equalTo: scrollView.contentLayoutGuide.leadingAnchor, constant: 16),
+            contentStack.trailingAnchor.constraint(equalTo: scrollView.contentLayoutGuide.trailingAnchor, constant: -16),
 
-            checkStack.topAnchor.constraint(equalTo: checklistCard.topAnchor, constant: 16),
-            checkStack.bottomAnchor.constraint(equalTo: checklistCard.bottomAnchor, constant: -16),
-            checkStack.leadingAnchor.constraint(equalTo: checklistCard.leadingAnchor, constant: 16),
-            checkStack.trailingAnchor.constraint(equalTo: checklistCard.trailingAnchor, constant: -16),
+            tipStack.topAnchor.constraint(equalTo: tipRow.topAnchor, constant: 12),
+            tipStack.bottomAnchor.constraint(equalTo: tipRow.bottomAnchor, constant: -12),
+            tipStack.leadingAnchor.constraint(equalTo: tipRow.leadingAnchor, constant: 14),
+            tipStack.trailingAnchor.constraint(equalTo: tipRow.trailingAnchor, constant: -14),
 
             statusSpinner.leadingAnchor.constraint(equalTo: statusBanner.leadingAnchor, constant: 12),
             statusSpinner.centerYAnchor.constraint(equalTo: statusBanner.centerYAnchor),
@@ -192,55 +204,24 @@ public final class USBConnectFlowViewController: UIViewController {
     private func makeOptionCard(
         icon: String,
         tint: UIColor,
-        badge: String,
         title: String,
         detail: String,
         button: UIButton
     ) -> UIView {
         let card = UIView()
         card.backgroundColor = .secondarySystemGroupedBackground
-        card.layer.cornerRadius = 20
+        card.layer.cornerRadius = LumixTheme.cardCornerRadius
         card.layer.cornerCurve = .continuous
 
-        let iconBg = UIView()
-        iconBg.backgroundColor = tint.withAlphaComponent(0.14)
-        iconBg.layer.cornerRadius = 11
-        iconBg.layer.cornerCurve = .continuous
-        iconBg.translatesAutoresizingMaskIntoConstraints = false
-        iconBg.widthAnchor.constraint(equalToConstant: 36).isActive = true
-        iconBg.heightAnchor.constraint(equalToConstant: 36).isActive = true
-
-        let iv = UIImageView(image: UIImage(
-            systemName: icon,
-            withConfiguration: UIImage.SymbolConfiguration(pointSize: 17, weight: .semibold)
-        ))
-        iv.tintColor = tint
-        iv.contentMode = .scaleAspectFit
-        iv.translatesAutoresizingMaskIntoConstraints = false
-        iconBg.addSubview(iv)
-        NSLayoutConstraint.activate([
-            iv.centerXAnchor.constraint(equalTo: iconBg.centerXAnchor),
-            iv.centerYAnchor.constraint(equalTo: iconBg.centerYAnchor)
-        ])
+        let iconView = UIImageView(image: LumixTheme.settingsIcon(systemName: icon, backgroundColor: tint, size: 36))
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+        iconView.widthAnchor.constraint(equalToConstant: 36).isActive = true
+        iconView.heightAnchor.constraint(equalToConstant: 36).isActive = true
 
         let titleLabel = UILabel()
         titleLabel.text = title
-        titleLabel.font = .systemFont(ofSize: 16, weight: .semibold)
+        titleLabel.font = .systemFont(ofSize: 16.5, weight: .semibold)
         titleLabel.textColor = .label
-
-        let badgeLabel = UILabel()
-        badgeLabel.text = badge
-        badgeLabel.font = .systemFont(ofSize: 12, weight: .medium)
-        badgeLabel.textColor = tint
-
-        let headerText = UIStackView(arrangedSubviews: [titleLabel, badgeLabel])
-        headerText.axis = .vertical
-        headerText.spacing = 2
-
-        let headerRow = UIStackView(arrangedSubviews: [iconBg, headerText])
-        headerRow.axis = .horizontal
-        headerRow.alignment = .center
-        headerRow.spacing = 12
 
         let detailLabel = UILabel()
         detailLabel.text = detail
@@ -248,9 +229,18 @@ public final class USBConnectFlowViewController: UIViewController {
         detailLabel.textColor = .secondaryLabel
         detailLabel.numberOfLines = 0
 
-        let stack = UIStackView(arrangedSubviews: [headerRow, detailLabel, button])
+        let textStack = UIStackView(arrangedSubviews: [titleLabel, detailLabel])
+        textStack.axis = .vertical
+        textStack.spacing = 3
+
+        let headerRow = UIStackView(arrangedSubviews: [iconView, textStack])
+        headerRow.axis = .horizontal
+        headerRow.alignment = .top
+        headerRow.spacing = 12
+
+        let stack = UIStackView(arrangedSubviews: [headerRow, button])
         stack.axis = .vertical
-        stack.spacing = 12
+        stack.spacing = 14
         stack.translatesAutoresizingMaskIntoConstraints = false
         card.addSubview(stack)
 
@@ -264,8 +254,17 @@ public final class USBConnectFlowViewController: UIViewController {
     }
 
     private func setupActions() {
+        tipRow.addTarget(self, action: #selector(didTapHelp), for: .touchUpInside)
         pickFolderButton.addTarget(self, action: #selector(didTapPickFolder), for: .touchUpInside)
         autoScanPTPButton.addTarget(self, action: #selector(didTapAutoScanPTP), for: .touchUpInside)
+    }
+
+    @objc private func didTapHelp() {
+        InfoSheetViewController.present(
+            from: self,
+            title: L10n.tr("usb_flow.help.title"),
+            sections: ConnectionHelpSheets.usbSections()
+        )
     }
 
     @objc private func didTapPickFolder() {
@@ -282,7 +281,7 @@ public final class USBConnectFlowViewController: UIViewController {
         pickFolderButton.isEnabled = false
         statusBanner.isHidden = false
         statusSpinner.startAnimating()
-        statusLabel.text = L10n.tr("usb_flow.status.scanning_ptp")
+        statusLabel.text = L10n.tr("usb_flow.status.scanning_short")
 
         hub.usbPTPSource.onStateChange = { [weak self] state in
             Task { @MainActor [weak self] in
@@ -320,7 +319,7 @@ extension USBConnectFlowViewController: UIDocumentPickerDelegate {
         autoScanPTPButton.isEnabled = false
         statusBanner.isHidden = false
         statusSpinner.startAnimating()
-        statusLabel.text = L10n.tr("usb_flow.status.scanning_folder")
+        statusLabel.text = L10n.tr("usb_flow.status.scanning_media")
 
         Task { [weak self] in
             guard let self else { return }

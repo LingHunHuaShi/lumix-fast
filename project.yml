@@ -49,6 +49,8 @@ targets:
       - sdk: NetworkExtension.framework
       - sdk: Network.framework
       - sdk: Security.framework
+      - sdk: AVFoundation.framework
+      - sdk: AVKit.framework
 schemes:
   LumixFast:
     build:

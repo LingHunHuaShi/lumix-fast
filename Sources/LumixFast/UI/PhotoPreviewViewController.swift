@@ -8,6 +8,7 @@ final class PhotoPreviewPageViewController: UIViewController, UIScrollViewDelega
     private let source: any CameraPhotoSource
     var isActivePage: Bool
     var onSingleTap: (() -> Void)?
+    var onSwipeUpInfo: (() -> Void)?
     var onPrimaryImageLoaded: (() -> Void)?
     var onThumbnailHealed: ((String) -> Void)?
     private(set) var isPrimaryImageLoaded = false
@@ -28,6 +29,25 @@ final class PhotoPreviewPageViewController: UIViewController, UIScrollViewDelega
         iv.contentMode = .scaleAspectFit
         iv.translatesAutoresizingMaskIntoConstraints = false
         return iv
+    }()
+
+    private let videoHintPill: UIView = {
+        let v = UIView()
+        v.backgroundColor = UIColor.black.withAlphaComponent(0.60)
+        v.layer.cornerRadius = 14
+        v.layer.cornerCurve = .continuous
+        v.isHidden = true
+        v.isUserInteractionEnabled = false
+        v.translatesAutoresizingMaskIntoConstraints = false
+        return v
+    }()
+
+    private let videoHintLabel: UILabel = {
+        let l = UILabel()
+        l.font = .monospacedDigitSystemFont(ofSize: 13, weight: .semibold)
+        l.textColor = .white
+        l.translatesAutoresizingMaskIntoConstraints = false
+        return l
     }()
 
     private let spinnerGlass = GlassView(style: .regular, shape: .rounded(20), interactive: false)
@@ -76,6 +96,14 @@ final class PhotoPreviewPageViewController: UIViewController, UIScrollViewDelega
         spinnerGlass.contentView.addSubview(spinner)
         view.addSubview(spinnerGlass)
 
+        videoHintPill.addSubview(videoHintLabel)
+        view.addSubview(videoHintPill)
+        if item.format == .video {
+            let dur = item.durationText.map { " · \($0)" } ?? ""
+            videoHintLabel.text = L10n.tr("preview.camera_video_hint", dur)
+            videoHintPill.isHidden = false
+        }
+
         NSLayoutConstraint.activate([
             scrollView.topAnchor.constraint(equalTo: view.topAnchor),
             scrollView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
@@ -95,7 +123,14 @@ final class PhotoPreviewPageViewController: UIViewController, UIScrollViewDelega
             spinnerGlass.heightAnchor.constraint(equalToConstant: 56),
 
             spinner.centerXAnchor.constraint(equalTo: spinnerGlass.contentView.centerXAnchor),
-            spinner.centerYAnchor.constraint(equalTo: spinnerGlass.contentView.centerYAnchor)
+            spinner.centerYAnchor.constraint(equalTo: spinnerGlass.contentView.centerYAnchor),
+
+            videoHintPill.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            videoHintPill.centerYAnchor.constraint(equalTo: view.centerYAnchor),
+            videoHintLabel.topAnchor.constraint(equalTo: videoHintPill.topAnchor, constant: 8),
+            videoHintLabel.bottomAnchor.constraint(equalTo: videoHintPill.bottomAnchor, constant: -8),
+            videoHintLabel.leadingAnchor.constraint(equalTo: videoHintPill.leadingAnchor, constant: 14),
+            videoHintLabel.trailingAnchor.constraint(equalTo: videoHintPill.trailingAnchor, constant: -14)
         ])
 
         let doubleTap = UITapGestureRecognizer(target: self, action: #selector(handleDoubleTap(_:)))
@@ -106,6 +141,10 @@ final class PhotoPreviewPageViewController: UIViewController, UIScrollViewDelega
         singleTap.numberOfTapsRequired = 1
         singleTap.require(toFail: doubleTap)
         scrollView.addGestureRecognizer(singleTap)
+
+        let swipeUp = UISwipeGestureRecognizer(target: self, action: #selector(handleSwipeUp))
+        swipeUp.direction = .up
+        scrollView.addGestureRecognizer(swipeUp)
 
         loadPreviewImage(priority: isActivePage ? .activePreview : .previewPrewarm)
     }
@@ -119,13 +158,11 @@ final class PhotoPreviewPageViewController: UIViewController, UIScrollViewDelega
 
     override func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
-        // Immediately abort stale downloads for swiped-past pages instead of waiting for UIPageViewController deinit!
         if !isActivePage || isBeingDismissed {
             cancelPendingLoad()
         }
     }
 
-    /// Promotes this page to the #1 active foreground preview (joining & boosting any in-flight prewarm).
     func activateAsCurrentPage() {
         isActivePage = true
         guard isViewLoaded else { return }
@@ -158,6 +195,11 @@ final class PhotoPreviewPageViewController: UIViewController, UIScrollViewDelega
         onSingleTap?()
     }
 
+    @objc private func handleSwipeUp() {
+        guard scrollView.zoomScale <= 1.05 else { return }
+        onSwipeUpInfo?()
+    }
+
     func viewForZooming(in scrollView: UIScrollView) -> UIView? {
         imageView
     }
@@ -185,7 +227,6 @@ final class PhotoPreviewPageViewController: UIViewController, UIScrollViewDelega
         let thumbKey = "tn-\(item.dedupKey)"
         let previewKey = "lrg-\(item.dedupKey)"
 
-        // Instant RAM hits on MainActor (0ms)
         if let cachedLarge = ImageThumbnailCache.shared.memoryImage(forKey: previewKey) {
             cancelPendingLoad()
             imageView.image = cachedLarge
@@ -197,7 +238,6 @@ final class PhotoPreviewPageViewController: UIViewController, UIScrollViewDelega
             if let cachedThumb = ImageThumbnailCache.shared.memoryImage(forKey: thumbKey) {
                 imageView.image = cachedThumb
             } else {
-                // Disk LRU instant placeholder (~1ms) eliminates black flash when swiping to off-RAM photos!
                 let dedupKey = item.dedupKey
                 placeholderTask?.cancel()
                 placeholderTask = Task(priority: .userInitiated) { [weak self] in
@@ -211,7 +251,6 @@ final class PhotoPreviewPageViewController: UIViewController, UIScrollViewDelega
             }
         }
 
-        // Delay spinner by 220ms ONLY for the active foreground page (USB ~20-180ms finishes with ZERO spinner flash!)
         spinnerDelayTask?.cancel()
         if priority >= .activePreview {
             spinnerDelayTask = Task { [weak self] in
@@ -225,8 +264,6 @@ final class PhotoPreviewPageViewController: UIViewController, UIScrollViewDelega
             spinnerGlass.isHidden = true
         }
 
-        // Start the promoted task FIRST before cancelling any older lower-priority task so
-        // `InFlightImageCoalescer` keeps the active socket/USB read alive and seamlessly boosts it!
         let previousTask = loadTask
         currentLoadPriority = priority
 
@@ -235,13 +272,11 @@ final class PhotoPreviewPageViewController: UIViewController, UIScrollViewDelega
             do {
                 let img = try await self.source.loadPreviewImage(for: self.item, priority: priority)
                 guard !Task.isCancelled else { return }
-                // Tier 2 preview stays in volatile RAM ONLY (dedicated previewMemoryCache — never evicts grid thumbs!)
                 ImageThumbnailCache.shared.store(image: img, forKey: previewKey)
                 self.imageView.image = img
                 self.isPrimaryImageLoaded = true
                 self.loadTask = nil
 
-                // Self-heal portrait thumbnail orientation in RAM + Disk cache if camera's tiny DT thumb lacked EXIF orientation
                 let previewIsPortrait = img.size.height > img.size.width
                 let existingThumb = ImageThumbnailCache.shared.memoryImage(forKey: thumbKey)
                 let thumbNeedsHeal = (existingThumb == nil) ||
@@ -280,8 +315,10 @@ final class PhotoPreviewPageViewController: UIViewController, UIScrollViewDelega
     }
 }
 
-/// Full-screen Liquid Glass UIKit pager preview with default-collapsed glass pill,
-/// expandable glass HUD, format selector, and 1-tap direct import.
+/// Minimal Apple Photos-style full-screen camera preview:
+/// - Clean single tap toggles top bar + 54pt bottom Liquid Glass capsule toolbar.
+/// - Single-row bottom bar (`勾选` · `[原片 ⌄]` popup for RAW+JPG · `导入`), zero segmented controls.
+/// - Top-right `ⓘ` (or swipe up) opens a native `.medium()` file metadata sheet.
 @MainActor
 public final class PhotoPreviewPagerViewController: UIViewController {
     private let items: [CameraPhotoItem]
@@ -295,9 +332,11 @@ public final class PhotoPreviewPagerViewController: UIViewController {
     private let onThumbnailHealed: ((String) -> Void)?
     private let onDismiss: (() -> Void)?
     private var hasNotifiedDismiss = false
-    private var isPanelExpanded = false
-    private var lastSwipeDirection: Int = 1 // +1 forward, -1 backward
+    private var isChromeVisible = true
+    private var lastSwipeDirection: Int = 1
     private var neighborWarmTask: Task<Void, Never>?
+
+    private let navSubtitleFallback = NavigationSubtitleFallbackView()
 
     private let pageVC = UIPageViewController(
         transitionStyle: .scroll,
@@ -305,72 +344,47 @@ public final class PhotoPreviewPagerViewController: UIViewController {
         options: [.interPageSpacing: 16]
     )
 
-    private let topDimmingView = DimmingGradientView(edge: .top, color: .black, maxAlpha: 0.54)
-    private let bottomDimmingView = DimmingGradientView(edge: .bottom, color: .black, maxAlpha: 0.64)
+    private let topDimmingView = DimmingGradientView(edge: .top, color: .black, maxAlpha: 0.48)
+    private let bottomDimmingView = DimmingGradientView(edge: .bottom, color: .black, maxAlpha: 0.56)
 
-    // Default-collapsed Liquid Glass pill floating unobtrusively at the bottom
-    private let collapsedPillGlass = GlassView(style: .regular, shape: .capsule, interactive: true)
-
-    private let collapsedPillButton: UIButton = {
-        var cfg = UIButton.Configuration.plain()
-        cfg.baseForegroundColor = .white
-        cfg.image = UIImage(systemName: "chevron.up")
-        cfg.imagePlacement = .trailing
-        cfg.imagePadding = 6
-        cfg.contentInsets = NSDirectionalEdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 14)
-        let b = UIButton(configuration: cfg)
-        b.translatesAutoresizingMaskIntoConstraints = false
-        return b
-    }()
-
-    // Expanded Liquid Glass HUD card
-    private let bottomGlass = GlassView(style: .regular, shape: .rounded(26), interactive: false)
-
-    private let metadataLabel: UILabel = {
-        let l = UILabel()
-        l.font = .monospacedSystemFont(ofSize: 12, weight: .medium)
-        l.textColor = .white
-        l.numberOfLines = 2
-        l.translatesAutoresizingMaskIntoConstraints = false
-        return l
-    }()
-
-    private let collapsePanelButton: UIButton = {
-        var cfg = UIButton.Configuration.plain()
-        cfg.baseForegroundColor = UIColor.white.withAlphaComponent(0.85)
-        cfg.image = UIImage(systemName: "chevron.down.circle.fill")
-        cfg.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 4, bottom: 4, trailing: 4)
-        let b = UIButton(configuration: cfg)
-        b.translatesAutoresizingMaskIntoConstraints = false
-        return b
-    }()
-
-    private let formatControl: UISegmentedControl = {
-        let sc = UISegmentedControl(items: ImportFormatPreference.allCases.map(\.title))
-        sc.overrideUserInterfaceStyle = .dark
-        sc.translatesAutoresizingMaskIntoConstraints = false
-        return sc
-    }()
+    private let bottomCapsule = GlassView(style: .regular, shape: .capsule, interactive: false)
 
     private let selectButton: UIButton = {
-        LiquidGlass.makeButton(
-            title: L10n.tr("preview.select"),
-            systemImage: "circle",
-            role: .standard,
-            tint: .white
-        )
+        LiquidGlass.makeButton(title: L10n.tr("preview.select"), systemImage: "circle", role: .standard, tint: .white, compact: true)
+    }()
+
+    private let formatPopupButton: UIButton = {
+        var cfg = UIButton.Configuration.tinted()
+        cfg.cornerStyle = .capsule
+        cfg.buttonSize = .small
+        cfg.baseForegroundColor = .white
+        cfg.baseBackgroundColor = UIColor.white.withAlphaComponent(0.18)
+        cfg.indicator = .popup
+        let btn = UIButton(configuration: cfg)
+        btn.showsMenuAsPrimaryAction = true
+        btn.setContentHuggingPriority(.required, for: .horizontal)
+        btn.setContentCompressionResistancePriority(.required, for: .horizontal)
+        return btn
     }()
 
     private let importButton: UIButton = {
-        LiquidGlass.makeButton(
-            title: L10n.tr("preview.import_single"),
-            systemImage: "arrow.down.circle.fill",
-            role: .prominent,
-            tint: .systemBlue
-        )
+        LiquidGlass.makeButton(title: L10n.tr("common.import"), systemImage: "arrow.down.circle.fill", role: .prominent, tint: .systemBlue, compact: true)
     }()
 
-    private static let dateFormatter: DateFormatter = {
+    private static var cachedSubtitleLocaleId: String = ""
+    private static let subtitleDateFormatter = DateFormatter()
+
+    private static func formatSubtitleDate(_ date: Date) -> String {
+        let locale = L10n.locale
+        if cachedSubtitleLocaleId != locale.identifier {
+            cachedSubtitleLocaleId = locale.identifier
+            subtitleDateFormatter.locale = locale
+            subtitleDateFormatter.dateFormat = DateFormatter.dateFormat(fromTemplate: "MMMdHm", options: 0, locale: locale) ?? "MMM d HH:mm"
+        }
+        return subtitleDateFormatter.string(from: date)
+    }
+
+    private static let fullDateFormatter: DateFormatter = {
         let f = DateFormatter()
         f.dateFormat = "yyyy-MM-dd HH:mm:ss"
         return f
@@ -418,6 +432,12 @@ public final class PhotoPreviewPagerViewController: UIViewController {
             target: self,
             action: #selector(didTapClose)
         )
+        navigationItem.rightBarButtonItem = UIBarButtonItem(
+            image: UIImage(systemName: "info.circle"),
+            style: .plain,
+            target: self,
+            action: #selector(didTapInfo)
+        )
 
         addChild(pageVC)
         view.addSubview(pageVC.view)
@@ -431,30 +451,17 @@ public final class PhotoPreviewPagerViewController: UIViewController {
 
         view.addSubview(topDimmingView)
         view.addSubview(bottomDimmingView)
-        view.addSubview(bottomGlass)
-        view.addSubview(collapsedPillGlass)
-        collapsedPillGlass.contentView.addSubview(collapsedPillButton)
+        view.addSubview(bottomCapsule)
 
-        let headerRow = UIStackView(arrangedSubviews: [metadataLabel, collapsePanelButton])
-        headerRow.axis = .horizontal
-        headerRow.alignment = .center
-        headerRow.spacing = 8
+        let spacer = UIView()
+        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
-        let btnRow = UIStackView(arrangedSubviews: [selectButton, importButton])
-        btnRow.axis = .horizontal
-        btnRow.spacing = 10
-        btnRow.distribution = .fillEqually
-        btnRow.translatesAutoresizingMaskIntoConstraints = false
-
-        let containerStack = UIStackView(arrangedSubviews: [headerRow, formatControl, btnRow])
-        containerStack.axis = .vertical
-        containerStack.spacing = 10
-        containerStack.translatesAutoresizingMaskIntoConstraints = false
-        bottomGlass.contentView.addSubview(containerStack)
-
-        // Default collapsed: show only tiny floating Liquid Glass pill
-        bottomGlass.isHidden = true
-        bottomGlass.alpha = 0
+        let barRow = UIStackView(arrangedSubviews: [selectButton, spacer, formatPopupButton, importButton])
+        barRow.axis = .horizontal
+        barRow.alignment = .center
+        barRow.spacing = 8
+        barRow.translatesAutoresizingMaskIntoConstraints = false
+        bottomCapsule.contentView.addSubview(barRow)
 
         NSLayoutConstraint.activate([
             pageVC.view.topAnchor.constraint(equalTo: view.topAnchor),
@@ -470,34 +477,21 @@ public final class PhotoPreviewPagerViewController: UIViewController {
             bottomDimmingView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             bottomDimmingView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             bottomDimmingView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
-            bottomDimmingView.heightAnchor.constraint(equalToConstant: 180),
+            bottomDimmingView.heightAnchor.constraint(equalToConstant: 120),
 
-            collapsedPillGlass.centerXAnchor.constraint(equalTo: view.centerXAnchor),
-            collapsedPillGlass.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -14),
-            collapsedPillGlass.heightAnchor.constraint(equalToConstant: 38),
+            bottomCapsule.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 20),
+            bottomCapsule.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -20),
+            bottomCapsule.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -12),
+            bottomCapsule.heightAnchor.constraint(equalToConstant: 54),
 
-            collapsedPillButton.topAnchor.constraint(equalTo: collapsedPillGlass.contentView.topAnchor),
-            collapsedPillButton.leadingAnchor.constraint(equalTo: collapsedPillGlass.contentView.leadingAnchor),
-            collapsedPillButton.trailingAnchor.constraint(equalTo: collapsedPillGlass.contentView.trailingAnchor),
-            collapsedPillButton.bottomAnchor.constraint(equalTo: collapsedPillGlass.contentView.bottomAnchor),
-
-            bottomGlass.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 16),
-            bottomGlass.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -16),
-            bottomGlass.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -14),
-
-            containerStack.topAnchor.constraint(equalTo: bottomGlass.contentView.topAnchor, constant: 14),
-            containerStack.leadingAnchor.constraint(equalTo: bottomGlass.contentView.leadingAnchor, constant: 16),
-            containerStack.trailingAnchor.constraint(equalTo: bottomGlass.contentView.trailingAnchor, constant: -16),
-            containerStack.bottomAnchor.constraint(equalTo: bottomGlass.contentView.bottomAnchor, constant: -14),
-            btnRow.heightAnchor.constraint(equalToConstant: 44)
+            barRow.leadingAnchor.constraint(equalTo: bottomCapsule.contentView.leadingAnchor, constant: 10),
+            barRow.trailingAnchor.constraint(equalTo: bottomCapsule.contentView.trailingAnchor, constant: -10),
+            barRow.centerYAnchor.constraint(equalTo: bottomCapsule.contentView.centerYAnchor)
         ])
 
-        collapsedPillButton.addTarget(self, action: #selector(didTapExpandPanel), for: .touchUpInside)
-        collapsePanelButton.addTarget(self, action: #selector(didTapCollapsePanel), for: .touchUpInside)
-        formatControl.selectedSegmentIndex = preference.rawValue
-        formatControl.addTarget(self, action: #selector(didChangeFormat), for: .valueChanged)
         selectButton.addTarget(self, action: #selector(didTapSelect), for: .touchUpInside)
         importButton.addTarget(self, action: #selector(didTapImport), for: .touchUpInside)
+        rebuildFormatMenu()
         refreshChrome()
     }
 
@@ -509,8 +503,10 @@ public final class PhotoPreviewPagerViewController: UIViewController {
             isActivePage: isActive
         )
         page.onSingleTap = { [weak self] in
-            guard let self else { return }
-            self.setPanelExpanded(!self.isPanelExpanded, animated: true)
+            self?.toggleChrome()
+        }
+        page.onSwipeUpInfo = { [weak self] in
+            self?.didTapInfo()
         }
         page.onPrimaryImageLoaded = { [weak self] in
             guard let self, self.currentIndex == index else { return }
@@ -522,59 +518,38 @@ public final class PhotoPreviewPagerViewController: UIViewController {
         return page
     }
 
-    @objc private func didTapExpandPanel() {
-        setPanelExpanded(true, animated: true)
-    }
-
-    @objc private func didTapCollapsePanel() {
-        setPanelExpanded(false, animated: true)
-    }
-
-    private func setPanelExpanded(_ expanded: Bool, animated: Bool) {
-        guard isPanelExpanded != expanded else { return }
-        isPanelExpanded = expanded
-
-        if expanded {
-            bottomGlass.isHidden = false
-            bottomGlass.transform = CGAffineTransform(translationX: 0, y: 18).scaledBy(x: 0.96, y: 0.96)
-        } else {
-            collapsedPillGlass.isHidden = false
-            collapsedPillGlass.transform = CGAffineTransform(scaleX: 0.92, y: 0.92)
-        }
-
-        let animations: () -> Void = {
-            self.bottomGlass.alpha = expanded ? 1.0 : 0.0
-            self.bottomGlass.transform = expanded ? .identity : CGAffineTransform(translationX: 0, y: 18).scaledBy(x: 0.96, y: 0.96)
-            self.collapsedPillGlass.alpha = expanded ? 0.0 : 1.0
-            self.collapsedPillGlass.transform = expanded ? CGAffineTransform(scaleX: 0.92, y: 0.92) : .identity
-        }
-        let completion: (Bool) -> Void = { _ in
-            self.bottomGlass.isHidden = !expanded
-            self.collapsedPillGlass.isHidden = expanded
-        }
-
-        if animated {
-            UIView.animate(
-                withDuration: 0.34,
-                delay: 0,
-                usingSpringWithDamping: 0.82,
-                initialSpringVelocity: 0.4,
-                options: [.allowUserInteraction],
-                animations: animations,
-                completion: completion
-            )
-        } else {
-            animations()
-            completion(true)
+    private func toggleChrome() {
+        isChromeVisible.toggle()
+        let show = isChromeVisible
+        navigationController?.setNavigationBarHidden(!show, animated: true)
+        UIView.animate(withDuration: 0.24, delay: 0, options: [.allowUserInteraction]) {
+            self.topDimmingView.alpha = show ? 1 : 0
+            self.bottomDimmingView.alpha = show ? 1 : 0
+            self.bottomCapsule.alpha = show ? 1 : 0
+            self.bottomCapsule.transform = show ? .identity : CGAffineTransform(translationX: 0, y: 16)
         }
     }
 
-    @objc private func didChangeFormat() {
-        if let next = ImportFormatPreference(rawValue: formatControl.selectedSegmentIndex) {
-            preference = next
-            onFormatPreferenceChanged(next)
-            refreshChrome()
+    private func rebuildFormatMenu() {
+        var cfg = formatPopupButton.configuration ?? .tinted()
+        var attr = AttributedString(preference.shortTitle)
+        attr.font = .systemFont(ofSize: 13, weight: .semibold)
+        cfg.attributedTitle = attr
+        formatPopupButton.configuration = cfg
+
+        let actions = ImportFormatPreference.allCases.map { pref in
+            UIAction(
+                title: pref.title,
+                state: (pref == preference) ? .on : .off
+            ) { [weak self] _ in
+                guard let self else { return }
+                self.preference = pref
+                self.onFormatPreferenceChanged(pref)
+                self.rebuildFormatMenu()
+                self.refreshChrome()
+            }
         }
+        formatPopupButton.menu = UIMenu(title: L10n.tr("transfer_bar.format_menu_title"), children: actions)
     }
 
     public override func viewDidDisappear(_ animated: Bool) {
@@ -595,8 +570,6 @@ public final class PhotoPreviewPagerViewController: UIViewController {
         onDismiss?()
     }
 
-    /// Quietly pre-warms neighbor previews in swipe-direction-first order (`+dir`, `-dir`, `+2*dir`)
-    /// at `.previewPrewarm` priority ONLY AFTER the currently displayed photo is rendered!
     private func prewarmAdjacentPreviews() {
         neighborWarmTask?.cancel()
         let dir = (lastSwipeDirection >= 0) ? 1 : -1
@@ -627,6 +600,60 @@ public final class PhotoPreviewPagerViewController: UIViewController {
         dismiss(animated: true)
     }
 
+    @objc private func didTapInfo() {
+        guard currentIndex >= 0, currentIndex < items.count else { return }
+        let item = items[currentIndex]
+        let activePref = effectivePreference(for: item)
+
+        var fileRows: [InfoSheetSection.Row] = [
+            .keyValue(label: L10n.tr("preview.info.filename"), value: item.primaryFilename, monospaced: true),
+            .keyValue(label: L10n.tr("preview.info.format"), value: item.format.badgeText)
+        ]
+        if let jpg = item.jpgResource, jpg.fileSize > 0 {
+            fileRows.append(.keyValue(
+                label: L10n.tr("preview.info.jpg_size"),
+                value: ByteCountFormatter.string(fromByteCount: jpg.fileSize, countStyle: .file),
+                monospaced: true
+            ))
+        }
+        if let raw = item.rawResource, raw.fileSize > 0 {
+            fileRows.append(.keyValue(
+                label: L10n.tr("preview.info.raw_size"),
+                value: ByteCountFormatter.string(fromByteCount: raw.fileSize, countStyle: .file),
+                monospaced: true
+            ))
+        }
+        if let vid = item.videoResource, vid.fileSize > 0 {
+            fileRows.append(.keyValue(
+                label: L10n.tr("preview.info.video_size"),
+                value: ByteCountFormatter.string(fromByteCount: vid.fileSize, countStyle: .file),
+                monospaced: true
+            ))
+        }
+        if let dur = item.durationText {
+            fileRows.append(.keyValue(label: L10n.tr("preview.info.duration"), value: dur, monospaced: true))
+        }
+        let importBytes = item.totalBytes(for: activePref)
+        if importBytes > 0 {
+            fileRows.append(.keyValue(
+                label: L10n.tr("preview.info.est_import_size"),
+                value: ByteCountFormatter.string(fromByteCount: importBytes, countStyle: .file),
+                monospaced: true
+            ))
+        }
+        if let date = item.captureDate {
+            fileRows.append(.keyValue(label: L10n.tr("preview.info.capture_time"), value: Self.fullDateFormatter.string(from: date), monospaced: true))
+        }
+        fileRows.append(.keyValue(label: L10n.tr("preview.info.link_type"), value: item.linkType.shortLabel))
+
+        InfoSheetViewController.present(
+            from: self,
+            title: L10n.tr("preview.info.media_title"),
+            sections: [InfoSheetSection(title: L10n.tr("preview.info.file_section"), rows: fileRows)],
+            darkStyle: true
+        )
+    }
+
     @objc private func didTapSelect() {
         let item = items[currentIndex]
         onToggleSelection(item)
@@ -634,7 +661,6 @@ public final class PhotoPreviewPagerViewController: UIViewController {
     }
 
     @objc private func didTapImport() {
-        // Immediately yield all background neighbor prewarms so single-photo import claims 100% bandwidth!
         neighborWarmTask?.cancel()
         neighborWarmTask = nil
 
@@ -642,10 +668,11 @@ public final class PhotoPreviewPagerViewController: UIViewController {
         importButton.isEnabled = false
         LiquidGlass.configure(
             importButton,
-            title: L10n.tr("preview.importing"),
+            title: L10n.tr("preview.importing_short"),
             systemImage: "arrow.down.circle",
             role: .prominent,
-            tint: .systemBlue
+            tint: .systemBlue,
+            compact: true
         )
 
         let chosenPref = effectivePreference(for: item)
@@ -655,10 +682,11 @@ public final class PhotoPreviewPagerViewController: UIViewController {
             self.importButton.isEnabled = true
             LiquidGlass.configure(
                 self.importButton,
-                title: ok ? L10n.tr("preview.imported") : L10n.tr("preview.retry_import"),
+                title: ok ? L10n.tr("preview.imported") : L10n.tr("common.retry"),
                 systemImage: ok ? "checkmark.circle.fill" : "arrow.down.circle.fill",
                 role: .prominent,
-                tint: ok ? .systemGreen : .systemBlue
+                tint: ok ? .systemGreen : .systemBlue,
+                compact: true
             )
             if let page = self.pageVC.viewControllers?.first as? PhotoPreviewPageViewController,
                page.isPrimaryImageLoaded {
@@ -668,54 +696,50 @@ public final class PhotoPreviewPagerViewController: UIViewController {
     }
 
     private func effectivePreference(for item: CameraPhotoItem) -> ImportFormatPreference {
-        if item.format == .rawPlusJpg {
-            return preference
-        }
-        return .originalAll
+        (item.format == .rawPlusJpg) ? preference : .originalAll
     }
 
     private func refreshChrome() {
         let item = items[currentIndex]
-        title = "\(currentIndex + 1) / \(items.count)"
-
         let isPair = (item.format == .rawPlusJpg)
-        formatControl.isHidden = !isPair
-        formatControl.selectedSegmentIndex = preference.rawValue
+        formatPopupButton.isHidden = !isPair
 
-        let activePref = effectivePreference(for: item)
-        var lines: [String] = []
-        let sizeStr = ByteCountFormatter.string(fromByteCount: item.totalBytes(for: activePref), countStyle: .file)
-        lines.append("\(item.primaryFilename)  [\(item.format.badgeText)]  \(sizeStr)")
-        if let date = item.captureDate {
-            lines.append(Self.dateFormatter.string(from: date))
+        var subParts: [String] = [item.format.badgeText]
+        if let dur = item.durationText, item.format == .video {
+            subParts.append(dur)
+        } else {
+            let bytes = item.totalBytes(for: effectivePreference(for: item))
+            if bytes > 0 {
+                subParts.append(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))
+            }
         }
-        metadataLabel.text = lines.joined(separator: "\n")
+        if let date = item.captureDate {
+            subParts.append(Self.formatSubtitleDate(date))
+        }
+        navigationItem.setAdaptiveTitle(
+            "\(currentIndex + 1) / \(items.count)",
+            subtitle: subParts.joined(separator: " · "),
+            fallbackView: navSubtitleFallback,
+            lightOnDark: true
+        )
 
         let selected = isSelectedCallback(item.id)
-        var pillCfg = collapsedPillButton.configuration
-        let checkMark = selected ? "✓ " : ""
-        var pillAttr = AttributedString("\(checkMark)\(item.format.badgeText) · \(sizeStr)")
-        pillAttr.font = .monospacedDigitSystemFont(ofSize: 12.5, weight: .semibold)
-        pillCfg?.attributedTitle = pillAttr
-        collapsedPillButton.configuration = pillCfg
-
         LiquidGlass.configure(
             selectButton,
             title: selected ? L10n.tr("preview.selected") : L10n.tr("preview.select"),
             systemImage: selected ? "checkmark.circle.fill" : "circle",
             role: selected ? .prominent : .standard,
-            tint: selected ? .systemBlue : .white
+            tint: selected ? .systemBlue : .white,
+            compact: true
         )
 
-        let importTitle = isPair
-            ? L10n.tr("preview.import_format", activePref.title)
-            : L10n.tr("preview.import_format", item.format.badgeText)
         LiquidGlass.configure(
             importButton,
-            title: importTitle,
+            title: L10n.tr("common.import"),
             systemImage: "arrow.down.circle.fill",
             role: .prominent,
-            tint: .systemBlue
+            tint: .systemBlue,
+            compact: true
         )
     }
 }
@@ -743,8 +767,6 @@ extension PhotoPreviewPagerViewController: UIPageViewControllerDataSource, UIPag
         _ pageViewController: UIPageViewController,
         willTransitionTo pendingViewControllers: [UIViewController]
     ) {
-        // The moment the user starts swiping toward a neighbor page, promote it to `.activePreview`
-        // BEFORE the swipe animation even completes (joining any in-flight prewarm seamlessly!).
         if let target = pendingViewControllers.first as? PhotoPreviewPageViewController {
             target.activateAsCurrentPage()
         }
@@ -763,15 +785,12 @@ extension PhotoPreviewPagerViewController: UIPageViewControllerDataSource, UIPag
             }
             currentIndex = page.pageIndex
 
-            // Deactivate departed pages first so stale sockets close immediately
             for prev in previousViewControllers {
                 if let prevPage = prev as? PhotoPreviewPageViewController, prevPage !== page {
                     prevPage.deactivatePage()
                 }
             }
 
-            // Activate the newly visible page BEFORE cancelling `neighborWarmTask` so if the new page
-            // was already mid-prewarm, `InFlightImageCoalescer` keeps that download running uninterrupted!
             page.activateAsCurrentPage()
             neighborWarmTask?.cancel()
             neighborWarmTask = nil

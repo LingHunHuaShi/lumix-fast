@@ -2,9 +2,9 @@ import UIKit
 
 /// Root screen of the **传输** tab before a camera is connected.
 ///
-/// Displays two clean, native iOS connection entry cards (**Wi-Fi 无线连接** and **USB-C 有线连接**),
-/// reflects live Bluetooth auto-reconnect status at a glance, and pushes the corresponding step-by-step
-/// connection workflow before transitioning smoothly into the photo transfer gallery.
+/// Minimal native iOS grouped layout: live active-session banner (when connected),
+/// two crisp connection entry cards (**Wi-Fi 无线连接** and **USB-C 有线连接**),
+/// and a top-right `?` native sheet for setup instructions.
 @MainActor
 public final class TransferHubViewController: UIViewController {
     private let hub: CameraSessionHub
@@ -22,19 +22,10 @@ public final class TransferHubViewController: UIViewController {
     private let contentStack: UIStackView = {
         let s = UIStackView()
         s.axis = .vertical
-        s.spacing = 14
+        s.spacing = 12
         s.alignment = .fill
         s.translatesAutoresizingMaskIntoConstraints = false
         return s
-    }()
-
-    private let introLabel: UILabel = {
-        let l = UILabel()
-        l.text = L10n.tr("hub.intro")
-        l.font = .preferredFont(forTextStyle: .subheadline)
-        l.textColor = .secondaryLabel
-        l.numberOfLines = 0
-        return l
     }()
 
     private let activeBannerCard = ActiveSessionBannerCard()
@@ -42,23 +33,14 @@ public final class TransferHubViewController: UIViewController {
         iconSystemName: "wifi",
         iconTint: .systemBlue,
         title: L10n.tr("hub.wifi.title"),
-        subtitle: L10n.tr("hub.wifi.subtitle_default")
+        subtitle: L10n.tr("hub.wifi.subtitle_short")
     )
     private let usbCard = ConnectionMethodCardView(
         iconSystemName: "cable.connector",
         iconTint: .systemIndigo,
         title: L10n.tr("hub.usb.title"),
-        subtitle: L10n.tr("hub.usb.subtitle_default")
+        subtitle: L10n.tr("hub.usb.subtitle_short")
     )
-
-    private let footerLabel: UILabel = {
-        let l = UILabel()
-        l.text = L10n.tr("hub.footer")
-        l.font = .preferredFont(forTextStyle: .footnote)
-        l.textColor = .tertiaryLabel
-        l.numberOfLines = 0
-        return l
-    }()
 
     public init(hub: CameraSessionHub) {
         self.hub = hub
@@ -80,6 +62,13 @@ public final class TransferHubViewController: UIViewController {
         title = L10n.tr("tab.transfer")
         navigationItem.largeTitleDisplayMode = .always
         view.backgroundColor = .systemGroupedBackground
+
+        navigationItem.rightBarButtonItem = UIBarButtonItem(
+            image: UIImage(systemName: "questionmark.circle"),
+            style: .plain,
+            target: self,
+            action: #selector(didTapHelp)
+        )
 
         setupLayout()
         setupActions()
@@ -103,13 +92,9 @@ public final class TransferHubViewController: UIViewController {
 
         activeBannerCard.isHidden = true
 
-        contentStack.addArrangedSubview(introLabel)
-        contentStack.setCustomSpacing(18, after: introLabel)
         contentStack.addArrangedSubview(activeBannerCard)
         contentStack.addArrangedSubview(wifiCard)
         contentStack.addArrangedSubview(usbCard)
-        contentStack.setCustomSpacing(18, after: usbCard)
-        contentStack.addArrangedSubview(footerLabel)
 
         NSLayoutConstraint.activate([
             scrollView.topAnchor.constraint(equalTo: view.topAnchor),
@@ -118,10 +103,10 @@ public final class TransferHubViewController: UIViewController {
             scrollView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
             scrollView.contentLayoutGuide.widthAnchor.constraint(equalTo: scrollView.frameLayoutGuide.widthAnchor),
 
-            contentStack.topAnchor.constraint(equalTo: scrollView.contentLayoutGuide.topAnchor, constant: 12),
-            contentStack.bottomAnchor.constraint(equalTo: scrollView.contentLayoutGuide.bottomAnchor, constant: -24),
-            contentStack.leadingAnchor.constraint(equalTo: scrollView.contentLayoutGuide.leadingAnchor, constant: 20),
-            contentStack.trailingAnchor.constraint(equalTo: scrollView.contentLayoutGuide.trailingAnchor, constant: -20)
+            contentStack.topAnchor.constraint(equalTo: scrollView.contentLayoutGuide.topAnchor, constant: 16),
+            contentStack.bottomAnchor.constraint(equalTo: scrollView.contentLayoutGuide.bottomAnchor, constant: -28),
+            contentStack.leadingAnchor.constraint(equalTo: scrollView.contentLayoutGuide.leadingAnchor, constant: 16),
+            contentStack.trailingAnchor.constraint(equalTo: scrollView.contentLayoutGuide.trailingAnchor, constant: -16)
         ])
     }
 
@@ -170,67 +155,56 @@ public final class TransferHubViewController: UIViewController {
     // MARK: - Live Status Rendering
 
     private func refreshCards() {
-        // 1. Update Wi-Fi entry card subtitle & live status badge
         if hub.wifiMode == .bluetoothLab {
             switch hub.latestBLEWorkflowState {
             case .bleReady(let telemetry, _):
                 wifiCard.update(
-                    subtitle: L10n.tr("hub.wifi.ble_ready.subtitle", telemetry.displayName),
-                    badgeText: L10n.tr("hub.wifi.ble_ready.badge"),
-                    badgeTint: .systemGreen
+                    subtitle: L10n.tr("hub.wifi.ble_ready_short", telemetry.displayName),
+                    statusDotColor: .systemGreen
                 )
             case .waitingForPairedCamera(let cameraName):
                 wifiCard.update(
-                    subtitle: L10n.tr("hub.wifi.waiting.subtitle", cameraName),
-                    badgeText: L10n.tr("hub.wifi.waiting.badge"),
-                    badgeTint: .secondaryLabel
+                    subtitle: L10n.tr("hub.wifi.waiting_short", cameraName),
+                    statusDotColor: .tertiaryLabel
                 )
             case .connected(let status):
                 wifiCard.update(
-                    subtitle: L10n.tr("hub.wifi.connected.subtitle", status.friendlyName),
-                    badgeText: L10n.tr("common.connected"),
-                    badgeTint: .systemGreen
+                    subtitle: L10n.tr("hub.wifi.connected_short", status.friendlyName),
+                    statusDotColor: .systemGreen
                 )
             case .awaitingHotspotJoin(let creds, _, _):
                 wifiCard.update(
-                    subtitle: L10n.tr("hub.wifi.awaiting_join.subtitle", creds.ssid),
-                    badgeText: L10n.tr("hub.wifi.awaiting_join.badge"),
-                    badgeTint: .systemOrange
+                    subtitle: L10n.tr("hub.wifi.awaiting_short", creds.ssid),
+                    statusDotColor: .systemOrange
                 )
             case .scanning, .bleConnecting, .bleHandshaking, .readingCredentials, .startingCameraAP, .joiningHotspotAuto, .authenticatingHTTPS:
                 wifiCard.update(
-                    subtitle: L10n.tr("hub.wifi.in_progress.subtitle"),
-                    badgeText: L10n.tr("common.connecting"),
-                    badgeTint: .systemBlue
+                    subtitle: L10n.tr("hub.wifi.connecting_short"),
+                    statusDotColor: .systemBlue
                 )
             case .bluetoothUnavailable:
                 wifiCard.update(
-                    subtitle: L10n.tr("hub.wifi.bt_unavailable.subtitle"),
-                    badgeText: L10n.tr("hub.wifi.bt_unavailable.badge"),
-                    badgeTint: .systemOrange
+                    subtitle: L10n.tr("hub.wifi.bt_denied_short"),
+                    statusDotColor: .systemOrange
                 )
             case .unpaired:
                 wifiCard.update(
-                    subtitle: L10n.tr("hub.wifi.unpaired.subtitle"),
-                    badgeText: L10n.tr("hub.wifi.unpaired.badge"),
-                    badgeTint: .systemBlue
+                    subtitle: L10n.tr("hub.wifi.subtitle_short"),
+                    statusDotColor: nil
                 )
             case .failed:
                 wifiCard.update(
-                    subtitle: L10n.tr("hub.wifi.failed.subtitle"),
-                    badgeText: L10n.tr("hub.wifi.failed.badge"),
-                    badgeTint: .systemRed
+                    subtitle: L10n.tr("hub.wifi.failed_short"),
+                    statusDotColor: .systemRed
                 )
             }
         } else {
             wifiCard.update(
-                subtitle: L10n.tr("hub.wifi.manual.subtitle", hub.wifiSource.configuredHost),
-                badgeText: L10n.tr("hub.wifi.manual.badge"),
-                badgeTint: .secondaryLabel
+                subtitle: L10n.tr("hub.wifi.manual_short", hub.wifiSource.configuredHost),
+                statusDotColor: nil
             )
         }
 
-        // 2. Check live connection state across sources to keep active banner & USB badge accurate
         Task { [weak self] in
             guard let self else { return }
             let labState = await self.hub.labWiFiSource.currentState
@@ -239,34 +213,17 @@ public final class TransferHubViewController: UIViewController {
             let volState = await self.hub.usbStorageSource.currentState
 
             if case .connected(let s) = volState {
-                self.usbCard.update(
-                    subtitle: L10n.tr("hub.usb.mounted.subtitle", s.friendlyName),
-                    badgeText: L10n.tr("common.connected"),
-                    badgeTint: .systemGreen
-                )
+                self.usbCard.update(subtitle: L10n.tr("hub.usb.mounted_short", s.friendlyName), statusDotColor: .systemGreen)
             } else if case .connected(let s) = ptpState {
-                self.usbCard.update(
-                    subtitle: L10n.tr("hub.usb.ptp_connected.subtitle", s.friendlyName),
-                    badgeText: L10n.tr("common.connected"),
-                    badgeTint: .systemGreen
-                )
+                self.usbCard.update(subtitle: L10n.tr("hub.wifi.connected_short", s.friendlyName), statusDotColor: .systemGreen)
             } else {
-                self.usbCard.update(
-                    subtitle: L10n.tr("hub.usb.idle.subtitle"),
-                    badgeText: L10n.tr("hub.usb.idle.badge"),
-                    badgeTint: .systemIndigo
-                )
+                self.usbCard.update(subtitle: L10n.tr("hub.usb.subtitle_short"), statusDotColor: nil)
             }
 
             if self.hub.wifiMode == .manualLegacy, case .connected(let s) = legacyState {
-                self.wifiCard.update(
-                    subtitle: L10n.tr("hub.wifi.manual_connected.subtitle", s.friendlyName),
-                    badgeText: L10n.tr("common.connected"),
-                    badgeTint: .systemGreen
-                )
+                self.wifiCard.update(subtitle: L10n.tr("hub.wifi.connected_short", s.friendlyName), statusDotColor: .systemGreen)
             }
 
-            // Detect any currently active connected source
             let candidates: [(any CameraPhotoSource, CameraConnectionState)] = [
                 (self.hub.labWiFiSource, labState),
                 (self.hub.wifiSource, legacyState),
@@ -287,6 +244,14 @@ public final class TransferHubViewController: UIViewController {
     }
 
     // MARK: - Actions & Navigation
+
+    @objc private func didTapHelp() {
+        let sections = ConnectionHelpSheets.wifiSections(
+            isBLEMode: hub.wifiMode == .bluetoothLab,
+            configuredHost: hub.wifiSource.configuredHost
+        ) + ConnectionHelpSheets.usbSections()
+        InfoSheetViewController.present(from: self, title: L10n.tr("hub.help.title"), sections: sections)
+    }
 
     @objc private func didTapWiFi() {
         Task { [weak self] in
@@ -337,23 +302,13 @@ public final class TransferHubViewController: UIViewController {
     }
 }
 
-// MARK: - Native iOS Connection Method Card
+// MARK: - Minimal Native iOS Connection Entry Card
 
 @MainActor
 private final class ConnectionMethodCardView: UIControl {
-    private let iconBadgeView: UIView = {
-        let v = UIView()
-        v.layer.cornerRadius = 14
-        v.layer.cornerCurve = .continuous
-        v.isUserInteractionEnabled = false
-        v.translatesAutoresizingMaskIntoConstraints = false
-        return v
-    }()
-
     private let iconImageView: UIImageView = {
         let iv = UIImageView()
         iv.contentMode = .scaleAspectFit
-        iv.tintColor = .white
         iv.isUserInteractionEnabled = false
         iv.translatesAutoresizingMaskIntoConstraints = false
         return iv
@@ -366,25 +321,28 @@ private final class ConnectionMethodCardView: UIControl {
         return l
     }()
 
-    private let badgeLabel: PaddingPillLabel = {
-        let l = PaddingPillLabel()
-        l.font = .systemFont(ofSize: 11, weight: .semibold)
-        l.isHidden = true
-        l.setContentHuggingPriority(.required, for: .horizontal)
-        l.setContentCompressionResistancePriority(.required, for: .horizontal)
-        return l
+    private let statusDot: UIView = {
+        let v = UIView()
+        v.layer.cornerRadius = 4
+        v.isHidden = true
+        v.isUserInteractionEnabled = false
+        v.translatesAutoresizingMaskIntoConstraints = false
+        v.widthAnchor.constraint(equalToConstant: 8).isActive = true
+        v.heightAnchor.constraint(equalToConstant: 8).isActive = true
+        return v
     }()
 
     private let subtitleLabel: UILabel = {
         let l = UILabel()
-        l.font = .systemFont(ofSize: 13.5, weight: .regular)
+        l.font = .systemFont(ofSize: 14, weight: .regular)
         l.textColor = .secondaryLabel
-        l.numberOfLines = 0
+        l.numberOfLines = 1
+        l.lineBreakMode = .byTruncatingTail
         return l
     }()
 
     private let chevronView: UIImageView = {
-        let cfg = UIImage.SymbolConfiguration(pointSize: 14, weight: .semibold)
+        let cfg = UIImage.SymbolConfiguration(pointSize: 13.5, weight: .semibold)
         let iv = UIImageView(image: UIImage(systemName: "chevron.right", withConfiguration: cfg))
         iv.tintColor = .tertiaryLabel
         iv.isUserInteractionEnabled = false
@@ -397,48 +355,41 @@ private final class ConnectionMethodCardView: UIControl {
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
         backgroundColor = .secondarySystemGroupedBackground
-        layer.cornerRadius = 20
+        layer.cornerRadius = LumixTheme.cardCornerRadius
         layer.cornerCurve = .continuous
 
-        iconBadgeView.backgroundColor = iconTint
-        let symCfg = UIImage.SymbolConfiguration(pointSize: 22, weight: .semibold)
-        iconImageView.image = UIImage(systemName: iconSystemName, withConfiguration: symCfg)
+        iconImageView.image = LumixTheme.settingsIcon(systemName: iconSystemName, backgroundColor: iconTint, size: 42)
         titleLabel.text = title
         subtitleLabel.text = subtitle
 
-        iconBadgeView.addSubview(iconImageView)
+        let subtitleRow = UIStackView(arrangedSubviews: [statusDot, subtitleLabel])
+        subtitleRow.axis = .horizontal
+        subtitleRow.alignment = .center
+        subtitleRow.spacing = 6
+        subtitleRow.isUserInteractionEnabled = false
 
-        let titleRow = UIStackView(arrangedSubviews: [titleLabel, badgeLabel, UIView()])
-        titleRow.axis = .horizontal
-        titleRow.alignment = .center
-        titleRow.spacing = 8
-        titleRow.isUserInteractionEnabled = false
-
-        let textStack = UIStackView(arrangedSubviews: [titleRow, subtitleLabel])
+        let textStack = UIStackView(arrangedSubviews: [titleLabel, subtitleRow])
         textStack.axis = .vertical
-        textStack.spacing = 5
+        textStack.spacing = 3
         textStack.isUserInteractionEnabled = false
         textStack.translatesAutoresizingMaskIntoConstraints = false
 
-        addSubview(iconBadgeView)
+        addSubview(iconImageView)
         addSubview(textStack)
         addSubview(chevronView)
 
         NSLayoutConstraint.activate([
-            iconBadgeView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
-            iconBadgeView.centerYAnchor.constraint(equalTo: centerYAnchor),
-            iconBadgeView.widthAnchor.constraint(equalToConstant: 48),
-            iconBadgeView.heightAnchor.constraint(equalToConstant: 48),
-
-            iconImageView.centerXAnchor.constraint(equalTo: iconBadgeView.centerXAnchor),
-            iconImageView.centerYAnchor.constraint(equalTo: iconBadgeView.centerYAnchor),
+            iconImageView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
+            iconImageView.centerYAnchor.constraint(equalTo: centerYAnchor),
+            iconImageView.widthAnchor.constraint(equalToConstant: 42),
+            iconImageView.heightAnchor.constraint(equalToConstant: 42),
 
             chevronView.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16),
             chevronView.centerYAnchor.constraint(equalTo: centerYAnchor),
 
-            textStack.topAnchor.constraint(equalTo: topAnchor, constant: 18),
-            textStack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -18),
-            textStack.leadingAnchor.constraint(equalTo: iconBadgeView.trailingAnchor, constant: 14),
+            textStack.topAnchor.constraint(equalTo: topAnchor, constant: 16),
+            textStack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -16),
+            textStack.leadingAnchor.constraint(equalTo: iconImageView.trailingAnchor, constant: 14),
             textStack.trailingAnchor.constraint(equalTo: chevronView.leadingAnchor, constant: -10)
         ])
     }
@@ -448,23 +399,21 @@ private final class ConnectionMethodCardView: UIControl {
         fatalError("init(coder:) has not been implemented")
     }
 
-    func update(subtitle: String, badgeText: String?, badgeTint: UIColor) {
+    func update(subtitle: String, statusDotColor: UIColor?) {
         subtitleLabel.text = subtitle
-        if let badgeText, !badgeText.isEmpty {
-            badgeLabel.isHidden = false
-            badgeLabel.text = badgeText
-            badgeLabel.textColor = badgeTint
-            badgeLabel.backgroundColor = badgeTint.withAlphaComponent(0.14)
+        if let color = statusDotColor {
+            statusDot.backgroundColor = color
+            statusDot.isHidden = false
         } else {
-            badgeLabel.isHidden = true
+            statusDot.isHidden = true
         }
     }
 
     override var isHighlighted: Bool {
         didSet {
-            UIView.animate(withDuration: 0.16, delay: 0, options: [.allowUserInteraction, .beginFromCurrentState]) {
+            UIView.animate(withDuration: 0.14, delay: 0, options: [.allowUserInteraction, .beginFromCurrentState]) {
                 self.transform = self.isHighlighted ? CGAffineTransform(scaleX: 0.985, y: 0.985) : .identity
-                self.alpha = self.isHighlighted ? 0.88 : 1.0
+                self.alpha = self.isHighlighted ? 0.85 : 1.0
             }
         }
     }
@@ -480,10 +429,10 @@ private final class ActiveSessionBannerCard: UIView {
     private let dotView: UIView = {
         let v = UIView()
         v.backgroundColor = .systemGreen
-        v.layer.cornerRadius = 4.5
+        v.layer.cornerRadius = 4
         v.translatesAutoresizingMaskIntoConstraints = false
-        v.widthAnchor.constraint(equalToConstant: 9).isActive = true
-        v.heightAnchor.constraint(equalToConstant: 9).isActive = true
+        v.widthAnchor.constraint(equalToConstant: 8).isActive = true
+        v.heightAnchor.constraint(equalToConstant: 8).isActive = true
         return v
     }()
 
@@ -498,11 +447,12 @@ private final class ActiveSessionBannerCard: UIView {
         let l = UILabel()
         l.font = .systemFont(ofSize: 12.5, weight: .regular)
         l.textColor = .secondaryLabel
+        l.lineBreakMode = .byTruncatingTail
         return l
     }()
 
     private let resumeButton: UIButton = {
-        LiquidGlass.makeButton(title: L10n.tr("hub.active_banner.enter"), role: .prominent, tint: .systemGreen, compact: true)
+        LiquidGlass.makeButton(title: L10n.tr("hub.active_banner.enter"), role: .prominent, tint: .systemBlue, compact: true)
     }()
 
     private let disconnectButton: UIButton = {
@@ -512,25 +462,26 @@ private final class ActiveSessionBannerCard: UIView {
     override init(frame: CGRect) {
         super.init(frame: frame)
         translatesAutoresizingMaskIntoConstraints = false
-        backgroundColor = UIColor.systemGreen.withAlphaComponent(0.12)
-        layer.cornerRadius = 18
+        backgroundColor = .secondarySystemGroupedBackground
+        layer.cornerRadius = LumixTheme.cardCornerRadius
         layer.cornerCurve = .continuous
 
         let header = UIStackView(arrangedSubviews: [dotView, titleLabel])
         header.axis = .horizontal
         header.alignment = .center
-        header.spacing = 8
+        header.spacing = 7
 
         let leftStack = UIStackView(arrangedSubviews: [header, detailLabel])
         leftStack.axis = .vertical
-        leftStack.spacing = 3
+        leftStack.spacing = 2
 
         let btnRow = UIStackView(arrangedSubviews: [resumeButton, disconnectButton])
         btnRow.axis = .horizontal
         btnRow.spacing = 8
 
         let root = UIStackView(arrangedSubviews: [leftStack, btnRow])
-        root.axis = .vertical
+        root.axis = .horizontal
+        root.alignment = .center
         root.spacing = 12
         root.translatesAutoresizingMaskIntoConstraints = false
         addSubview(root)
@@ -539,7 +490,7 @@ private final class ActiveSessionBannerCard: UIView {
             root.topAnchor.constraint(equalTo: topAnchor, constant: 14),
             root.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -14),
             root.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
-            root.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16)
+            root.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -14)
         ])
 
         resumeButton.addTarget(self, action: #selector(didTapResume), for: .touchUpInside)
@@ -552,39 +503,10 @@ private final class ActiveSessionBannerCard: UIView {
     }
 
     func configure(deviceName: String, detail: String) {
-        titleLabel.text = L10n.tr("hub.active_banner.title", deviceName)
-        detailLabel.text = detail
+        titleLabel.text = deviceName
+        detailLabel.text = detail.isEmpty ? L10n.tr("hub.session_active") : detail
     }
 
     @objc private func didTapResume() { onResumeTapped?() }
     @objc private func didTapDisconnect() { onDisconnectTapped?() }
-}
-
-@MainActor
-private final class PaddingPillLabel: UILabel {
-    private let insets = UIEdgeInsets(top: 3, left: 7, bottom: 3, right: 7)
-
-    override init(frame: CGRect) {
-        super.init(frame: frame)
-        layer.cornerRadius = 6
-        layer.cornerCurve = .continuous
-        clipsToBounds = true
-    }
-
-    @available(*, unavailable)
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-
-    override func drawText(in rect: CGRect) {
-        super.drawText(in: rect.inset(by: insets))
-    }
-
-    override var intrinsicContentSize: CGSize {
-        let base = super.intrinsicContentSize
-        return CGSize(
-            width: base.width + insets.left + insets.right,
-            height: base.height + insets.top + insets.bottom
-        )
-    }
 }

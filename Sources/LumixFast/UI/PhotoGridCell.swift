@@ -1,8 +1,10 @@
 import UIKit
 
-/// Crisp UIKit gallery cell showing upright thumbnail (RAM -> Disk LRU -> Camera),
-/// high-contrast media badge (`RAW`, `RAW+J`, `JPG`), imported indicator, and selection overlay.
-/// Keeps scrolling cells free of live glass effects per Apple's Liquid Glass HIG for 120Hz fluidity.
+/// Crisp edge-to-edge Apple Photos-style gallery cell for connected cameras:
+/// - Sharp corners (`cornerRadius = 0`), supports both Square (`aspectFill`) and Aspect-Fit (`aspectFit`) grids.
+/// - Restrained dark translucent corner badges (`RAW` / `RAW+J` top-right, `▶ 0:15` video badge bottom-right).
+/// - Zero badge clutter on plain JPEGs; hides text badges automatically in 8-column overview mode.
+/// - Clean Apple Photos selection wash (no thick blue border) + compact bottom-right checkmark.
 @MainActor
 public final class PhotoGridCell: UICollectionViewCell {
     public static let reuseIdentifier = "PhotoGridCell"
@@ -16,76 +18,115 @@ public final class PhotoGridCell: UICollectionViewCell {
         return iv
     }()
 
-    private let badgePill: UIView = {
+    /// Top-right restrained dark badge (`RAW` / `RAW+J`, or compact video badge during selection mode).
+    private let topRightBadge: UIView = {
         let v = UIView()
-        v.layer.cornerRadius = 6
+        v.backgroundColor = LumixTheme.mediaBadgeBackground
+        v.layer.cornerRadius = 4
         v.layer.cornerCurve = .continuous
-        v.layer.borderWidth = 0.5
-        v.layer.borderColor = UIColor.white.withAlphaComponent(0.22).cgColor
         v.clipsToBounds = true
+        v.isHidden = true
         v.isUserInteractionEnabled = false
         v.translatesAutoresizingMaskIntoConstraints = false
         return v
     }()
 
-    private let formatBadge: UILabel = {
-        let label = UILabel()
-        label.font = .monospacedSystemFont(ofSize: 9.5, weight: .bold)
-        label.textColor = .white
-        label.textAlignment = .center
-        label.translatesAutoresizingMaskIntoConstraints = false
-        return label
+    private let topRightBadgeLabel: UILabel = {
+        let l = UILabel()
+        l.font = .monospacedDigitSystemFont(ofSize: 9.5, weight: .semibold)
+        l.textColor = .white
+        l.textAlignment = .center
+        l.translatesAutoresizingMaskIntoConstraints = false
+        return l
     }()
 
+    /// Bottom-right dark translucent video duration badge (`▶ 0:15` / `▶ 视频`).
+    private let videoBadge: UIView = {
+        let v = UIView()
+        v.backgroundColor = LumixTheme.mediaBadgeBackground
+        v.layer.cornerRadius = 4
+        v.layer.cornerCurve = .continuous
+        v.clipsToBounds = true
+        v.isHidden = true
+        v.isUserInteractionEnabled = false
+        v.translatesAutoresizingMaskIntoConstraints = false
+        return v
+    }()
+
+    private let videoBadgeLabel: UILabel = {
+        let l = UILabel()
+        l.font = .monospacedDigitSystemFont(ofSize: 10, weight: .semibold)
+        l.textColor = .white
+        l.textAlignment = .center
+        l.translatesAutoresizingMaskIntoConstraints = false
+        return l
+    }()
+
+    /// Top-left imported checkmark (normal density).
     private let importedIconView: UIImageView = {
-        let config = UIImage.SymbolConfiguration(pointSize: 14, weight: .bold)
+        let config = UIImage.SymbolConfiguration(pointSize: 13, weight: .bold)
         let iv = UIImageView(image: UIImage(systemName: "checkmark.circle.fill", withConfiguration: config))
         iv.tintColor = .systemGreen
-        iv.backgroundColor = UIColor.black.withAlphaComponent(0.52)
-        iv.layer.cornerRadius = 9
+        iv.backgroundColor = UIColor.white.withAlphaComponent(0.92)
+        iv.layer.cornerRadius = 8
         iv.layer.masksToBounds = true
         iv.isHidden = true
+        iv.isUserInteractionEnabled = false
         iv.translatesAutoresizingMaskIntoConstraints = false
         return iv
     }()
 
+    /// Compact top-left green dot for 8-column contact-sheet mode.
+    private let importedCompactDot: UIView = {
+        let v = UIView()
+        v.backgroundColor = .systemGreen
+        v.layer.cornerRadius = 3.5
+        v.layer.borderColor = UIColor.white.withAlphaComponent(0.88).cgColor
+        v.layer.borderWidth = 1
+        v.isHidden = true
+        v.isUserInteractionEnabled = false
+        v.translatesAutoresizingMaskIntoConstraints = false
+        return v
+    }()
+
     private let selectionDimView: UIView = {
-        let view = UIView()
-        view.backgroundColor = UIColor.systemBlue.withAlphaComponent(0.20)
-        view.layer.borderColor = UIColor.systemBlue.cgColor
-        view.layer.borderWidth = 2.5
-        view.layer.cornerRadius = 10
-        view.layer.cornerCurve = .continuous
-        view.isHidden = true
-        view.isUserInteractionEnabled = false
-        view.translatesAutoresizingMaskIntoConstraints = false
-        return view
+        let v = UIView()
+        v.backgroundColor = LumixTheme.selectionWashColor
+        v.isHidden = true
+        v.isUserInteractionEnabled = false
+        v.translatesAutoresizingMaskIntoConstraints = false
+        return v
     }()
 
     private let selectionBadgeView: UIImageView = {
-        let config = UIImage.SymbolConfiguration(pointSize: 19, weight: .semibold)
-        let iv = UIImageView(image: UIImage(systemName: "checkmark.circle.fill", withConfiguration: config))
+        let iv = UIImageView()
         iv.tintColor = .systemBlue
         iv.backgroundColor = .white
-        iv.layer.cornerRadius = 11
         iv.layer.masksToBounds = true
         iv.isHidden = true
+        iv.isUserInteractionEnabled = false
         iv.translatesAutoresizingMaskIntoConstraints = false
         return iv
     }()
 
     private let unselectedRingView: UIImageView = {
-        let config = UIImage.SymbolConfiguration(pointSize: 19, weight: .regular)
-        let iv = UIImageView(image: UIImage(systemName: "circle", withConfiguration: config))
-        iv.tintColor = UIColor.white.withAlphaComponent(0.92)
+        let iv = UIImageView()
+        iv.tintColor = UIColor.white.withAlphaComponent(0.90)
         iv.layer.shadowColor = UIColor.black.cgColor
         iv.layer.shadowOpacity = 0.45
         iv.layer.shadowRadius = 2
         iv.layer.shadowOffset = .zero
         iv.isHidden = true
+        iv.isUserInteractionEnabled = false
         iv.translatesAutoresizingMaskIntoConstraints = false
         return iv
     }()
+
+    private var selectionWidthConstraint: NSLayoutConstraint!
+    private var selectionHeightConstraint: NSLayoutConstraint!
+    private var unselectedWidthConstraint: NSLayoutConstraint!
+    private var unselectedHeightConstraint: NSLayoutConstraint!
+    private var currentCompactSelection = false
 
     private var representedItemID: String?
     private var loadTask: Task<Void, Never>?
@@ -93,17 +134,23 @@ public final class PhotoGridCell: UICollectionViewCell {
     public override init(frame: CGRect) {
         super.init(frame: frame)
         contentView.backgroundColor = .secondarySystemFill
-        contentView.layer.cornerRadius = 10
-        contentView.layer.cornerCurve = .continuous
         contentView.clipsToBounds = true
 
         contentView.addSubview(imageView)
-        contentView.addSubview(badgePill)
-        badgePill.addSubview(formatBadge)
+        contentView.addSubview(topRightBadge)
+        topRightBadge.addSubview(topRightBadgeLabel)
+        contentView.addSubview(videoBadge)
+        videoBadge.addSubview(videoBadgeLabel)
         contentView.addSubview(importedIconView)
+        contentView.addSubview(importedCompactDot)
         contentView.addSubview(selectionDimView)
         contentView.addSubview(unselectedRingView)
         contentView.addSubview(selectionBadgeView)
+
+        selectionWidthConstraint = selectionBadgeView.widthAnchor.constraint(equalToConstant: 22)
+        selectionHeightConstraint = selectionBadgeView.heightAnchor.constraint(equalToConstant: 22)
+        unselectedWidthConstraint = unselectedRingView.widthAnchor.constraint(equalToConstant: 22)
+        unselectedHeightConstraint = unselectedRingView.heightAnchor.constraint(equalToConstant: 22)
 
         NSLayoutConstraint.activate([
             imageView.topAnchor.constraint(equalTo: contentView.topAnchor),
@@ -111,35 +158,51 @@ public final class PhotoGridCell: UICollectionViewCell {
             imageView.trailingAnchor.constraint(equalTo: contentView.trailingAnchor),
             imageView.bottomAnchor.constraint(equalTo: contentView.bottomAnchor),
 
-            badgePill.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 5),
-            badgePill.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -5),
-            badgePill.heightAnchor.constraint(equalToConstant: 17),
+            topRightBadge.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 4),
+            topRightBadge.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -4),
+            topRightBadge.heightAnchor.constraint(equalToConstant: 16),
 
-            formatBadge.topAnchor.constraint(equalTo: badgePill.topAnchor),
-            formatBadge.bottomAnchor.constraint(equalTo: badgePill.bottomAnchor),
-            formatBadge.leadingAnchor.constraint(equalTo: badgePill.leadingAnchor, constant: 5),
-            formatBadge.trailingAnchor.constraint(equalTo: badgePill.trailingAnchor, constant: -5),
+            topRightBadgeLabel.topAnchor.constraint(equalTo: topRightBadge.topAnchor),
+            topRightBadgeLabel.bottomAnchor.constraint(equalTo: topRightBadge.bottomAnchor),
+            topRightBadgeLabel.leadingAnchor.constraint(equalTo: topRightBadge.leadingAnchor, constant: 4.5),
+            topRightBadgeLabel.trailingAnchor.constraint(equalTo: topRightBadge.trailingAnchor, constant: -4.5),
 
-            importedIconView.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 5),
-            importedIconView.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 5),
-            importedIconView.widthAnchor.constraint(equalToConstant: 18),
-            importedIconView.heightAnchor.constraint(equalToConstant: 18),
+            videoBadge.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -4),
+            videoBadge.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -4),
+            videoBadge.heightAnchor.constraint(equalToConstant: 16),
+
+            videoBadgeLabel.topAnchor.constraint(equalTo: videoBadge.topAnchor),
+            videoBadgeLabel.bottomAnchor.constraint(equalTo: videoBadge.bottomAnchor),
+            videoBadgeLabel.leadingAnchor.constraint(equalTo: videoBadge.leadingAnchor, constant: 4.5),
+            videoBadgeLabel.trailingAnchor.constraint(equalTo: videoBadge.trailingAnchor, constant: -4.5),
+
+            importedIconView.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 4),
+            importedIconView.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 4),
+            importedIconView.widthAnchor.constraint(equalToConstant: 16),
+            importedIconView.heightAnchor.constraint(equalToConstant: 16),
+
+            importedCompactDot.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 3),
+            importedCompactDot.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 3),
+            importedCompactDot.widthAnchor.constraint(equalToConstant: 7),
+            importedCompactDot.heightAnchor.constraint(equalToConstant: 7),
 
             selectionDimView.topAnchor.constraint(equalTo: contentView.topAnchor),
             selectionDimView.leadingAnchor.constraint(equalTo: contentView.leadingAnchor),
             selectionDimView.trailingAnchor.constraint(equalTo: contentView.trailingAnchor),
             selectionDimView.bottomAnchor.constraint(equalTo: contentView.bottomAnchor),
 
-            selectionBadgeView.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -5),
-            selectionBadgeView.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -5),
-            selectionBadgeView.widthAnchor.constraint(equalToConstant: 22),
-            selectionBadgeView.heightAnchor.constraint(equalToConstant: 22),
+            selectionBadgeView.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -4),
+            selectionBadgeView.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -4),
+            selectionWidthConstraint,
+            selectionHeightConstraint,
 
-            unselectedRingView.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -5),
-            unselectedRingView.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -5),
-            unselectedRingView.widthAnchor.constraint(equalToConstant: 22),
-            unselectedRingView.heightAnchor.constraint(equalToConstant: 22)
+            unselectedRingView.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -4),
+            unselectedRingView.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -4),
+            unselectedWidthConstraint,
+            unselectedHeightConstraint
         ])
+
+        applySelectionMetrics(compact: false)
     }
 
     @available(*, unavailable)
@@ -152,14 +215,15 @@ public final class PhotoGridCell: UICollectionViewCell {
         cancelPendingLoad()
         representedItemID = nil
         imageView.image = nil
+        topRightBadge.isHidden = true
+        videoBadge.isHidden = true
+        importedIconView.isHidden = true
+        importedCompactDot.isHidden = true
         selectionDimView.isHidden = true
         selectionBadgeView.isHidden = true
         unselectedRingView.isHidden = true
-        importedIconView.isHidden = true
     }
 
-    /// Immediately cancels any in-flight thumbnail request when the cell scrolls out of the viewport,
-    /// freeing camera Wi-Fi sockets and USB I/O slots for currently visible cells.
     public func cancelPendingLoad() {
         loadTask?.cancel()
         loadTask = nil
@@ -170,30 +234,77 @@ public final class PhotoGridCell: UICollectionViewCell {
         isImported: Bool,
         isSelectionMode: Bool,
         isItemSelected: Bool,
+        aspectMode: GalleryAspectMode = .square,
+        showsCornerBadges: Bool = true,
+        compactSelection: Bool = false,
+        preferPreviewImage: Bool = false,
+        deferRemoteFetch: Bool = false,
         source: (any CameraPhotoSource)?
     ) {
         let isSameItem = (representedItemID == item.id)
         representedItemID = item.id
 
-        formatBadge.text = item.format.badgeText
-        switch item.format {
-        case .raw:
-            badgePill.backgroundColor = UIColor.systemOrange.withAlphaComponent(0.88)
-        case .rawPlusJpg:
-            badgePill.backgroundColor = UIColor.systemIndigo.withAlphaComponent(0.88)
-        case .jpg:
-            badgePill.backgroundColor = UIColor.black.withAlphaComponent(0.66)
-        case .video:
-            badgePill.backgroundColor = UIColor.systemTeal.withAlphaComponent(0.88)
+        // Aspect mode (Square full-bleed vs Original aspect ratio)
+        switch aspectMode {
+        case .square:
+            imageView.contentMode = .scaleAspectFill
+            imageView.backgroundColor = .secondarySystemFill
+            contentView.backgroundColor = .secondarySystemFill
+        case .aspectFit:
+            imageView.contentMode = .scaleAspectFit
+            imageView.backgroundColor = .secondarySystemBackground
+            contentView.backgroundColor = .secondarySystemBackground
         }
 
-        importedIconView.isHidden = !isImported
+        if currentCompactSelection != compactSelection {
+            applySelectionMetrics(compact: compactSelection)
+        }
+
+        // Restrained corner badges (zero badges on plain JPEG, hidden at 8-column overview)
+        if showsCornerBadges {
+            if let badgeText = item.format.gridBadgeText {
+                topRightBadgeLabel.text = badgeText
+                topRightBadge.isHidden = false
+                videoBadge.isHidden = true
+            } else if item.format == .video {
+                let videoText = item.durationText.map { "▶ \($0)" } ?? "▶ \(L10n.tr("filter.video"))"
+                if isSelectionMode {
+                    topRightBadgeLabel.text = videoText
+                    topRightBadge.isHidden = false
+                    videoBadge.isHidden = true
+                } else {
+                    topRightBadge.isHidden = true
+                    videoBadgeLabel.text = videoText
+                    videoBadge.isHidden = false
+                }
+            } else {
+                topRightBadge.isHidden = true
+                videoBadge.isHidden = true
+            }
+        } else {
+            topRightBadge.isHidden = true
+            videoBadge.isHidden = true
+        }
+
+        importedIconView.isHidden = !(isImported && !compactSelection)
+        importedCompactDot.isHidden = !(isImported && compactSelection)
+
         selectionDimView.isHidden = !isItemSelected
         selectionBadgeView.isHidden = !isItemSelected
         unselectedRingView.isHidden = !(isSelectionMode && !isItemSelected)
 
+        let previewKey = "lrg-\(item.dedupKey)"
         let cacheKey = thumbnailCacheKey(for: item)
-        // Fast path 1 (0ms MainActor): RAM cache hit
+
+        // If zoomed to single-column large view and preview is already in RAM, use it immediately
+        if preferPreviewImage, let cachedLarge = ImageThumbnailCache.shared.memoryImage(forKey: previewKey) {
+            loadTask?.cancel()
+            loadTask = nil
+            imageView.image = cachedLarge
+            return
+        }
+
+        // Fast path 1 (0ms MainActor): RAM list thumbnail hit
         if let cached = ImageThumbnailCache.shared.memoryImage(forKey: cacheKey) {
             loadTask?.cancel()
             loadTask = nil
@@ -201,8 +312,6 @@ public final class PhotoGridCell: UICollectionViewCell {
             return
         }
 
-        // If reconfiguring the exact same cell for selection/import state while its image is already shown
-        // or actively loading (and not cancelled), avoid flashing blank or spawning a duplicate load task!
         let hasActiveLoad = (loadTask != nil && !(loadTask?.isCancelled ?? true))
         if isSameItem && (imageView.image != nil || hasActiveLoad) {
             return
@@ -216,7 +325,6 @@ public final class PhotoGridCell: UICollectionViewCell {
         let targetID = item.id
         let dedupKey = item.dedupKey
         loadTask = Task(priority: .userInitiated) { [weak self] in
-            // Fast path 2 (~1ms local flash, ZERO camera Wi-Fi/USB I/O): Disk LRU cache of small list thumbs
             if let diskImage = await ImageThumbnailCache.shared.loadDiskListThumbnail(
                 forDedupKey: dedupKey,
                 memoryKey: cacheKey
@@ -227,7 +335,13 @@ public final class PhotoGridCell: UICollectionViewCell {
                 return
             }
 
-            // Slow path: fetch Tier 1 list thumbnail from camera (coalesced & prioritized at `.visibleThumbnail`)
+            if deferRemoteFetch {
+                if let self, self.representedItemID == targetID {
+                    self.loadTask = nil
+                }
+                return
+            }
+
             do {
                 let image = try await source.loadThumbnailImage(for: item, highPriority: true)
                 guard !Task.isCancelled else { return }
@@ -251,6 +365,27 @@ public final class PhotoGridCell: UICollectionViewCell {
                 }
             }
         }
+    }
+
+    private func applySelectionMetrics(compact: Bool) {
+        currentCompactSelection = compact
+        let size: CGFloat = compact ? 15 : 22
+        let pointSize: CGFloat = compact ? 13 : 19
+
+        selectionWidthConstraint.constant = size
+        selectionHeightConstraint.constant = size
+        unselectedWidthConstraint.constant = size
+        unselectedHeightConstraint.constant = size
+
+        selectionBadgeView.layer.cornerRadius = size / 2
+        selectionBadgeView.image = UIImage(
+            systemName: "checkmark.circle.fill",
+            withConfiguration: UIImage.SymbolConfiguration(pointSize: pointSize, weight: .semibold)
+        )
+        unselectedRingView.image = UIImage(
+            systemName: "circle",
+            withConfiguration: UIImage.SymbolConfiguration(pointSize: pointSize, weight: .regular)
+        )
     }
 
     private func thumbnailCacheKey(for item: CameraPhotoItem) -> String {

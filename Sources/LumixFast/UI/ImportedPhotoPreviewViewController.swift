@@ -1,12 +1,16 @@
+@preconcurrency import AVFoundation
+@preconcurrency import AVKit
 import Photos
 import UIKit
 
-/// Single zoomable photo page inside `ImportedPhotoPreviewViewController`.
+/// Single zoomable photo/video page inside `ImportedPhotoPreviewViewController`.
 @MainActor
 final class ImportedPhotoPreviewPageViewController: UIViewController, UIScrollViewDelegate {
     let item: ImportedPhotoItem
     let pageIndex: Int
     var onSingleTap: (() -> Void)?
+    var onSwipeUpInfo: (() -> Void)?
+    var onPlayVideoTapped: ((ImportedPhotoItem) -> Void)?
 
     private let scrollView: UIScrollView = {
         let sv = UIScrollView()
@@ -24,6 +28,20 @@ final class ImportedPhotoPreviewPageViewController: UIViewController, UIScrollVi
         iv.contentMode = .scaleAspectFit
         iv.translatesAutoresizingMaskIntoConstraints = false
         return iv
+    }()
+
+    private let playGlass = GlassView(style: .regular, shape: .capsule, interactive: true)
+
+    private let playButton: UIButton = {
+        var cfg = UIButton.Configuration.plain()
+        cfg.image = UIImage(
+            systemName: "play.fill",
+            withConfiguration: UIImage.SymbolConfiguration(pointSize: 26, weight: .semibold)
+        )
+        cfg.baseForegroundColor = .white
+        let b = UIButton(configuration: cfg)
+        b.translatesAutoresizingMaskIntoConstraints = false
+        return b
     }()
 
     private let spinnerGlass = GlassView(style: .regular, shape: .rounded(20), interactive: false)
@@ -69,6 +87,11 @@ final class ImportedPhotoPreviewPageViewController: UIViewController, UIScrollVi
         spinnerGlass.contentView.addSubview(spinner)
         view.addSubview(spinnerGlass)
 
+        playGlass.isHidden = (item.format != .video)
+        playGlass.contentView.addSubview(playButton)
+        view.addSubview(playGlass)
+        playButton.addTarget(self, action: #selector(didTapPlayVideo), for: .touchUpInside)
+
         NSLayoutConstraint.activate([
             scrollView.topAnchor.constraint(equalTo: view.topAnchor),
             scrollView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
@@ -88,7 +111,17 @@ final class ImportedPhotoPreviewPageViewController: UIViewController, UIScrollVi
             spinnerGlass.heightAnchor.constraint(equalToConstant: 56),
 
             spinner.centerXAnchor.constraint(equalTo: spinnerGlass.contentView.centerXAnchor),
-            spinner.centerYAnchor.constraint(equalTo: spinnerGlass.contentView.centerYAnchor)
+            spinner.centerYAnchor.constraint(equalTo: spinnerGlass.contentView.centerYAnchor),
+
+            playGlass.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            playGlass.centerYAnchor.constraint(equalTo: view.centerYAnchor),
+            playGlass.widthAnchor.constraint(equalToConstant: 68),
+            playGlass.heightAnchor.constraint(equalToConstant: 68),
+
+            playButton.topAnchor.constraint(equalTo: playGlass.contentView.topAnchor),
+            playButton.bottomAnchor.constraint(equalTo: playGlass.contentView.bottomAnchor),
+            playButton.leadingAnchor.constraint(equalTo: playGlass.contentView.leadingAnchor),
+            playButton.trailingAnchor.constraint(equalTo: playGlass.contentView.trailingAnchor)
         ])
 
         let doubleTap = UITapGestureRecognizer(target: self, action: #selector(handleDoubleTap(_:)))
@@ -100,18 +133,35 @@ final class ImportedPhotoPreviewPageViewController: UIViewController, UIScrollVi
         singleTap.require(toFail: doubleTap)
         scrollView.addGestureRecognizer(singleTap)
 
+        let swipeUp = UISwipeGestureRecognizer(target: self, action: #selector(handleSwipeUp))
+        swipeUp.direction = .up
+        scrollView.addGestureRecognizer(swipeUp)
+
         loadFullImage()
     }
 
     func viewForZooming(in scrollView: UIScrollView) -> UIView? {
-        imageView
+        item.format == .video ? nil : imageView
     }
 
     @objc private func handleSingleTap() {
         onSingleTap?()
     }
 
+    @objc private func handleSwipeUp() {
+        guard scrollView.zoomScale <= 1.05 else { return }
+        onSwipeUpInfo?()
+    }
+
+    @objc private func didTapPlayVideo() {
+        onPlayVideoTapped?(item)
+    }
+
     @objc private func handleDoubleTap(_ gesture: UITapGestureRecognizer) {
+        guard item.format != .video else {
+            onPlayVideoTapped?(item)
+            return
+        }
         if scrollView.zoomScale > 1.05 {
             scrollView.setZoomScale(1.0, animated: true)
         } else {
@@ -131,7 +181,7 @@ final class ImportedPhotoPreviewPageViewController: UIViewController, UIScrollVi
     }
 
     private func loadFullImage() {
-        let scale = max(view.window?.screen.scale ?? 3.0, 2.0)
+        let scale = max(traitCollection.displayScale, 2.0)
         let screenSize = view.window?.bounds.size ?? CGSize(width: 430, height: 932)
         let maxSide = max(screenSize.width, screenSize.height) * scale
         let targetSize = CGSize(width: maxSide, height: maxSide)
@@ -153,7 +203,7 @@ final class ImportedPhotoPreviewPageViewController: UIViewController, UIScrollVi
             targetSize: targetSize,
             contentMode: .aspectFit,
             options: options
-        ) { [weak self] image, info in
+        ) { @Sendable [weak self] image, info in
             let isDegraded = (info?[PHImageResultIsDegradedKey] as? Bool) ?? false
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -170,15 +220,20 @@ final class ImportedPhotoPreviewPageViewController: UIViewController, UIScrollVi
     }
 }
 
-/// LUMIX Lab-style full-screen Liquid Glass viewer for imported Photos, displaying
-/// top-right `RAW` / `RAW+JPG` format badge, parsed EXIF telemetry, favorite, share, and delete actions.
+/// Minimal Apple Photos-style full-screen viewer for imported photos & videos:
+/// - Clean single-row 54pt bottom Liquid Glass capsule (`分享` · `收藏` · `ⓘ` · `删除`).
+/// - Native `.medium()` EXIF & file inspector sheet triggered by `ⓘ` or swipe up.
+/// - Centered glass Play button + native `AVPlayerViewController` playback and video-aware sharing.
 @MainActor
 public final class ImportedPhotoPreviewViewController: UIViewController {
     private var items: [ImportedPhotoItem]
     private var currentIndex: Int
     private let onLibraryMutated: (() -> Void)?
     private var isChromeVisible = true
+    private var cachedEXIFByID: [String: ImportedPhotoEXIF] = [:]
     nonisolated(unsafe) private var exifTask: Task<Void, Never>?
+
+    private let navSubtitleFallback = NavigationSubtitleFallbackView()
 
     private let pageVC = UIPageViewController(
         transitionStyle: .scroll,
@@ -186,71 +241,30 @@ public final class ImportedPhotoPreviewViewController: UIViewController {
         options: [.interPageSpacing: 16]
     )
 
-    private let topDimmingView = DimmingGradientView(edge: .top, color: .black, maxAlpha: 0.56)
-    private let bottomDimmingView = DimmingGradientView(edge: .bottom, color: .black, maxAlpha: 0.68)
+    private let topDimmingView = DimmingGradientView(edge: .top, color: .black, maxAlpha: 0.48)
+    private let bottomDimmingView = DimmingGradientView(edge: .bottom, color: .black, maxAlpha: 0.56)
 
-    /// Top-right corner format badge on the preview (`RAW` / `RAW+JPG`).
-    private let topRightBadgePill: UIView = {
-        let v = UIView()
-        v.layer.cornerRadius = 8
-        v.layer.cornerCurve = .continuous
-        v.layer.borderWidth = 0.75
-        v.layer.borderColor = UIColor.white.withAlphaComponent(0.32).cgColor
-        v.clipsToBounds = true
-        v.isHidden = true
-        v.isUserInteractionEnabled = false
-        v.translatesAutoresizingMaskIntoConstraints = false
-        return v
-    }()
+    private let bottomCapsule = GlassView(style: .regular, shape: .capsule, interactive: false)
 
-    private let topRightBadgeLabel: UILabel = {
-        let l = UILabel()
-        l.font = .monospacedSystemFont(ofSize: 11.5, weight: .bold)
-        l.textColor = .white
-        l.textAlignment = .center
-        l.translatesAutoresizingMaskIntoConstraints = false
-        return l
-    }()
+    private let shareButton = ImportedPhotoPreviewViewController.makeToolbarIconButton(systemName: "square.and.arrow.up", tint: .white)
+    private let favoriteButton = ImportedPhotoPreviewViewController.makeToolbarIconButton(systemName: "heart", tint: .white)
+    private let infoButton = ImportedPhotoPreviewViewController.makeToolbarIconButton(systemName: "info.circle", tint: .white)
+    private let deleteButton = ImportedPhotoPreviewViewController.makeToolbarIconButton(systemName: "trash", tint: .systemRed)
 
-    private let bottomGlass = GlassView(style: .regular, shape: .rounded(26), interactive: false)
+    private static var cachedSubtitleLocaleId: String = ""
+    private static let subtitleDateFormatter = DateFormatter()
 
-    private let filenameLabel: UILabel = {
-        let l = UILabel()
-        l.font = .monospacedSystemFont(ofSize: 13, weight: .semibold)
-        l.textColor = .white
-        l.numberOfLines = 1
-        l.lineBreakMode = .byTruncatingMiddle
-        return l
-    }()
+    private static func formatSubtitleDate(_ date: Date) -> String {
+        let locale = L10n.locale
+        if cachedSubtitleLocaleId != locale.identifier {
+            cachedSubtitleLocaleId = locale.identifier
+            subtitleDateFormatter.locale = locale
+            subtitleDateFormatter.dateFormat = DateFormatter.dateFormat(fromTemplate: "MMMdHm", options: 0, locale: locale) ?? "MMM d HH:mm"
+        }
+        return subtitleDateFormatter.string(from: date)
+    }
 
-    private let exifLabel: UILabel = {
-        let l = UILabel()
-        l.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
-        l.textColor = UIColor.white.withAlphaComponent(0.86)
-        l.numberOfLines = 2
-        return l
-    }()
-
-    private let dateLabel: UILabel = {
-        let l = UILabel()
-        l.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .regular)
-        l.textColor = UIColor.white.withAlphaComponent(0.66)
-        return l
-    }()
-
-    private let favoriteButton: UIButton = {
-        LiquidGlass.makeButton(title: L10n.tr("common.favorite"), systemImage: "heart", role: .standard, tint: .white, compact: true)
-    }()
-
-    private let shareButton: UIButton = {
-        LiquidGlass.makeButton(title: L10n.tr("common.share"), systemImage: "square.and.arrow.up", role: .prominent, tint: .systemBlue, compact: true)
-    }()
-
-    private let deleteButton: UIButton = {
-        LiquidGlass.makeButton(title: L10n.tr("common.delete"), systemImage: "trash", role: .standard, tint: .systemRed, compact: true)
-    }()
-
-    private static let dateFormatter: DateFormatter = {
+    private static let fullDateFormatter: DateFormatter = {
         let f = DateFormatter()
         f.dateFormat = "yyyy-MM-dd HH:mm:ss"
         return f
@@ -301,21 +315,14 @@ public final class ImportedPhotoPreviewViewController: UIViewController {
 
         view.addSubview(topDimmingView)
         view.addSubview(bottomDimmingView)
-        view.addSubview(topRightBadgePill)
-        topRightBadgePill.addSubview(topRightBadgeLabel)
-        view.addSubview(bottomGlass)
+        view.addSubview(bottomCapsule)
 
-        let actionRow = UIStackView(arrangedSubviews: [favoriteButton, shareButton, deleteButton])
+        let actionRow = UIStackView(arrangedSubviews: [shareButton, favoriteButton, infoButton, deleteButton])
         actionRow.axis = .horizontal
-        actionRow.spacing = 10
         actionRow.distribution = .fillEqually
-
-        let infoStack = UIStackView(arrangedSubviews: [filenameLabel, exifLabel, dateLabel, actionRow])
-        infoStack.axis = .vertical
-        infoStack.spacing = 6
-        infoStack.setCustomSpacing(12, after: dateLabel)
-        infoStack.translatesAutoresizingMaskIntoConstraints = false
-        bottomGlass.contentView.addSubview(infoStack)
+        actionRow.alignment = .center
+        actionRow.translatesAutoresizingMaskIntoConstraints = false
+        bottomCapsule.contentView.addSubview(actionRow)
 
         NSLayoutConstraint.activate([
             pageVC.view.topAnchor.constraint(equalTo: view.topAnchor),
@@ -326,44 +333,54 @@ public final class ImportedPhotoPreviewViewController: UIViewController {
             topDimmingView.topAnchor.constraint(equalTo: view.topAnchor),
             topDimmingView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             topDimmingView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            topDimmingView.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 48),
+            topDimmingView.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 44),
 
             bottomDimmingView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             bottomDimmingView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             bottomDimmingView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
-            bottomDimmingView.heightAnchor.constraint(equalToConstant: 210),
+            bottomDimmingView.heightAnchor.constraint(equalToConstant: 120),
 
-            topRightBadgePill.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 8),
-            topRightBadgePill.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -16),
-            topRightBadgePill.heightAnchor.constraint(equalToConstant: 24),
+            bottomCapsule.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            bottomCapsule.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -12),
+            bottomCapsule.widthAnchor.constraint(equalToConstant: 264),
+            bottomCapsule.heightAnchor.constraint(equalToConstant: 54),
 
-            topRightBadgeLabel.topAnchor.constraint(equalTo: topRightBadgePill.topAnchor),
-            topRightBadgeLabel.bottomAnchor.constraint(equalTo: topRightBadgePill.bottomAnchor),
-            topRightBadgeLabel.leadingAnchor.constraint(equalTo: topRightBadgePill.leadingAnchor, constant: 9),
-            topRightBadgeLabel.trailingAnchor.constraint(equalTo: topRightBadgePill.trailingAnchor, constant: -9),
-
-            bottomGlass.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 16),
-            bottomGlass.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -16),
-            bottomGlass.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -14),
-
-            infoStack.topAnchor.constraint(equalTo: bottomGlass.contentView.topAnchor, constant: 14),
-            infoStack.leadingAnchor.constraint(equalTo: bottomGlass.contentView.leadingAnchor, constant: 16),
-            infoStack.trailingAnchor.constraint(equalTo: bottomGlass.contentView.trailingAnchor, constant: -16),
-            infoStack.bottomAnchor.constraint(equalTo: bottomGlass.contentView.bottomAnchor, constant: -14),
-            actionRow.heightAnchor.constraint(equalToConstant: 38)
+            actionRow.topAnchor.constraint(equalTo: bottomCapsule.contentView.topAnchor),
+            actionRow.bottomAnchor.constraint(equalTo: bottomCapsule.contentView.bottomAnchor),
+            actionRow.leadingAnchor.constraint(equalTo: bottomCapsule.contentView.leadingAnchor, constant: 8),
+            actionRow.trailingAnchor.constraint(equalTo: bottomCapsule.contentView.trailingAnchor, constant: -8)
         ])
 
-        favoriteButton.addTarget(self, action: #selector(didTapFavorite), for: .touchUpInside)
         shareButton.addTarget(self, action: #selector(didTapShare), for: .touchUpInside)
+        favoriteButton.addTarget(self, action: #selector(didTapFavorite), for: .touchUpInside)
+        infoButton.addTarget(self, action: #selector(didTapInfo), for: .touchUpInside)
         deleteButton.addTarget(self, action: #selector(didTapDelete), for: .touchUpInside)
 
         refreshChrome()
+    }
+
+    private static func makeToolbarIconButton(systemName: String, tint: UIColor) -> UIButton {
+        var cfg = UIButton.Configuration.plain()
+        cfg.image = UIImage(
+            systemName: systemName,
+            withConfiguration: UIImage.SymbolConfiguration(pointSize: 19, weight: .medium)
+        )
+        cfg.baseForegroundColor = tint
+        let b = UIButton(configuration: cfg)
+        b.translatesAutoresizingMaskIntoConstraints = false
+        return b
     }
 
     private func makePage(at index: Int) -> ImportedPhotoPreviewPageViewController {
         let page = ImportedPhotoPreviewPageViewController(item: items[index], pageIndex: index)
         page.onSingleTap = { [weak self] in
             self?.toggleChrome()
+        }
+        page.onSwipeUpInfo = { [weak self] in
+            self?.didTapInfo()
+        }
+        page.onPlayVideoTapped = { [weak self] videoItem in
+            self?.playVideo(videoItem)
         }
         return page
     }
@@ -375,79 +392,149 @@ public final class ImportedPhotoPreviewViewController: UIViewController {
         UIView.animate(withDuration: 0.24, delay: 0, options: [.allowUserInteraction]) {
             self.topDimmingView.alpha = show ? 1 : 0
             self.bottomDimmingView.alpha = show ? 1 : 0
-            self.topRightBadgePill.alpha = show ? 1 : 0
-            self.bottomGlass.alpha = show ? 1 : 0
-            self.bottomGlass.transform = show ? .identity : CGAffineTransform(translationX: 0, y: 18)
+            self.bottomCapsule.alpha = show ? 1 : 0
+            self.bottomCapsule.transform = show ? .identity : CGAffineTransform(translationX: 0, y: 16)
         }
     }
 
     private func refreshChrome() {
         guard currentIndex >= 0, currentIndex < items.count else { return }
         let item = items[currentIndex]
-        title = "\(currentIndex + 1) / \(items.count)"
 
-        // Top-right RAW / RAW+JPG badge
-        if let badgeText = item.format.badgeText {
-            topRightBadgeLabel.text = badgeText
-            topRightBadgePill.isHidden = false
-            switch item.format {
-            case .raw:
-                topRightBadgePill.backgroundColor = UIColor.systemOrange.withAlphaComponent(0.92)
-            case .rawPlusJpg:
-                topRightBadgePill.backgroundColor = UIColor.systemIndigo.withAlphaComponent(0.92)
-            case .jpg, .video:
-                topRightBadgePill.isHidden = true
-            }
-        } else {
-            topRightBadgePill.isHidden = true
+        var subParts: [String] = []
+        if let badge = item.format.badgeText {
+            subParts.append(badge)
+        } else if item.format == .video {
+            subParts.append(L10n.tr("preview.video_subtitle", MediaDurationFormatter.format(seconds: item.duration)))
         }
-
-        let sizeStr = item.totalBytes > 0
-            ? ByteCountFormatter.string(fromByteCount: item.totalBytes, countStyle: .file)
-            : ""
-        let dims = (item.pixelWidth > 0 && item.pixelHeight > 0)
-            ? "\(item.pixelWidth)×\(item.pixelHeight)"
-            : ""
-        let summaryParts = [item.primaryFilename, dims, sizeStr].filter { !$0.isEmpty }
-        filenameLabel.text = summaryParts.joined(separator: "  ·  ")
-
         if item.creationDate != .distantPast {
-            dateLabel.text = Self.dateFormatter.string(from: item.creationDate)
-        } else {
-            dateLabel.text = item.format.displayLabel
+            subParts.append(Self.formatSubtitleDate(item.creationDate))
         }
-
-        LiquidGlass.configure(
-            favoriteButton,
-            title: item.isFavorite ? L10n.tr("common.favorited") : L10n.tr("common.favorite"),
-            systemImage: item.isFavorite ? "heart.fill" : "heart",
-            role: item.isFavorite ? .prominent : .standard,
-            tint: item.isFavorite ? .systemPink : .white,
-            compact: true
+        navigationItem.setAdaptiveTitle(
+            "\(currentIndex + 1) / \(items.count)",
+            subtitle: subParts.isEmpty ? nil : subParts.joined(separator: " · "),
+            fallbackView: navSubtitleFallback,
+            lightOnDark: true
         )
 
-        // Load EXIF asynchronously
-        exifLabel.text = item.format == .rawPlusJpg ? L10n.tr("preview.raw_jpg_pair") : item.format.displayLabel
-        exifTask?.cancel()
-        let assetBox = SendablePHAsset(item.asset)
-        let expectedID = item.id
-        exifTask = Task { [weak self] in
-            let exif = await ImportedPhotosRepository.loadEXIF(for: assetBox)
-            guard !Task.isCancelled, let self,
-                  self.currentIndex < self.items.count,
-                  self.items[self.currentIndex].id == expectedID else { return }
-            if let line = exif?.compactLine {
-                if let lens = exif?.lensModel, !lens.isEmpty {
-                    self.exifLabel.text = "\(line)\n\(lens)"
-                } else {
-                    self.exifLabel.text = line
+        var favCfg = favoriteButton.configuration ?? .plain()
+        favCfg.image = UIImage(
+            systemName: item.isFavorite ? "heart.fill" : "heart",
+            withConfiguration: UIImage.SymbolConfiguration(pointSize: 19, weight: .medium)
+        )
+        favCfg.baseForegroundColor = item.isFavorite ? .systemPink : .white
+        favoriteButton.configuration = favCfg
+
+        // Pre-warm EXIF silently in background so tapping ⓘ opens instantaneously
+        if item.format != .video, cachedEXIFByID[item.id] == nil {
+            exifTask?.cancel()
+            let assetBox = SendablePHAsset(item.asset)
+            let expectedID = item.id
+            exifTask = Task { [weak self] in
+                if let exif = await ImportedPhotosRepository.loadEXIF(for: assetBox), !Task.isCancelled {
+                    self?.cachedEXIFByID[expectedID] = exif
                 }
             }
         }
     }
 
+    // MARK: - Actions
+
     @objc private func didTapClose() {
         dismiss(animated: true)
+    }
+
+    @objc private func didTapInfo() {
+        guard currentIndex >= 0, currentIndex < items.count else { return }
+        let item = items[currentIndex]
+
+        if item.format != .video, cachedEXIFByID[item.id] == nil {
+            let assetBox = SendablePHAsset(item.asset)
+            Task { [weak self] in
+                let exif = await ImportedPhotosRepository.loadEXIF(for: assetBox)
+                guard let self else { return }
+                if let exif {
+                    self.cachedEXIFByID[item.id] = exif
+                }
+                self.presentInspectorSheet(for: item, exif: exif)
+            }
+        } else {
+            presentInspectorSheet(for: item, exif: cachedEXIFByID[item.id])
+        }
+    }
+
+    private func presentInspectorSheet(for item: ImportedPhotoItem, exif: ImportedPhotoEXIF?) {
+        var sections: [InfoSheetSection] = []
+
+        // 1. Camera & Exposure section (if EXIF available)
+        if let exif {
+            var exifRows: [InfoSheetSection.Row] = []
+            let chips = [exif.focalLengthText, exif.apertureText, exif.shutterText, exif.isoText].compactMap { $0 }
+            if !chips.isEmpty {
+                exifRows.append(.chips(chips))
+            }
+            if let camera = exif.cameraModel {
+                exifRows.append(.keyValue(label: L10n.tr("preview.info.camera"), value: camera))
+            }
+            if let lens = exif.lensModel {
+                exifRows.append(.keyValue(label: L10n.tr("preview.info.lens"), value: lens))
+            }
+            if !exifRows.isEmpty {
+                sections.append(InfoSheetSection(title: L10n.tr("preview.info.exif_section"), rows: exifRows))
+            }
+        }
+
+        // 2. File & Media details section
+        var fileRows: [InfoSheetSection.Row] = [
+            .keyValue(label: L10n.tr("preview.info.filename"), value: item.primaryFilename, monospaced: true),
+            .keyValue(label: L10n.tr("preview.info.format"), value: item.format.displayLabel)
+        ]
+        if let rawName = item.rawFilename, let jpgName = item.jpgFilename {
+            fileRows.append(.keyValue(label: L10n.tr("preview.info.raw_file"), value: rawName, monospaced: true))
+            fileRows.append(.keyValue(label: L10n.tr("preview.info.jpg_file"), value: jpgName, monospaced: true))
+        }
+        if item.pixelWidth > 0 && item.pixelHeight > 0 {
+            fileRows.append(.keyValue(label: L10n.tr("preview.info.resolution"), value: "\(item.pixelWidth) × \(item.pixelHeight)", monospaced: true))
+        }
+        if item.format == .video {
+            fileRows.append(.keyValue(label: L10n.tr("preview.info.duration"), value: MediaDurationFormatter.format(seconds: item.duration), monospaced: true))
+        }
+        if item.totalBytes > 0 {
+            fileRows.append(.keyValue(
+                label: L10n.tr("preview.info.file_size"),
+                value: ByteCountFormatter.string(fromByteCount: item.totalBytes, countStyle: .file),
+                monospaced: true
+            ))
+        }
+        if item.creationDate != .distantPast {
+            fileRows.append(.keyValue(label: L10n.tr("preview.info.capture_time"), value: Self.fullDateFormatter.string(from: item.creationDate), monospaced: true))
+        }
+        sections.append(InfoSheetSection(title: L10n.tr("preview.info.media_title"), rows: fileRows))
+
+        InfoSheetViewController.present(
+            from: self,
+            title: L10n.tr("preview.info.title"),
+            sections: sections,
+            darkStyle: true
+        )
+    }
+
+    private func playVideo(_ item: ImportedPhotoItem) {
+        let assetBox = SendablePHAsset(item.asset)
+        Task { [weak self] in
+            let boxed = await ImportedPhotosRepository.loadPlayerItem(for: assetBox)
+            guard let self else { return }
+            guard let boxed else {
+                self.showGlassToast(L10n.tr("preview.toast.video_player_failed"))
+                return
+            }
+            let player = AVPlayer(playerItem: boxed.item)
+            let playerVC = AVPlayerViewController()
+            playerVC.player = player
+            self.present(playerVC, animated: true) {
+                player.play()
+            }
+        }
     }
 
     @objc private func didTapFavorite() {
@@ -455,16 +542,16 @@ public final class ImportedPhotoPreviewViewController: UIViewController {
         let item = items[currentIndex]
         let nextFavorite = !item.isFavorite
         let assetBox = SendablePHAsset(item.asset)
+        favoriteButton.isEnabled = false
 
         Task { [weak self] in
+            defer { self?.favoriteButton.isEnabled = true }
             do {
-                try await PHPhotoLibrary.shared().performChanges {
-                    let req = PHAssetChangeRequest(for: assetBox.asset)
-                    req.isFavorite = nextFavorite
-                }
+                try await ImportedPhotosRepository.setFavorite(nextFavorite, for: assetBox)
                 guard let self else { return }
-                if let refreshed = PHAsset.fetchAssets(withLocalIdentifiers: [item.id], options: nil).firstObject {
-                    self.items[self.currentIndex] = ImportedPhotosRepository.classify(asset: refreshed)
+                if let idx = self.items.firstIndex(where: { $0.id == item.id }),
+                   let refreshed = PHAsset.fetchAssets(withLocalIdentifiers: [item.id], options: nil).firstObject {
+                    self.items[idx] = ImportedPhotosRepository.classify(asset: refreshed)
                 }
                 self.refreshChrome()
                 self.onLibraryMutated?()
@@ -477,22 +564,27 @@ public final class ImportedPhotoPreviewViewController: UIViewController {
     @objc private func didTapShare() {
         guard currentIndex < items.count else { return }
         let item = items[currentIndex]
+        let assetBox = SendablePHAsset(item.asset)
         shareButton.isEnabled = false
 
-        let options = PHImageRequestOptions()
-        options.version = .current
-        options.isNetworkAccessAllowed = true
-        options.deliveryMode = .highQualityFormat
-
-        PHImageManager.default().requestImageDataAndOrientation(for: item.asset, options: options) { [weak self] data, _, _, _ in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.shareButton.isEnabled = true
-                guard let data, let image = UIImage(data: data) else { return }
-                let sheet = UIActivityViewController(activityItems: [image], applicationActivities: nil)
-                sheet.popoverPresentationController?.sourceView = self.shareButton
-                self.present(sheet, animated: true)
+        Task { [weak self] in
+            defer { self?.shareButton.isEnabled = true }
+            let activityItem: Any?
+            if item.format == .video {
+                activityItem = await ImportedPhotosRepository.loadShareVideoURL(for: assetBox)
+            } else {
+                activityItem = await ImportedPhotosRepository.loadShareImage(for: assetBox)
             }
+            guard let self else { return }
+            guard let activityItem else {
+                if item.format == .video {
+                    self.showGlassToast(L10n.tr("preview.toast.video_read_failed"))
+                }
+                return
+            }
+            let sheet = UIActivityViewController(activityItems: [activityItem], applicationActivities: nil)
+            sheet.popoverPresentationController?.sourceView = self.shareButton
+            self.present(sheet, animated: true)
         }
     }
 
@@ -500,26 +592,33 @@ public final class ImportedPhotoPreviewViewController: UIViewController {
         guard currentIndex < items.count else { return }
         let item = items[currentIndex]
         let assetBox = SendablePHAsset(item.asset)
+        deleteButton.isEnabled = false
 
         Task { [weak self] in
+            defer { self?.deleteButton.isEnabled = true }
             do {
-                try await PHPhotoLibrary.shared().performChanges {
-                    PHAssetChangeRequest.deleteAssets([assetBox.asset] as NSFastEnumeration)
-                }
+                try await ImportedPhotosRepository.deleteAssets([assetBox])
                 await ImportHistoryStore.shared.removeAssetIdentifiers([item.id])
                 guard let self else { return }
-                self.items.remove(at: self.currentIndex)
+                if let removedIdx = self.items.firstIndex(where: { $0.id == item.id }) {
+                    self.items.remove(at: removedIdx)
+                    if removedIdx < self.currentIndex {
+                        self.currentIndex -= 1
+                    }
+                }
                 self.onLibraryMutated?()
                 if self.items.isEmpty {
                     self.dismiss(animated: true)
                     return
                 }
-                self.currentIndex = min(self.currentIndex, self.items.count - 1)
+                self.currentIndex = max(0, min(self.currentIndex, self.items.count - 1))
                 let nextPage = self.makePage(at: self.currentIndex)
                 self.pageVC.setViewControllers([nextPage], direction: .forward, animated: true)
                 self.refreshChrome()
             } catch {
-                // User cancelled Photos delete prompt or deletion failed
+                if (error as? PHPhotosError)?.code != .userCancelled {
+                    DebugLogger.shared.warn("Library", "删除照片失败: \(error.localizedDescription)")
+                }
             }
         }
     }
