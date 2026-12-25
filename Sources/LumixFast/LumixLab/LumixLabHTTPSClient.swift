@@ -673,9 +673,14 @@ public final class LumixLabHTTPSClient: @unchecked Sendable {
                 try Task.checkCancellation()
                 try resetHandle(to: chunkStart)
                 let offsetTracker = OffsetTracker(start: chunkStart)
-                let chunkCb: (@Sendable (Int64) -> Void)? = onBytesProgress != nil ? { delta in
-                    watermark.reportAbsoluteOffset(offsetTracker.add(delta))
-                } : nil
+                let chunkCb: (@Sendable (Int64) -> Void)?
+                if onBytesProgress != nil {
+                    chunkCb = { @Sendable delta in
+                        watermark.reportAbsoluteOffset(offsetTracker.add(delta))
+                    }
+                } else {
+                    chunkCb = nil
+                }
 
                 let (request, gen, token, usedUnquoted) = try buildRequest(
                     path: "media/image",

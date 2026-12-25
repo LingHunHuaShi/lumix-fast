@@ -55,7 +55,7 @@ final class ImportedPhotoPreviewPageViewController: UIViewController, UIScrollVi
         return ai
     }()
 
-    nonisolated(unsafe) private let imageManager: PHImageManager
+    private let imageManager: PHImageManager
     nonisolated(unsafe) private var requestID: PHImageRequestID = PHInvalidImageRequestID
     nonisolated(unsafe) private var spinnerDelayTask: Task<Void, Never>?
 
