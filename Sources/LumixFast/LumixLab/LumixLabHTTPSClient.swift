@@ -46,8 +46,8 @@ public enum LumixLabHTTPError: LocalizedError, Sendable {
 }
 
 /// Strict leaf-certificate SHA-256 pinning delegate for Panasonic LUMIX Lab HTTPS (`:443`) sessions.
-private final class LumixLabPinningDelegate: NSObject, URLSessionDelegate, URLSessionTaskDelegate, @unchecked Sendable {
-    private let lock = NSLock()
+private class LumixLabPinningDelegate: NSObject, URLSessionDelegate, URLSessionTaskDelegate, @unchecked Sendable {
+    fileprivate let lock = NSLock()
     private let expectedFingerprintProvider: @Sendable () -> Data?
     private var rejectedTaskIDs: Set<Int> = []
     private var sessionPinRejected = false
@@ -85,7 +85,7 @@ private final class LumixLabPinningDelegate: NSObject, URLSessionDelegate, URLSe
         handleChallenge(challenge, taskID: task.taskIdentifier, completionHandler: completionHandler)
     }
 
-    private func handleChallenge(
+    fileprivate func handleChallenge(
         _ challenge: URLAuthenticationChallenge,
         taskID: Int?,
         completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
@@ -122,7 +122,7 @@ private final class LumixLabPinningDelegate: NSObject, URLSessionDelegate, URLSe
         completionHandler(.useCredential, URLCredential(trust: trust))
     }
 
-    private func markRejected(taskID: Int?) {
+    fileprivate func markRejected(taskID: Int?) {
         lock.withLock {
             sessionPinRejected = true
             if let taskID {
@@ -132,13 +132,199 @@ private final class LumixLabPinningDelegate: NSObject, URLSessionDelegate, URLSe
     }
 }
 
+private struct StreamAttemptResult: Sendable {
+    let statusCode: Int
+    let bytesWritten: Int64
+    let errorBody: Data
+}
+
+private final class TransferTaskBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var task: URLSessionDataTask?
+    private var cancelled = false
+
+    func setAndResume(_ t: URLSessionDataTask) -> Bool {
+        lock.withLock {
+            task = t
+            if cancelled {
+                return false
+            }
+            t.resume()
+            return true
+        }
+    }
+
+    func cancel() {
+        let t = lock.withLock { () -> URLSessionDataTask? in
+            cancelled = true
+            return task
+        }
+        t?.cancel()
+    }
+}
+
+private final class TransferStreamSink: @unchecked Sendable {
+    private let lock = NSLock()
+    private let handle: FileHandle
+    private let reject200Status: Bool
+    private let onBytesChunk: (@Sendable (Int64) -> Void)?
+    private var statusCode: Int?
+    private var isSuccessStatus = false
+    private var rejectedFullBody = false
+    private var bytesWritten: Int64 = 0
+    private var errorBody = Data()
+    private var writeError: Error?
+    private var finished = false
+    private var continuation: CheckedContinuation<StreamAttemptResult, Error>?
+
+    init(
+        handle: FileHandle,
+        reject200Status: Bool,
+        onBytesChunk: (@Sendable (Int64) -> Void)?,
+        continuation: CheckedContinuation<StreamAttemptResult, Error>
+    ) {
+        self.handle = handle
+        self.reject200Status = reject200Status
+        self.onBytesChunk = onBytesChunk
+        self.continuation = continuation
+    }
+
+    func receive(response: URLResponse) -> URLSession.ResponseDisposition {
+        guard let http = response as? HTTPURLResponse else {
+            return .allow
+        }
+        if reject200Status && http.statusCode == 200 {
+            lock.withLock {
+                statusCode = http.statusCode
+                isSuccessStatus = false
+                rejectedFullBody = true
+            }
+            return .cancel
+        }
+        lock.withLock {
+            statusCode = http.statusCode
+            isSuccessStatus = (200...299).contains(http.statusCode)
+        }
+        return .allow
+    }
+
+    func receive(data: Data) -> Error? {
+        let (shouldWrite, chunkCallback): (Bool, (@Sendable (Int64) -> Void)?) = lock.withLock {
+            if finished { return (false, nil) }
+            if isSuccessStatus {
+                return (true, onBytesChunk)
+            }
+            if errorBody.count < 512 {
+                let remaining = 512 - errorBody.count
+                errorBody.append(data.prefix(remaining))
+            }
+            return (false, nil)
+        }
+        guard shouldWrite else { return nil }
+        do {
+            try handle.write(contentsOf: data)
+        } catch {
+            lock.withLock {
+                if writeError == nil { writeError = error }
+            }
+            return error
+        }
+        let delta = Int64(data.count)
+        if delta > 0 {
+            lock.withLock { bytesWritten += delta }
+            chunkCallback?(delta)
+        }
+        return nil
+    }
+
+    func finish(error: Error?, pinRejected: Bool) {
+        let taken: (CheckedContinuation<StreamAttemptResult, Error>?, Int?, Int64, Data, Error?, Bool) = lock.withLock {
+            guard !finished else { return (nil, nil, 0, Data(), nil, false) }
+            finished = true
+            let cont = continuation
+            continuation = nil
+            return (cont, statusCode, bytesWritten, errorBody, writeError, rejectedFullBody)
+        }
+        guard let cont = taken.0 else { return }
+
+        if taken.5, let code = taken.1 {
+            cont.resume(returning: StreamAttemptResult(statusCode: code, bytesWritten: 0, errorBody: Data()))
+            return
+        }
+        if let ioErr = taken.4 {
+            cont.resume(throwing: ioErr)
+            return
+        }
+        if let error {
+            if error is CancellationError || (error as? URLError)?.code == .cancelled {
+                if pinRejected {
+                    cont.resume(throwing: LumixLabHTTPError.certificateMismatch)
+                } else {
+                    cont.resume(throwing: CancellationError())
+                }
+            } else if pinRejected {
+                cont.resume(throwing: LumixLabHTTPError.certificateMismatch)
+            } else {
+                cont.resume(throwing: LumixLabHTTPError.transport(error.localizedDescription))
+            }
+            return
+        }
+        guard let code = taken.1 else {
+            cont.resume(throwing: LumixLabHTTPError.malformedResponse)
+            return
+        }
+        cont.resume(returning: StreamAttemptResult(statusCode: code, bytesWritten: taken.2, errorBody: taken.3))
+    }
+}
+
+/// Pinning-aware streaming delegate that writes incoming HTTP body chunks directly into the target `FileHandle`.
+private final class LumixLabTransferDelegate: LumixLabPinningDelegate, URLSessionDataDelegate, @unchecked Sendable {
+    private let sinkLock = NSLock()
+    private var sinks: [Int: TransferStreamSink] = [:]
+
+    func register(taskID: Int, sink: TransferStreamSink) {
+        sinkLock.withLock { sinks[taskID] = sink }
+    }
+
+    func cancelAndFinish(taskID: Int) {
+        guard let sink = unregister(taskID: taskID) else { return }
+        sink.finish(error: CancellationError(), pinRejected: false)
+    }
+
+    private func unregister(taskID: Int) -> TransferStreamSink? {
+        sinkLock.withLock { sinks.removeValue(forKey: taskID) }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+    ) {
+        let sink = sinkLock.withLock { sinks[dataTask.taskIdentifier] }
+        let disposition = sink?.receive(response: response) ?? .allow
+        completionHandler(disposition)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        let sink = sinkLock.withLock { sinks[dataTask.taskIdentifier] }
+        if let writeErr = sink?.receive(data: data) {
+            DebugLogger.shared.error("HTTPS", "流式写入文件失败: \(writeErr.localizedDescription)")
+            dataTask.cancel()
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        guard let sink = unregister(taskID: task.taskIdentifier) else { return }
+        sink.finish(error: error, pinRejected: wasPinRejected())
+    }
+}
+
 /// Thread-safe HTTPS `:443` client for the Panasonic LUMIX Lab JSON REST API with isolated
 /// control, media thumbnail, and chunked `Range` transfer pools.
 public final class LumixLabHTTPSClient: @unchecked Sendable {
     private static let chunkedDownloadThreshold: Int64 = 16 * 1024 * 1024 // 16 MiB
-    private static let downloadChunkSize: Int64 = 4 * 1024 * 1024         // 4 MiB chunks
-    private static let interChunkPauseNs: UInt64 = 200_000_000            // 200 ms breather for camera HTTPD
-    private static let streamCopyBufferSize = 128 * 1024
+    private static let downloadChunkSize: Int64 = 8 * 1024 * 1024         // 8 MiB chunks
 
     private struct State {
         var baseURL: URL = URL(string: "https://192.168.54.1/")!
@@ -153,7 +339,7 @@ public final class LumixLabHTTPSClient: @unchecked Sendable {
 
     private let controlDelegate: LumixLabPinningDelegate
     private let thumbDelegate: LumixLabPinningDelegate
-    private let transferDelegate: LumixLabPinningDelegate
+    private let transferDelegate: LumixLabTransferDelegate
 
     private let controlSession: URLSession
     private let thumbSession: URLSession
@@ -166,7 +352,7 @@ public final class LumixLabHTTPSClient: @unchecked Sendable {
 
         self.controlDelegate = LumixLabPinningDelegate(expectedFingerprintProvider: provider)
         self.thumbDelegate = LumixLabPinningDelegate(expectedFingerprintProvider: provider)
-        self.transferDelegate = LumixLabPinningDelegate(expectedFingerprintProvider: provider)
+        self.transferDelegate = LumixLabTransferDelegate(expectedFingerprintProvider: provider)
 
         let controlCfg = URLSessionConfiguration.ephemeral
         controlCfg.httpMaximumConnectionsPerHost = 2
@@ -178,7 +364,7 @@ public final class LumixLabHTTPSClient: @unchecked Sendable {
         self.controlSession = URLSession(configuration: controlCfg, delegate: controlDelegate, delegateQueue: nil)
 
         let thumbCfg = URLSessionConfiguration.ephemeral
-        thumbCfg.httpMaximumConnectionsPerHost = 2
+        thumbCfg.httpMaximumConnectionsPerHost = 3
         thumbCfg.timeoutIntervalForRequest = 12
         thumbCfg.timeoutIntervalForResource = 20
         thumbCfg.waitsForConnectivity = false
@@ -434,7 +620,8 @@ public final class LumixLabHTTPSClient: @unchecked Sendable {
         }
     }
 
-    /// Downloads an original photo/RAW/video to `destination` using chunked `Range` streaming for files >= 16 MiB.
+    /// Downloads an original photo/RAW/video directly into `destination` via streaming `FileHandle` writes,
+    /// using `8 MiB` `Range` chunks for files >= 16 MiB with real-time watermarked progress reporting.
     public func downloadImageToFile(
         imageID: String,
         mediaType: LumixLabMediaType,
@@ -456,61 +643,161 @@ public final class LumixLabHTTPSClient: @unchecked Sendable {
             try fm.removeItem(at: destination)
         }
 
-        // Single-shot streaming download for smaller files or unknown size
-        guard let expectedSize, expectedSize >= Self.chunkedDownloadThreshold else {
-            let tempURL = try await performDownloadRequest(
-                path: "media/image",
-                body: body,
-                range: nil,
-                timeout: 120
-            )
-            do {
-                try fm.moveItem(at: tempURL, to: destination)
-            } catch {
-                try? fm.removeItem(at: tempURL)
-                throw error
+        fm.createFile(atPath: destination.path, contents: nil)
+        var succeeded = false
+        defer {
+            if !succeeded {
+                try? fm.removeItem(at: destination)
             }
-            let size = (try? fm.attributesOfItem(atPath: destination.path)[.size] as? NSNumber)?.int64Value ?? 0
-            if size > 0 {
-                onBytesProgress?(size)
-            }
-            return size
         }
 
-        // Chunked 4 MiB Range download to keep the camera's embedded HTTPD responsive and memory flat.
-        fm.createFile(atPath: destination.path, contents: nil)
         let handle = try FileHandle(forWritingTo: destination)
         defer { try? handle.close() }
 
+        let watermark = ProgressWatermark(onBytesProgress)
+
+        func resetHandle(to offset: Int64) throws {
+            let uOffset = UInt64(max(0, offset))
+            try handle.truncate(atOffset: uOffset)
+            try handle.seek(toOffset: uOffset)
+        }
+
+        func streamChunkWithRetries(
+            range: ClosedRange<Int64>?,
+            chunkStart: Int64,
+            timeout: TimeInterval,
+            reject200Status: Bool
+        ) async throws -> StreamAttemptResult {
+            var networkAttempts = 0
+            while true {
+                try Task.checkCancellation()
+                try resetHandle(to: chunkStart)
+                let offsetTracker = OffsetTracker(start: chunkStart)
+                let chunkCb: (@Sendable (Int64) -> Void)? = onBytesProgress != nil ? { delta in
+                    watermark.reportAbsoluteOffset(offsetTracker.add(delta))
+                } : nil
+
+                let (request, gen, token, usedUnquoted) = try buildRequest(
+                    path: "media/image",
+                    body: body,
+                    requiresAuth: true,
+                    range: range,
+                    contentType: "application/octet-stream",
+                    accept: "binary/octet-stream",
+                    timeout: timeout
+                )
+                transferDelegate.resetRejectionState()
+
+                do {
+                    let result = try await performStreamingRequest(
+                        request: request,
+                        handle: handle,
+                        reject200Status: reject200Status,
+                        onBytesChunk: chunkCb
+                    )
+
+                    if result.statusCode == 401,
+                       !usedUnquoted,
+                       switchToUnquotedAuth(expectedGeneration: gen, expectedToken: token) {
+                        continue
+                    }
+                    if result.statusCode == 401 {
+                        clearTokenIfMatches(expectedGeneration: gen, expectedToken: token)
+                        throw LumixLabHTTPError.httpStatus(401)
+                    }
+                    if result.statusCode == 200 && reject200Status {
+                        return result
+                    }
+                    if (200...299).contains(result.statusCode) {
+                        return result
+                    }
+                    if result.statusCode == 416 {
+                        throw LumixLabHTTPError.httpStatus(416)
+                    }
+                    if (result.statusCode == 500 || result.statusCode == 502 || result.statusCode == 503 || result.statusCode == 504),
+                       networkAttempts < 2 {
+                        networkAttempts += 1
+                        DebugLogger.shared.warn("HTTPS", "media/image 返回 HTTP \(result.statusCode)，250ms 后重试 (\(networkAttempts)/2)")
+                        try await Task.sleep(nanoseconds: 250_000_000)
+                        continue
+                    }
+                    DebugLogger.shared.warn("HTTPS", "media/image 返回 HTTP \(result.statusCode): \(Self.previewText(result.errorBody))")
+                    throw LumixLabHTTPError.httpStatus(result.statusCode)
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch let err as LumixLabHTTPError {
+                    switch err {
+                    case .transport where networkAttempts < 2:
+                        networkAttempts += 1
+                        DebugLogger.shared.warn("HTTPS", "media/image 传输中断（\(err.localizedDescription)），250ms 后重试 (\(networkAttempts)/2)")
+                        try await Task.sleep(nanoseconds: 250_000_000)
+                        continue
+                    default:
+                        throw err
+                    }
+                } catch {
+                    throw error
+                }
+            }
+        }
+
+        // Single-shot streaming download for smaller files or unknown size
+        guard let expectedSize, expectedSize >= Self.chunkedDownloadThreshold else {
+            let result = try await streamChunkWithRetries(
+                range: nil,
+                chunkStart: 0,
+                timeout: 120,
+                reject200Status: false
+            )
+            succeeded = true
+            return result.bytesWritten
+        }
+
+        // Chunked 8 MiB Range streaming directly into the target file (zero double-write)
         var written: Int64 = 0
         while written < expectedSize {
             try Task.checkCancellation()
             let end = min(written + Self.downloadChunkSize - 1, expectedSize - 1)
-            let tempURL: URL
+            let result: StreamAttemptResult
             do {
-                tempURL = try await performDownloadRequest(
-                    path: "media/image",
-                    body: body,
+                result = try await streamChunkWithRetries(
                     range: written...end,
-                    timeout: 45
+                    chunkStart: written,
+                    timeout: 45,
+                    reject200Status: written > 0
                 )
             } catch LumixLabHTTPError.httpStatus(416) where written > 0 {
                 break
             }
-            defer { try? fm.removeItem(at: tempURL) }
 
-            let copied = try Self.appendFile(from: tempURL, to: handle)
-            guard copied > 0 else { break }
-            written += copied
-            onBytesProgress?(copied)
+            if result.statusCode == 200 {
+                if written == 0 {
+                    // Camera returned full body on first Range request; already written at offset 0.
+                    written = result.bytesWritten
+                    break
+                } else {
+                    // Camera ignored Range on a subsequent chunk; restart cleanly as single-shot from offset 0.
+                    DebugLogger.shared.warn("HTTPS", "相机忽略 Range 响应 200 OK，改用单次流式重新下载")
+                    let full = try await streamChunkWithRetries(
+                        range: nil,
+                        chunkStart: 0,
+                        timeout: 120,
+                        reject200Status: false
+                    )
+                    written = full.bytesWritten
+                    break
+                }
+            }
 
-            if copied < Self.downloadChunkSize {
+            guard result.bytesWritten > 0 else { break }
+            written += result.bytesWritten
+
+            if result.bytesWritten < Self.downloadChunkSize {
                 break
             }
-            if written < expectedSize {
-                try await Task.sleep(nanoseconds: Self.interChunkPauseNs)
-            }
         }
+
+        succeeded = true
         return written
     }
 
@@ -614,57 +901,29 @@ public final class LumixLabHTTPSClient: @unchecked Sendable {
         }
     }
 
-    private func performDownloadRequest(
-        path: String,
-        body: Data,
-        range: ClosedRange<Int64>?,
-        timeout: TimeInterval
-    ) async throws -> URL {
-        let (request, gen, token, usedUnquoted) = try buildRequest(
-            path: path,
-            body: body,
-            requiresAuth: true,
-            range: range,
-            contentType: "application/octet-stream",
-            accept: "binary/octet-stream",
-            timeout: timeout
-        )
-        transferDelegate.resetRejectionState()
-
-        do {
-            let (tempURL, response) = try await transferSession.download(for: request)
-            guard let http = response as? HTTPURLResponse else {
-                try? FileManager.default.removeItem(at: tempURL)
-                throw LumixLabHTTPError.malformedResponse
-            }
-
-            if http.statusCode == 401, !usedUnquoted, switchToUnquotedAuth(expectedGeneration: gen, expectedToken: token) {
-                try? FileManager.default.removeItem(at: tempURL)
-                return try await performDownloadRequest(path: path, body: body, range: range, timeout: timeout)
-            }
-
-            if http.statusCode == 401 {
-                clearTokenIfMatches(expectedGeneration: gen, expectedToken: token)
-            }
-
-            guard (200...299).contains(http.statusCode) else {
-                try? FileManager.default.removeItem(at: tempURL)
-                throw LumixLabHTTPError.httpStatus(http.statusCode)
-            }
-            return tempURL
-        } catch let err as LumixLabHTTPError {
-            throw err
-        } catch {
-            if error is CancellationError || (error as? URLError)?.code == .cancelled {
-                if transferDelegate.wasPinRejected() {
-                    throw LumixLabHTTPError.certificateMismatch
+    private func performStreamingRequest(
+        request: URLRequest,
+        handle: FileHandle,
+        reject200Status: Bool,
+        onBytesChunk: (@Sendable (Int64) -> Void)?
+    ) async throws -> StreamAttemptResult {
+        let taskBox = TransferTaskBox()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let sink = TransferStreamSink(
+                    handle: handle,
+                    reject200Status: reject200Status,
+                    onBytesChunk: onBytesChunk,
+                    continuation: continuation
+                )
+                let task = transferSession.dataTask(with: request)
+                transferDelegate.register(taskID: task.taskIdentifier, sink: sink)
+                if !taskBox.setAndResume(task) {
+                    transferDelegate.cancelAndFinish(taskID: task.taskIdentifier)
                 }
-                throw CancellationError()
             }
-            if transferDelegate.wasPinRejected() {
-                throw LumixLabHTTPError.certificateMismatch
-            }
-            throw LumixLabHTTPError.transport(error.localizedDescription)
+        } onCancel: {
+            taskBox.cancel()
         }
     }
 
@@ -700,22 +959,47 @@ public final class LumixLabHTTPSClient: @unchecked Sendable {
         }
     }
 
-    private static func appendFile(from sourceURL: URL, to destinationHandle: FileHandle) throws -> Int64 {
-        let reader = try FileHandle(forReadingFrom: sourceURL)
-        defer { try? reader.close() }
-        var total: Int64 = 0
-        while true {
-            try Task.checkCancellation()
-            let chunk = try reader.read(upToCount: streamCopyBufferSize) ?? Data()
-            if chunk.isEmpty { break }
-            try destinationHandle.write(contentsOf: chunk)
-            total += Int64(chunk.count)
-        }
-        return total
-    }
-
     private static func previewText(_ data: Data) -> String {
         let str = String(data: data, encoding: .utf8) ?? "<\(data.count)B binary>"
         return str.count > 240 ? String(str.prefix(240)) + "…" : str
+    }
+}
+
+private final class ProgressWatermark: @unchecked Sendable {
+    private let lock = NSLock()
+    private var maxReported: Int64 = 0
+    private let onProgress: (@Sendable (Int64) -> Void)?
+
+    init(_ onProgress: (@Sendable (Int64) -> Void)?) {
+        self.onProgress = onProgress
+    }
+
+    func reportAbsoluteOffset(_ offset: Int64) {
+        guard let onProgress else { return }
+        let delta: Int64 = lock.withLock {
+            guard offset > maxReported else { return 0 }
+            let d = offset - maxReported
+            maxReported = offset
+            return d
+        }
+        if delta > 0 {
+            onProgress(delta)
+        }
+    }
+}
+
+private final class OffsetTracker: @unchecked Sendable {
+    private let lock = NSLock()
+    private var current: Int64
+
+    init(start: Int64) {
+        self.current = start
+    }
+
+    func add(_ delta: Int64) -> Int64 {
+        lock.withLock {
+            current += delta
+            return current
+        }
     }
 }

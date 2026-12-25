@@ -717,3 +717,5 @@
 "help.usb.sec_speed" = "高速転送のヒント";
 "help.usb.speed_title" = "USB 3.0 / 10Gbps ケーブルまたは UHS-II リーダー推奨";
 "help.usb.speed_detail" = "「SD カード / ストレージ直読」＋ UHS-II リーダーなら最大 150〜260 MB/s、完全読み取り専用で安全です。";
+"gallery.placeholder.syncing_latest" = "最新の写真を同期中";
+"gallery.placeholder.loading_more" = "読み込み待ち";

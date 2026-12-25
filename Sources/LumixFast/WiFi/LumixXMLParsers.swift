@@ -467,6 +467,7 @@ private final class DIDLLiteDelegate: NSObject, XMLParserDelegate {
 
     private var currentResProtocolInfo = ""
     private var currentResSize: Int64 = 0
+    private var currentResDuration: String?
     private var insideRes = false
     private var currentText = ""
 
@@ -474,6 +475,7 @@ private final class DIDLLiteDelegate: NSObject, XMLParserDelegate {
         let urlString: String
         let protocolInfo: String
         let size: Int64
+        let duration: String?
     }
 
     func parser(
@@ -503,6 +505,7 @@ private final class DIDLLiteDelegate: NSObject, XMLParserDelegate {
                 insideRes = true
                 currentResProtocolInfo = attributeDict["protocolInfo"] ?? ""
                 currentResSize = Int64(attributeDict["size"] ?? "") ?? 0
+                currentResDuration = attributeDict["duration"]
             }
         default:
             break
@@ -544,9 +547,15 @@ private final class DIDLLiteDelegate: NSObject, XMLParserDelegate {
             case "res":
                 if insideRes, !trimmed.isEmpty {
                     itemResources.append(
-                        RawRes(urlString: trimmed, protocolInfo: currentResProtocolInfo, size: currentResSize)
+                        RawRes(
+                            urlString: trimmed,
+                            protocolInfo: currentResProtocolInfo,
+                            size: currentResSize,
+                            duration: currentResDuration
+                        )
                     )
                 }
+                currentResDuration = nil
                 insideRes = false
             case "item":
                 if let built = buildPhotoItem() {
@@ -567,8 +576,12 @@ private final class DIDLLiteDelegate: NSObject, XMLParserDelegate {
         var thumbRes: PhotoResource?
         var previewRes: PhotoResource?
         var videoRes: PhotoResource?
+        var videoDurationRaw: String?
 
         for raw in itemResources {
+            if let dur = raw.duration, !dur.isEmpty, videoDurationRaw == nil {
+                videoDurationRaw = dur
+            }
             guard let url = URL(string: raw.urlString) else { continue }
             let profile = LumixBrowseParser.extractPanasonicProfile(from: raw.protocolInfo)
             let originalName = LumixBrowseParser.extractOriginalFilename(from: raw.protocolInfo)
@@ -624,6 +637,9 @@ private final class DIDLLiteDelegate: NSObject, XMLParserDelegate {
                 rawRes = resource
             } else if ext == "MP4" || ext == "MOV" || protoUpper.contains("VIDEO/") || (profile?.contains("AVC") == true) {
                 videoRes = resource
+                if let dur = raw.duration, !dur.isEmpty {
+                    videoDurationRaw = dur
+                }
             } else if ext == "JPG" || ext == "JPEG" || protoUpper.contains("IMAGE/JPEG") {
                 if protoUpper.contains("JPEG_TN") {
                     if thumbRes == nil { thumbRes = resource }
@@ -667,7 +683,8 @@ private final class DIDLLiteDelegate: NSObject, XMLParserDelegate {
             rawResource: rawRes,
             thumbnailResource: thumbRes,
             previewResource: previewRes,
-            videoResource: videoRes
+            videoResource: videoRes,
+            durationText: (format == .video) ? MediaDurationFormatter.normalizeCameraText(videoDurationRaw) : nil
         )
     }
 

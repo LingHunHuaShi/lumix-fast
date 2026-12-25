@@ -717,3 +717,5 @@
 "help.usb.sec_speed" = "高速传输建议";
 "help.usb.speed_title" = "使用 USB 3.0 / 10Gbps 数据线或 UHS-II 读卡器";
 "help.usb.speed_detail" = "「直读 SD 卡 / 存储卷」配合 UHS-II 读卡器最高可达 150–260 MB/s，且全程只读访问，绝不改动原卡文件。";
+"gallery.placeholder.syncing_latest" = "正在同步最新照片";
+"gallery.placeholder.loading_more" = "待加载照片";

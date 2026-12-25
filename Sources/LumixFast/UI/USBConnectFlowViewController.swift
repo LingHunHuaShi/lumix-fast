@@ -315,27 +315,7 @@ public final class USBConnectFlowViewController: UIViewController {
 extension USBConnectFlowViewController: UIDocumentPickerDelegate {
     public func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
         guard let folderURL = urls.first else { return }
-        pickFolderButton.isEnabled = false
-        autoScanPTPButton.isEnabled = false
-        statusBanner.isHidden = false
-        statusSpinner.startAnimating()
-        statusLabel.text = L10n.tr("usb_flow.status.scanning_media")
-
-        Task { [weak self] in
-            guard let self else { return }
-            defer {
-                self.pickFolderButton.isEnabled = true
-                self.autoScanPTPButton.isEnabled = true
-                self.statusSpinner.stopAnimating()
-                self.statusBanner.isHidden = true
-            }
-            do {
-                _ = try await self.hub.usbStorageSource.attachFolder(url: folderURL)
-                self.onConnected(self.hub.usbStorageSource)
-            } catch {
-                DebugLogger.shared.error("USBStorage", "读取目录失败: \(error.localizedDescription)")
-                self.showGlassToast(L10n.tr("usb_flow.toast.folder_failed", error.localizedDescription))
-            }
-        }
+        hub.usbStorageSource.mountFolder(url: folderURL)
+        onConnected(hub.usbStorageSource)
     }
 }

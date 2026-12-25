@@ -297,11 +297,11 @@ public final class WiFiCameraSource: CameraPhotoSource, @unchecked Sendable {
             )
         )
 
-        // FAST FIRST SCREEN: Fetch only the NEWEST 16 photos FIRST (4 rows x 4 cols on iPhone Pro Max)
-        // so the camera returns XML in ~2.5s, then yield 100% of the camera to finish ALL 16 thumbnails
+        // FAST FIRST SCREEN: Fetch only the NEWEST 8 photos FIRST
+        // so the camera returns XML rapidly, then yield to finish visible thumbnails
         // BEFORE background paging starts! (Lumix SOAP Browse holds a ~175ms/item global SD lock.)
-        let firstBatchSize = 16
-        let bgPageSize = 15
+        let firstBatchSize = 8
+        let bgPageSize = 10
         var actualStart = knownTotal > firstBatchSize ? (knownTotal - firstBatchSize) : 0
         DebugLogger.shared.info("WiFi", "极速首屏加载(新->旧): start=\(actualStart) count=\(firstBatchSize) total=\(knownTotal)")
 
@@ -355,7 +355,7 @@ public final class WiFiCameraSource: CameraPhotoSource, @unchecked Sendable {
 
         var collected = firstPage.items
         var seenIDs = Set(collected.map(\.id))
-        let totalMatches = max(firstPage.totalMatches, knownTotal)
+        let totalMatches = (firstPage.totalMatches > 0) ? firstPage.totalMatches : knownTotal
 
         // If first page had nested containers, expand them right away
         if !firstPage.containers.isEmpty {
@@ -446,17 +446,17 @@ public final class WiFiCameraSource: CameraPhotoSource, @unchecked Sendable {
         var childContainers: [LumixBrowseContainer] = []
         var pagesSinceEmit = 0
 
-        // Give UIKit MainActor a beat to dequeue visible cells and enqueue their DT*.JPG requests,
-        // then WAIT until ALL visible thumbnails finish loading so the camera's global SOAP Browse lock
-        // NEVER freezes first-screen thumbnail rendering!
-        try? await Task.sleep(nanoseconds: 250_000_000)
+        // Give UIKit MainActor a brief beat to dequeue visible cells and enqueue their DT*.JPG requests,
+        // then wait until visible thumbnails finish loading so the camera's global SOAP Browse lock
+        // doesn't stall first-screen thumbnail rendering.
+        try? await Task.sleep(nanoseconds: 120_000_000)
 
         // 1. Any newer tail beyond initialStart + initialReturned (if total grew)
         var tailStart = initialStart + initialReturned
         while tailStart < totalMatches && !Task.isCancelled {
             do {
                 try await backgroundCatalogGate.waitIfPaused()
-                try await demandController.waitUntilCatalogBackgroundReady(quietMillis: 180)
+                try await demandController.waitUntilCatalogBackgroundReady(quietMillis: 120)
                 try await backgroundCatalogGate.waitIfPaused()
             } catch {
                 break
@@ -491,7 +491,7 @@ public final class WiFiCameraSource: CameraPhotoSource, @unchecked Sendable {
         while cursorEnd > 0 && !Task.isCancelled {
             do {
                 try await backgroundCatalogGate.waitIfPaused()
-                try await demandController.waitUntilCatalogBackgroundReady(quietMillis: 180)
+                try await demandController.waitUntilCatalogBackgroundReady(quietMillis: 120)
                 try await backgroundCatalogGate.waitIfPaused()
             } catch {
                 break
@@ -525,6 +525,15 @@ public final class WiFiCameraSource: CameraPhotoSource, @unchecked Sendable {
             pagesSinceEmit += 1
 
             let effectiveTotal = max(totalMatches, collected.count)
+
+            // Emit each small page promptly before progress update so real items replace placeholders cleanly
+            if pagesSinceEmit >= 1 || cursorEnd == 0 {
+                pagesSinceEmit = 0
+                let sorted = sortNewestFirst(collected)
+                updateCachedCatalog(items: sorted, totalCount: effectiveTotal)
+                onItemsUpdated?(sorted)
+            }
+
             onLoadingProgress?(
                 CatalogLoadingProgress(
                     isLoading: true,
@@ -534,17 +543,9 @@ public final class WiFiCameraSource: CameraPhotoSource, @unchecked Sendable {
                 )
             )
 
-            // Emit each small page promptly so scrolling stays smooth without waiting multiple pages
-            if pagesSinceEmit >= 1 || cursorEnd == 0 {
-                pagesSinceEmit = 0
-                let sorted = sortNewestFirst(collected)
-                updateCachedCatalog(items: sorted, totalCount: effectiveTotal)
-                onItemsUpdated?(sorted)
-            }
-
             // Brief beat so newly visible cells (if user is scrolling) register their thumbnail requests
             if cursorEnd > 0 {
-                try? await Task.sleep(nanoseconds: 120_000_000)
+                try? await Task.sleep(nanoseconds: 40_000_000)
             }
         }
 
@@ -552,7 +553,7 @@ public final class WiFiCameraSource: CameraPhotoSource, @unchecked Sendable {
         for container in childContainers where !Task.isCancelled {
             do {
                 try await backgroundCatalogGate.waitIfPaused()
-                try await demandController.waitUntilCatalogBackgroundReady(quietMillis: 180)
+                try await demandController.waitUntilCatalogBackgroundReady(quietMillis: 120)
             } catch {
                 break
             }

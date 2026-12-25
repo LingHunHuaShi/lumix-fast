@@ -175,8 +175,46 @@ public struct ImportedPhotoEXIF: Sendable {
     }
 }
 
+/// Cached `PHAssetResource` inspection result keyed by `(localIdentifier, modificationStamp, mediaType)`.
+private struct CachedAssetClassification: Sendable {
+    let modificationStamp: TimeInterval
+    let mediaTypeRaw: Int
+    let format: ImportedPhotoFormat
+    let primaryFilename: String
+    let rawFilename: String?
+    let jpgFilename: String?
+    let totalBytes: Int64
+}
+
+private final class AssetClassificationCache: @unchecked Sendable {
+    private let lock = NSLock()
+    private var entries: [String: CachedAssetClassification] = [:]
+    private let maxEntries = 4096
+
+    func lookup(id: String, modificationStamp: TimeInterval, mediaTypeRaw: Int) -> CachedAssetClassification? {
+        lock.withLock {
+            guard let hit = entries[id],
+                  hit.modificationStamp == modificationStamp,
+                  hit.mediaTypeRaw == mediaTypeRaw else {
+                return nil
+            }
+            return hit
+        }
+    }
+
+    func store(id: String, value: CachedAssetClassification) {
+        lock.withLock {
+            if entries.count >= maxEntries && entries[id] == nil {
+                entries.removeAll(keepingCapacity: true)
+            }
+            entries[id] = value
+        }
+    }
+}
+
 /// PhotoKit query, RAW/RAW+JPG detector, and EXIF reader for the Imported Library page.
 public enum ImportedPhotosRepository {
+    private static let classificationCache = AssetClassificationCache()
     private static let rawExtensions: Set<String> = [
         "rw2", "raw", "dng", "arw", "cr2", "cr3", "nef", "nrw",
         "orf", "raf", "pef", "srw", "iiq", "3fr", "erf", "mrw", "x3f"
@@ -232,7 +270,14 @@ public enum ImportedPhotosRepository {
                 collect(from: PHAsset.fetchAssets(with: opts), limit: 1200)
             }
 
-            let items = assetsByID.values.map { classify(asset: $0) }
+            var items: [ImportedPhotoItem] = []
+            items.reserveCapacity(assetsByID.count)
+            for (idx, asset) in assetsByID.values.enumerated() {
+                if idx % 64 == 0 && Task.isCancelled {
+                    return []
+                }
+                items.append(classify(asset: asset))
+            }
             return items.sorted { lhs, rhs in
                 if lhs.creationDate != rhs.creationDate {
                     return lhs.creationDate > rhs.creationDate
@@ -245,6 +290,23 @@ public enum ImportedPhotosRepository {
     /// Classifies a single `PHAsset` by inspecting its original photo resources (`.photo` and `.alternatePhoto`).
     /// Edited renders (`.fullSizePhoto`) are excluded so an edited RAW-only image stays `.raw` rather than `.rawPlusJpg`.
     public static func classify(asset: PHAsset) -> ImportedPhotoItem {
+        let modStamp = (asset.modificationDate ?? asset.creationDate ?? .distantPast).timeIntervalSinceReferenceDate
+        let mediaRaw = asset.mediaType.rawValue
+        if let hit = classificationCache.lookup(
+            id: asset.localIdentifier,
+            modificationStamp: modStamp,
+            mediaTypeRaw: mediaRaw
+        ) {
+            return ImportedPhotoItem(
+                asset: asset,
+                format: hit.format,
+                primaryFilename: hit.primaryFilename,
+                rawFilename: hit.rawFilename,
+                jpgFilename: hit.jpgFilename,
+                totalBytes: hit.totalBytes
+            )
+        }
+
         let resources = PHAssetResource.assetResources(for: asset)
 
         var rawResource: PHAssetResource?
@@ -289,6 +351,19 @@ public enum ImportedPhotosRepository {
             videoResource?.originalFilename ??
             resources.first?.originalFilename ??
             "Photo"
+
+        classificationCache.store(
+            id: asset.localIdentifier,
+            value: CachedAssetClassification(
+                modificationStamp: modStamp,
+                mediaTypeRaw: mediaRaw,
+                format: format,
+                primaryFilename: primaryFilename,
+                rawFilename: rawResource?.originalFilename,
+                jpgFilename: jpgResource?.originalFilename,
+                totalBytes: totalBytes
+            )
+        )
 
         return ImportedPhotoItem(
             asset: asset,
@@ -410,6 +485,82 @@ public enum ImportedPhotosRepository {
         try await PHPhotoLibrary.shared().performChanges { @Sendable in
             let req = PHAssetChangeRequest(for: assetBox.asset)
             req.isFavorite = isFavorite
+        }
+    }
+
+    /// Creates a unique temporary directory for staging photo/video share exports.
+    public static func makeShareStagingDirectory() -> URL? {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("LumixFastShareStage", isDirectory: true)
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            return dir
+        } catch {
+            return nil
+        }
+    }
+
+    /// Exports a photo's original/edited resource directly to disk without decoding a full bitmap into RAM,
+    /// preserving original filenames and EXIF metadata for `UIActivityViewController`.
+    public static func loadSharePhotoFileURL(
+        for box: SendablePHAsset,
+        inDirectory batchDirectory: URL? = nil
+    ) async -> URL? {
+        let parentDir = batchDirectory ?? FileManager.default.temporaryDirectory
+            .appendingPathComponent("LumixFastShareStage", isDirectory: true)
+        let itemDir = parentDir.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: itemDir, withIntermediateDirectories: true)
+        } catch {
+            return nil
+        }
+
+        return await withCheckedContinuation { (continuation: CheckedContinuation<URL?, Never>) in
+            let resources = PHAssetResource.assetResources(for: box.asset)
+            let chosen = resources.first(where: { $0.type == .fullSizePhoto })
+                ?? resources.first(where: { $0.type == .photo })
+                ?? resources.first
+            guard let chosen else {
+                try? FileManager.default.removeItem(at: itemDir)
+                continuation.resume(returning: nil)
+                return
+            }
+
+            let rawName = chosen.originalFilename.trimmingCharacters(in: .whitespacesAndNewlines)
+            let safeName = rawName.isEmpty ? "Photo.jpg" : (rawName as NSString).lastPathComponent
+            let fileURL = itemDir.appendingPathComponent(safeName)
+
+            let opts = PHAssetResourceRequestOptions()
+            opts.isNetworkAccessAllowed = true
+
+            final class ResumeGuard: @unchecked Sendable {
+                private let lock = NSLock()
+                private var resumed = false
+                func runOnce(_ block: () -> Void) {
+                    lock.lock()
+                    defer { lock.unlock() }
+                    guard !resumed else { return }
+                    resumed = true
+                    block()
+                }
+            }
+            let guardObj = ResumeGuard()
+
+            PHAssetResourceManager.default().writeData(
+                for: chosen,
+                toFile: fileURL,
+                options: opts
+            ) { @Sendable error in
+                guardObj.runOnce {
+                    if error == nil && FileManager.default.fileExists(atPath: fileURL.path) {
+                        continuation.resume(returning: fileURL)
+                    } else {
+                        try? FileManager.default.removeItem(at: itemDir)
+                        continuation.resume(returning: nil)
+                    }
+                }
+            }
         }
     }
 

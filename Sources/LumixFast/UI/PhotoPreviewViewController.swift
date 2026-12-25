@@ -12,6 +12,7 @@ final class PhotoPreviewPageViewController: UIViewController, UIScrollViewDelega
     var onPrimaryImageLoaded: (() -> Void)?
     var onThumbnailHealed: ((String) -> Void)?
     private(set) var isPrimaryImageLoaded = false
+    var isZoomedIn: Bool { scrollView.zoomScale > 1.05 }
 
     private let scrollView: UIScrollView = {
         let sv = UIScrollView()
@@ -60,6 +61,18 @@ final class PhotoPreviewPageViewController: UIViewController, UIScrollViewDelega
         return ai
     }()
 
+    private let retryButton: UIButton = {
+        let b = LiquidGlass.makeButton(
+            title: L10n.tr("common.retry"),
+            systemImage: "arrow.clockwise",
+            role: .standard,
+            tint: .white,
+            compact: true
+        )
+        b.isHidden = true
+        return b
+    }()
+
     nonisolated(unsafe) private var loadTask: Task<Void, Never>?
     nonisolated(unsafe) private var placeholderTask: Task<Void, Never>?
     nonisolated(unsafe) private var spinnerDelayTask: Task<Void, Never>?
@@ -96,6 +109,9 @@ final class PhotoPreviewPageViewController: UIViewController, UIScrollViewDelega
         spinnerGlass.contentView.addSubview(spinner)
         view.addSubview(spinnerGlass)
 
+        retryButton.addTarget(self, action: #selector(didTapRetry), for: .touchUpInside)
+        view.addSubview(retryButton)
+
         videoHintPill.addSubview(videoHintLabel)
         view.addSubview(videoHintPill)
         if item.format == .video {
@@ -124,6 +140,9 @@ final class PhotoPreviewPageViewController: UIViewController, UIScrollViewDelega
 
             spinner.centerXAnchor.constraint(equalTo: spinnerGlass.contentView.centerXAnchor),
             spinner.centerYAnchor.constraint(equalTo: spinnerGlass.contentView.centerYAnchor),
+
+            retryButton.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            retryButton.centerYAnchor.constraint(equalTo: view.centerYAnchor),
 
             videoHintPill.centerXAnchor.constraint(equalTo: view.centerXAnchor),
             videoHintPill.centerYAnchor.constraint(equalTo: view.centerYAnchor),
@@ -178,6 +197,10 @@ final class PhotoPreviewPageViewController: UIViewController, UIScrollViewDelega
     func deactivatePage() {
         isActivePage = false
         cancelPendingLoad()
+        if isViewLoaded, scrollView.zoomScale != 1.0 {
+            scrollView.setZoomScale(1.0, animated: false)
+        }
+        retryButton.isHidden = true
     }
 
     func cancelPendingLoad() {
@@ -189,6 +212,11 @@ final class PhotoPreviewPageViewController: UIViewController, UIScrollViewDelega
         spinnerDelayTask = nil
         spinner.stopAnimating()
         spinnerGlass.isHidden = true
+    }
+
+    @objc private func didTapRetry() {
+        retryButton.isHidden = true
+        loadPreviewImage(priority: .activePreview)
     }
 
     @objc private func handleSingleTap() {
@@ -226,9 +254,11 @@ final class PhotoPreviewPageViewController: UIViewController, UIScrollViewDelega
     private func loadPreviewImage(priority: CameraWorkPriority) {
         let thumbKey = "tn-\(item.dedupKey)"
         let previewKey = "lrg-\(item.dedupKey)"
+        retryButton.isHidden = true
 
         if let cachedLarge = ImageThumbnailCache.shared.memoryImage(forKey: previewKey) {
             cancelPendingLoad()
+            retryButton.isHidden = true
             imageView.image = cachedLarge
             isPrimaryImageLoaded = true
             onPrimaryImageLoaded?()
@@ -273,6 +303,7 @@ final class PhotoPreviewPageViewController: UIViewController, UIScrollViewDelega
                 let img = try await self.source.loadPreviewImage(for: self.item, priority: priority)
                 guard !Task.isCancelled else { return }
                 ImageThumbnailCache.shared.store(image: img, forKey: previewKey)
+                self.retryButton.isHidden = true
                 self.imageView.image = img
                 self.isPrimaryImageLoaded = true
                 self.loadTask = nil
@@ -302,6 +333,9 @@ final class PhotoPreviewPageViewController: UIViewController, UIScrollViewDelega
             } catch {
                 if !Task.isCancelled {
                     DebugLogger.shared.warn("Preview", "加载预览失败 (\(self.item.primaryFilename)): \(error.localizedDescription)")
+                    if !self.isPrimaryImageLoaded && self.imageView.image == nil && self.isActivePage {
+                        self.retryButton.isHidden = false
+                    }
                 }
             }
             if !Task.isCancelled {
@@ -326,6 +360,7 @@ public final class PhotoPreviewPagerViewController: UIViewController {
     private let source: any CameraPhotoSource
     private var preference: ImportFormatPreference
     private let isSelectedCallback: (String) -> Bool
+    private let isImportedCallback: (CameraPhotoItem) -> Bool
     private let onToggleSelection: (CameraPhotoItem) -> Void
     private let onFormatPreferenceChanged: (ImportFormatPreference) -> Void
     private let onImportSingle: (CameraPhotoItem, ImportFormatPreference) async -> Bool
@@ -333,8 +368,14 @@ public final class PhotoPreviewPagerViewController: UIViewController {
     private let onDismiss: (() -> Void)?
     private var hasNotifiedDismiss = false
     private var isChromeVisible = true
+    private var isImportingSingle = false
     private var lastSwipeDirection: Int = 1
     private var neighborWarmTask: Task<Void, Never>?
+    private lazy var dismissPanGesture: UIPanGestureRecognizer = {
+        let g = UIPanGestureRecognizer(target: self, action: #selector(handleDismissPan(_:)))
+        g.delegate = self
+        return g
+    }()
 
     private let navSubtitleFallback = NavigationSubtitleFallbackView()
 
@@ -396,6 +437,7 @@ public final class PhotoPreviewPagerViewController: UIViewController {
         source: any CameraPhotoSource,
         preference: ImportFormatPreference,
         isSelected: @escaping (String) -> Bool,
+        isImported: @escaping (CameraPhotoItem) -> Bool = { _ in false },
         onToggleSelection: @escaping (CameraPhotoItem) -> Void,
         onFormatPreferenceChanged: @escaping (ImportFormatPreference) -> Void,
         onImportSingle: @escaping (CameraPhotoItem, ImportFormatPreference) async -> Bool,
@@ -407,6 +449,7 @@ public final class PhotoPreviewPagerViewController: UIViewController {
         self.source = source
         self.preference = preference
         self.isSelectedCallback = isSelected
+        self.isImportedCallback = isImported
         self.onToggleSelection = onToggleSelection
         self.onFormatPreferenceChanged = onFormatPreferenceChanged
         self.onImportSingle = onImportSingle
@@ -420,12 +463,27 @@ public final class PhotoPreviewPagerViewController: UIViewController {
         fatalError("init(coder:) has not been implemented")
     }
 
+    public override var prefersStatusBarHidden: Bool {
+        !isChromeVisible
+    }
+
+    public override var preferredStatusBarStyle: UIStatusBarStyle {
+        .lightContent
+    }
+
+    public override func didReceiveMemoryWarning() {
+        super.didReceiveMemoryWarning()
+        ImageThumbnailCache.shared.evictPreviewMemoryCache()
+    }
+
     public override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .black
         overrideUserInterfaceStyle = .dark
         navigationController?.overrideUserInterfaceStyle = .dark
+        navigationController?.view.backgroundColor = .clear
         LiquidGlass.configureNavigationBar(navigationController?.navigationBar)
+        view.addGestureRecognizer(dismissPanGesture)
 
         navigationItem.leftBarButtonItem = UIBarButtonItem(
             barButtonSystemItem: .close,
@@ -523,6 +581,7 @@ public final class PhotoPreviewPagerViewController: UIViewController {
         let show = isChromeVisible
         navigationController?.setNavigationBarHidden(!show, animated: true)
         UIView.animate(withDuration: 0.24, delay: 0, options: [.allowUserInteraction]) {
+            self.setNeedsStatusBarAppearanceUpdate()
             self.topDimmingView.alpha = show ? 1 : 0
             self.bottomDimmingView.alpha = show ? 1 : 0
             self.bottomCapsule.alpha = show ? 1 : 0
@@ -665,6 +724,7 @@ public final class PhotoPreviewPagerViewController: UIViewController {
         neighborWarmTask = nil
 
         let item = items[currentIndex]
+        isImportingSingle = true
         importButton.isEnabled = false
         LiquidGlass.configure(
             importButton,
@@ -679,6 +739,7 @@ public final class PhotoPreviewPagerViewController: UIViewController {
         Task { [weak self] in
             guard let self else { return }
             let ok = await self.onImportSingle(item, chosenPref)
+            self.isImportingSingle = false
             self.importButton.isEnabled = true
             LiquidGlass.configure(
                 self.importButton,
@@ -733,14 +794,80 @@ public final class PhotoPreviewPagerViewController: UIViewController {
             compact: true
         )
 
-        LiquidGlass.configure(
-            importButton,
-            title: L10n.tr("common.import"),
-            systemImage: "arrow.down.circle.fill",
-            role: .prominent,
-            tint: .systemBlue,
-            compact: true
-        )
+        if !isImportingSingle {
+            let alreadyImported = isImportedCallback(item)
+            LiquidGlass.configure(
+                importButton,
+                title: alreadyImported ? L10n.tr("preview.imported") : L10n.tr("common.import"),
+                systemImage: alreadyImported ? "checkmark.circle.fill" : "arrow.down.circle.fill",
+                role: .prominent,
+                tint: alreadyImported ? .systemGreen : .systemBlue,
+                compact: true
+            )
+        }
+    }
+
+    @objc private func handleDismissPan(_ gesture: UIPanGestureRecognizer) {
+        let t = gesture.translation(in: view)
+        let dy = max(0, t.y)
+        let dx = t.x * 0.35
+        let progress = min(1.0, dy / 240.0)
+
+        switch gesture.state {
+        case .changed:
+            let scale = 1.0 - progress * 0.14
+            pageVC.view.transform = CGAffineTransform(translationX: dx, y: dy).scaledBy(x: scale, y: scale)
+            view.backgroundColor = UIColor.black.withAlphaComponent(1.0 - progress * 0.55)
+            if isChromeVisible {
+                let chromeAlpha = 1.0 - progress
+                topDimmingView.alpha = chromeAlpha
+                bottomDimmingView.alpha = chromeAlpha
+                bottomCapsule.alpha = chromeAlpha
+                navigationController?.navigationBar.alpha = chromeAlpha
+            }
+        case .ended, .cancelled, .failed:
+            let vy = gesture.velocity(in: view).y
+            if gesture.state == .ended && (dy > 88 || vy > 750) {
+                notifyDismissOnce()
+                UIView.animate(withDuration: 0.18, delay: 0, options: [.curveEaseOut]) {
+                    self.pageVC.view.transform = CGAffineTransform(translationX: dx, y: self.view.bounds.height * 0.45).scaledBy(x: 0.82, y: 0.82)
+                    self.pageVC.view.alpha = 0
+                    self.view.backgroundColor = .clear
+                    self.topDimmingView.alpha = 0
+                    self.bottomDimmingView.alpha = 0
+                    self.bottomCapsule.alpha = 0
+                    self.navigationController?.navigationBar.alpha = 0
+                } completion: { _ in
+                    self.dismiss(animated: false)
+                }
+            } else {
+                UIView.animate(withDuration: 0.26, delay: 0, usingSpringWithDamping: 0.86, initialSpringVelocity: 0, options: [.allowUserInteraction]) {
+                    self.pageVC.view.transform = .identity
+                    self.pageVC.view.alpha = 1
+                    self.view.backgroundColor = .black
+                    if self.isChromeVisible {
+                        self.topDimmingView.alpha = 1
+                        self.bottomDimmingView.alpha = 1
+                        self.bottomCapsule.alpha = 1
+                        self.navigationController?.navigationBar.alpha = 1
+                    }
+                }
+            }
+        default:
+            break
+        }
+    }
+}
+
+extension PhotoPreviewPagerViewController: UIGestureRecognizerDelegate {
+    public func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        guard gestureRecognizer === dismissPanGesture,
+              !isImportingSingle,
+              (pageVC.viewControllers?.first as? PhotoPreviewPageViewController)?.isZoomedIn != true else {
+            return false
+        }
+        let v = dismissPanGesture.velocity(in: view)
+        return v.y > 0 && abs(v.y) > abs(v.x) * 1.35
     }
 }
 

@@ -116,14 +116,19 @@ public enum MediaDurationFormatter {
               !trimmed.isEmpty else {
             return nil
         }
-        let parts = trimmed.split(separator: ":").compactMap { Int($0) }
-        if parts.count == 3 {
-            let total = parts[0] * 3600 + parts[1] * 60 + parts[2]
-            return total > 0 ? format(seconds: TimeInterval(total)) : nil
+        let rawParts = trimmed.split(separator: ":")
+        if rawParts.count == 3,
+           let h = Int(rawParts[0]),
+           let m = Int(rawParts[1]),
+           let s = Double(rawParts[2]) {
+            let total = Double(h * 3600 + m * 60) + s
+            return total > 0 ? format(seconds: total) : nil
         }
-        if parts.count == 2 {
-            let total = parts[0] * 60 + parts[1]
-            return total > 0 ? format(seconds: TimeInterval(total)) : nil
+        if rawParts.count == 2,
+           let m = Int(rawParts[0]),
+           let s = Double(rawParts[1]) {
+            let total = Double(m * 60) + s
+            return total > 0 ? format(seconds: total) : nil
         }
         if let secs = Double(trimmed), secs > 0 {
             return format(seconds: secs)
@@ -137,6 +142,20 @@ public enum ImportFormatPreference: Int, Sendable, CaseIterable {
     case originalAll = 0
     case jpgOnly = 1
     case rawOnly = 2
+
+    private static let defaultsKey = "com.lumixfast.transfer.importFormatPreference"
+
+    public static func loadSaved() -> ImportFormatPreference {
+        guard UserDefaults.standard.object(forKey: defaultsKey) != nil else {
+            return .originalAll
+        }
+        let raw = UserDefaults.standard.integer(forKey: defaultsKey)
+        return ImportFormatPreference(rawValue: raw) ?? .originalAll
+    }
+
+    public func save() {
+        UserDefaults.standard.set(rawValue, forKey: Self.defaultsKey)
+    }
 
     public var title: String {
         switch self {
@@ -208,6 +227,9 @@ public struct CameraPhotoItem: Sendable, Hashable {
     public let videoResource: PhotoResource?
     /// Optional normalized video duration text (e.g., `"0:15"`).
     public let durationText: String?
+    /// Stable cross-session fingerprint used to track whether this photo has already been imported.
+    /// Uses normalized base filename + original sizes so Wi-Fi and USB share the exact same dedup key!
+    public let dedupKey: String
 
     public init(
         id: String,
@@ -235,6 +257,11 @@ public struct CameraPhotoItem: Sendable, Hashable {
         self.previewResource = previewResource
         self.videoResource = videoResource
         self.durationText = durationText
+        let baseName = (primaryFilename as NSString).deletingPathExtension.uppercased()
+        let jpgSize = jpgResource?.fileSize ?? 0
+        let rawSize = rawResource?.fileSize ?? 0
+        let vidSize = videoResource?.fileSize ?? 0
+        self.dedupKey = "\(baseName)|J:\(jpgSize)|R:\(rawSize)|V:\(vidSize)"
     }
 
     /// Total size in bytes across original files matching the chosen import preference.
@@ -247,16 +274,6 @@ public struct CameraPhotoItem: Sendable, Hashable {
         case .rawOnly:
             return rawResource?.fileSize ?? jpgResource?.fileSize ?? videoResource?.fileSize ?? 0
         }
-    }
-
-    /// Stable cross-session fingerprint used to track whether this photo has already been imported.
-    /// Uses normalized base filename + original sizes so Wi-Fi and USB share the exact same dedup key!
-    public var dedupKey: String {
-        let baseName = (primaryFilename as NSString).deletingPathExtension.uppercased()
-        let jpgSize = jpgResource?.fileSize ?? 0
-        let rawSize = rawResource?.fileSize ?? 0
-        let vidSize = videoResource?.fileSize ?? 0
-        return "\(baseName)|J:\(jpgSize)|R:\(rawSize)|V:\(vidSize)"
     }
 }
 
@@ -382,13 +399,34 @@ public struct TransferProgressSnapshot: Sendable {
     public let currentSpeedBytesPerSecond: Double
     public let currentFilename: String
     public let failedCount: Int
+    public let allItemSizesKnown: Bool
+
+    public init(
+        completedItems: Int,
+        totalItems: Int,
+        bytesTransferred: Int64,
+        totalBytes: Int64,
+        currentSpeedBytesPerSecond: Double,
+        currentFilename: String,
+        failedCount: Int,
+        allItemSizesKnown: Bool = true
+    ) {
+        self.completedItems = completedItems
+        self.totalItems = totalItems
+        self.bytesTransferred = bytesTransferred
+        self.totalBytes = totalBytes
+        self.currentSpeedBytesPerSecond = currentSpeedBytesPerSecond
+        self.currentFilename = currentFilename
+        self.failedCount = failedCount
+        self.allItemSizesKnown = allItemSizesKnown
+    }
 
     public var fractionCompleted: Double {
-        if totalBytes > 0 {
+        if allItemSizesKnown && totalBytes > 0 {
             return min(1.0, max(0.0, Double(bytesTransferred) / Double(totalBytes)))
         }
         guard totalItems > 0 else { return 0 }
-        return min(1.0, max(0.0, Double(completedItems) / Double(totalItems)))
+        return min(1.0, max(0.0, Double(completedItems + failedCount) / Double(totalItems)))
     }
 
     public var formattedSpeed: String {
@@ -401,17 +439,37 @@ public struct TransferProgressSnapshot: Sendable {
             return String(format: "%.2f MB/s", mbps)
         }
     }
+
+    public var formattedETAText: String? {
+        guard currentSpeedBytesPerSecond > 64 * 1024 else { return nil }
+        let remainingBytes: Double
+        let done = completedItems + failedCount
+        if allItemSizesKnown && totalBytes > bytesTransferred {
+            remainingBytes = Double(totalBytes - bytesTransferred)
+        } else if done > 0 && totalItems > done && bytesTransferred > 0 {
+            let avg = Double(bytesTransferred) / Double(done)
+            remainingBytes = avg * Double(totalItems - done)
+        } else {
+            return nil
+        }
+        let sec = remainingBytes / currentSpeedBytesPerSecond
+        guard sec >= 1.0 && sec < 36000 else { return nil }
+        if sec < 60 {
+            return "~\(max(1, Int(sec.rounded())))s"
+        }
+        return "~\(MediaDurationFormatter.format(seconds: sec))"
+    }
 }
 
 /// Two-tier thumbnail & preview resolution policy:
-/// - Tier 1 (`listMaxPixelSize = 240`): Smallest crisp size strictly for the 3-column gallery grid.
-///   On Wi-Fi this maps to Lumix cameras' native `DT*.JPG` (`CAM_TN`, 160x120, ~5-15 KB).
-///   On USB this hits the embedded EXIF thumbnail directly without decoding full multi-megapixel files.
+/// - Tier 1 (`listMaxPixelSize = 360`): Crisp grid thumbnail size tuned for 4-column/8-column gallery density.
+///   On Wi-Fi this maps to Lumix cameras' native `DT*.JPG` (`CAM_TN`, 160x120) or Lab thumbnail (up to 320px).
+///   On USB this extracts a crisp 360px downsample from the embedded RW2 `0x002E` preview or JPG DCT header.
 /// - Tier 2 (`previewMaxPixelSize = 1440`): Larger screen-fit preview strictly for full-screen preview.
 ///   On Wi-Fi this maps to Lumix cameras' native `DL*.JPG` (`CAM_LRGTN`, ~1600x1066, ~80-150 KB).
 ///   Full-resolution originals (`DO*.JPG` / `DO*.RW2`) are ONLY fetched when the user taps Import.
 public enum ThumbnailTier {
-    public static let listMaxPixelSize: Int = 240
+    public static let listMaxPixelSize: Int = 360
     public static let previewMaxPixelSize: Int = 1440
 }
 

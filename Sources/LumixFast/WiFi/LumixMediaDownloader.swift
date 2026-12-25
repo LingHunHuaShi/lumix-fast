@@ -138,16 +138,63 @@ public final class LumixMediaDownloader: NSObject, @unchecked Sendable {
     private var demandObserverID: UUID?
     private let tempRootDir: URL
 
-    private final class ActiveDownload {
+    private final class ActiveDownload: @unchecked Sendable {
         let destinationURL: URL
-        let onBytesDelta: (@Sendable (Int64) -> Void)?
-        var lastWrittenBytes: Int64 = 0
+        let onTotalBytesWritten: (@Sendable (Int64) -> Void)?
         var continuation: CheckedContinuation<URL, Error>?
         var movedSuccessfully = false
 
-        init(destinationURL: URL, onBytesDelta: (@Sendable (Int64) -> Void)?) {
+        init(destinationURL: URL, onTotalBytesWritten: (@Sendable (Int64) -> Void)?) {
             self.destinationURL = destinationURL
+            self.onTotalBytesWritten = onTotalBytesWritten
+        }
+    }
+
+    private final class AttemptByteWatermark: @unchecked Sendable {
+        private let lock = NSLock()
+        private var maxReportedBytes: Int64 = 0
+        private let onBytesDelta: (@Sendable (Int64) -> Void)?
+
+        init(_ onBytesDelta: (@Sendable (Int64) -> Void)?) {
             self.onBytesDelta = onBytesDelta
+        }
+
+        func reportAbsolute(_ totalWritten: Int64) {
+            guard let onBytesDelta else { return }
+            let delta = lock.withLock { () -> Int64 in
+                guard totalWritten > maxReportedBytes else { return 0 }
+                let d = totalWritten - maxReportedBytes
+                maxReportedBytes = totalWritten
+                return d
+            }
+            if delta > 0 {
+                onBytesDelta(delta)
+            }
+        }
+    }
+
+    private final class DownloadTaskBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var task: URLSessionDownloadTask?
+        private var cancelled = false
+
+        func startIfNotCancelled(_ dt: URLSessionDownloadTask) -> Bool {
+            lock.withLock {
+                task = dt
+                if cancelled {
+                    return false
+                }
+                dt.resume()
+                return true
+            }
+        }
+
+        func cancel() {
+            let dt = lock.withLock { () -> URLSessionDownloadTask? in
+                cancelled = true
+                return task
+            }
+            dt?.cancel()
         }
     }
 
@@ -564,6 +611,7 @@ public final class LumixMediaDownloader: NSObject, @unchecked Sendable {
             originalPool.release()
         }
 
+        let watermark = AttemptByteWatermark(onBytesDelta)
         var lastError: Error = CameraSourceError.downloadFailed(suggestedFilename)
         for attempt in 1...max(1, maxAttempts) {
             try Task.checkCancellation()
@@ -571,7 +619,7 @@ public final class LumixMediaDownloader: NSObject, @unchecked Sendable {
                 return try await performStreamingDownload(
                     url: url,
                     suggestedFilename: suggestedFilename,
-                    onBytesDelta: onBytesDelta
+                    onTotalBytesWritten: { watermark.reportAbsolute($0) }
                 )
             } catch {
                 lastError = error
@@ -591,7 +639,7 @@ public final class LumixMediaDownloader: NSObject, @unchecked Sendable {
     private func performStreamingDownload(
         url: URL,
         suggestedFilename: String,
-        onBytesDelta: (@Sendable (Int64) -> Void)?
+        onTotalBytesWritten: (@Sendable (Int64) -> Void)?
     ) async throws -> URL {
         let ext = (suggestedFilename as NSString).pathExtension
         let safeExt = ext.isEmpty ? "bin" : ext
@@ -604,7 +652,8 @@ public final class LumixMediaDownloader: NSObject, @unchecked Sendable {
 
         let task = downloadSession.downloadTask(with: request)
         task.priority = URLSessionTask.highPriority
-        let active = ActiveDownload(destinationURL: destURL, onBytesDelta: onBytesDelta)
+        let active = ActiveDownload(destinationURL: destURL, onTotalBytesWritten: onTotalBytesWritten)
+        let box = DownloadTaskBox()
 
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
@@ -612,10 +661,18 @@ public final class LumixMediaDownloader: NSObject, @unchecked Sendable {
                 taskLock.withLock {
                     activeDownloads[task.taskIdentifier] = active
                 }
-                task.resume()
+                if !box.startIfNotCancelled(task) {
+                    let removed = taskLock.withLock {
+                        activeDownloads.removeValue(forKey: task.taskIdentifier)
+                    }
+                    if let cont = removed?.continuation {
+                        removed?.continuation = nil
+                        cont.resume(throwing: CameraSourceError.cancelled)
+                    }
+                }
             }
         } onCancel: {
-            task.cancel()
+            box.cancel()
         }
     }
 
@@ -642,12 +699,7 @@ extension LumixMediaDownloader: URLSessionDownloadDelegate {
             return activeDownloads[downloadTask.taskIdentifier]
         }
         guard let active else { return }
-
-        let delta = max(0, totalBytesWritten - active.lastWrittenBytes)
-        active.lastWrittenBytes = totalBytesWritten
-        if delta > 0 {
-            active.onBytesDelta?(delta)
-        }
+        active.onTotalBytesWritten?(totalBytesWritten)
     }
 
     public func urlSession(

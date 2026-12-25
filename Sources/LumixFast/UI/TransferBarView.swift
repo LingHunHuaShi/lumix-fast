@@ -10,6 +10,7 @@ public final class TransferBarView: UIView {
     public var onFormatPreferenceChanged: ((ImportFormatPreference) -> Void)?
 
     private var currentPreference: ImportFormatPreference = .originalAll
+    private var isCancelling = false
 
     private let glassView = GlassView(style: .regular, shape: .capsule, interactive: false)
 
@@ -201,6 +202,10 @@ public final class TransferBarView: UIView {
     }
 
     @objc private func didTapCancel() {
+        guard !isCancelling else { return }
+        isCancelling = true
+        cancelButton.isEnabled = false
+        speedLabel.text = L10n.tr("common.cancel") + "…"
         onCancelTapped?()
     }
 
@@ -210,6 +215,8 @@ public final class TransferBarView: UIView {
         preference: ImportFormatPreference,
         showFormatSelector: Bool = true
     ) {
+        isCancelling = false
+        cancelButton.isEnabled = true
         idleRow.isHidden = false
         activeRow.isHidden = true
         formatPopupButton.isHidden = !showFormatSelector
@@ -218,9 +225,23 @@ public final class TransferBarView: UIView {
             rebuildFormatMenu()
         }
 
-        let sizeText = ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file)
-        summaryLabel.text = L10n.tr("transfer_bar.compact_summary", count, sizeText)
+        if totalBytes > 0 {
+            let sizeText = ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file)
+            summaryLabel.text = L10n.tr("transfer_bar.compact_summary", count, sizeText)
+        } else {
+            summaryLabel.text = L10n.tr("grid.section.items_count", count)
+        }
         importButton.isEnabled = count > 0
+    }
+
+    public func beginTransfer(totalItems: Int, totalBytes: Int64, firstFilename: String) {
+        isCancelling = false
+        cancelButton.isEnabled = true
+        idleRow.isHidden = true
+        activeRow.isHidden = false
+        progressTitleLabel.text = L10n.tr("transfer_bar.compact_progress", 0, totalItems, firstFilename)
+        speedLabel.text = (totalBytes > 0) ? ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file) : ""
+        progressView.setProgress(0, animated: false)
     }
 
     public func updateTransferProgress(_ snapshot: TransferProgressSnapshot) {
@@ -229,7 +250,9 @@ public final class TransferBarView: UIView {
 
         let done = snapshot.completedItems + snapshot.failedCount
         progressTitleLabel.text = L10n.tr("transfer_bar.compact_progress", done, snapshot.totalItems, snapshot.currentFilename)
-        speedLabel.text = snapshot.formattedSpeed
+        if !isCancelling {
+            speedLabel.text = snapshot.formattedETAText.map { "\(snapshot.formattedSpeed) · \($0)" } ?? snapshot.formattedSpeed
+        }
         progressView.setProgress(Float(snapshot.fractionCompleted), animated: true)
     }
 }

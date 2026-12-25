@@ -3,11 +3,19 @@ import UniformTypeIdentifiers
 
 /// Connected camera photo/video transfer gallery adhering strictly to iOS 26 HIG:
 /// - Edge-to-edge full-bleed sharp-corner grid (`1.5pt` gap) grouped by shooting date (`今天` / `昨天` / `M月d日`).
-/// - Pinch-to-zoom across `1 / 2 / 4 / 8` columns + Square / Aspect-Fit grid switching.
+/// - Pinch-to-zoom across `4 / 8` columns + Square / Aspect-Fit grid switching.
 /// - Unified `全部 / RAW / JPEG / 视频` format filter + independent `仅显示未导入` toggle in native Nav Bar popup menu.
 /// - Native iOS 26 `navigationItem.subtitle` + single-row floating Liquid Glass transfer capsule.
 @MainActor
 public final class MainGalleryViewController: UIViewController {
+    // MARK: - Placeholder Identifiers
+
+    private static let placeholderSectionKey = "__loading_placeholders__"
+    private static let placeholderIDPrefix = "__ph_"
+    private static func isPlaceholderID(_ id: String) -> Bool {
+        id.hasPrefix(placeholderIDPrefix)
+    }
+
     // MARK: - Dependencies
 
     private let hub: CameraSessionHub
@@ -16,7 +24,7 @@ public final class MainGalleryViewController: UIViewController {
 
     // MARK: - State
 
-    private let gridPrefs = GalleryGridPreferences(storageKey: "transfer")
+    private let gridPrefs = GalleryGridPreferences(storageKey: "transfer", allowedColumns: GalleryGridColumns.transferColumns)
     private var gridColumns: GalleryGridColumns
     private var aspectMode: GalleryAspectMode
 
@@ -26,10 +34,11 @@ public final class MainGalleryViewController: UIViewController {
     private var itemsByID: [String: CameraPhotoItem] = [:]
     private var importedKeys: Set<String> = []
     private var selectedIDs: Set<String> = []
+    private var lastRenderedPlaceholderRange: Range<Int> = 0..<0
 
     private var activeFilter: PhotoFilter = .all
     private var onlyUnimported = false
-    private var importPreference: ImportFormatPreference = .originalAll
+    private var importPreference: ImportFormatPreference = ImportFormatPreference.loadSaved()
     private var isSelectionMode = false {
         didSet {
             dragSelectHandler?.isEnabled = isSelectionMode && !isPinchZooming
@@ -58,6 +67,16 @@ public final class MainGalleryViewController: UIViewController {
     private var collectionView: UICollectionView!
     private var dataSource: UICollectionViewDiffableDataSource<String, String>!
     private let refreshControl = UIRefreshControl()
+
+    private let catalogProgressView: UIProgressView = {
+        let pv = UIProgressView(progressViewStyle: .bar)
+        pv.translatesAutoresizingMaskIntoConstraints = false
+        pv.trackTintColor = .clear
+        pv.progressTintColor = .systemBlue
+        pv.isUserInteractionEnabled = false
+        pv.isHidden = true
+        return pv
+    }()
 
     private let emptyStateView: UIView = {
         let v = UIView()
@@ -173,6 +192,11 @@ public final class MainGalleryViewController: UIViewController {
         }
     }
 
+    public override func didReceiveMemoryWarning() {
+        super.didReceiveMemoryWarning()
+        ImageThumbnailCache.shared.evictPreviewMemoryCache()
+    }
+
     // MARK: - Setup
 
     private func setupCollectionView() {
@@ -200,6 +224,7 @@ public final class MainGalleryViewController: UIViewController {
         pinchZoomHandler = GalleryPinchZoomHandler(
             collectionView: collectionView,
             includeDateHeaders: true,
+            allowedColumns: GalleryGridColumns.transferColumns,
             currentColumns: { [weak self] in self?.gridColumns ?? .defaultColumns },
             onApplyColumnsImmediate: { [weak self] next in
                 guard let self else { return }
@@ -229,10 +254,12 @@ public final class MainGalleryViewController: UIViewController {
         dragSelectHandler = GalleryDragSelectHandler(
             collectionView: collectionView,
             orderedItemIDs: { [weak self] in
-                self?.dataSource.snapshot().itemIdentifiers ?? []
+                (self?.dataSource.snapshot().itemIdentifiers ?? []).filter { !Self.isPlaceholderID($0) }
             },
             itemIDAtIndexPath: { [weak self] indexPath in
-                self?.dataSource.itemIdentifier(for: indexPath)
+                guard let id = self?.dataSource.itemIdentifier(for: indexPath),
+                      !Self.isPlaceholderID(id) else { return nil }
+                return id
             },
             currentSelectedIDs: { [weak self] in
                 self?.selectedIDs ?? []
@@ -262,8 +289,14 @@ public final class MainGalleryViewController: UIViewController {
                 withReuseIdentifier: PhotoGridCell.reuseIdentifier,
                 for: indexPath
             ) as? PhotoGridCell,
-                  let self,
-                  let item = self.itemsByID[itemID] else {
+                  let self else {
+                return UICollectionViewCell()
+            }
+            if Self.isPlaceholderID(itemID) {
+                cell.configureAsPlaceholder(aspectMode: self.aspectMode)
+                return cell
+            }
+            guard let item = self.itemsByID[itemID] else {
                 return UICollectionViewCell()
             }
             let imported = self.importedKeys.contains(item.dedupKey)
@@ -276,7 +309,7 @@ public final class MainGalleryViewController: UIViewController {
                 aspectMode: self.aspectMode,
                 showsCornerBadges: self.gridColumns.showsCornerBadges && !self.isPinchZooming,
                 compactSelection: self.gridColumns.showsCompactSelection,
-                preferPreviewImage: self.gridColumns == .one,
+                preferPreviewImage: false,
                 deferRemoteFetch: self.isPinchZooming,
                 source: self.source
             )
@@ -290,8 +323,18 @@ public final class MainGalleryViewController: UIViewController {
                       withReuseIdentifier: GalleryDateHeaderView.reuseIdentifier,
                       for: indexPath
                   ) as? GalleryDateHeaderView,
-                  let self,
-                  indexPath.section < self.dateSections.count else {
+                  let self else {
+                return UICollectionReusableView()
+            }
+            let sectionID = self.dataSource.sectionIdentifier(for: indexPath.section)
+            if sectionID == Self.placeholderSectionKey {
+                let title = self.dateSections.isEmpty
+                    ? (self.catalogLoading.message ?? L10n.tr("gallery.placeholder.syncing_latest"))
+                    : L10n.tr("gallery.placeholder.loading_more")
+                header.configure(title: title, count: self.lastRenderedPlaceholderRange.count)
+                return header
+            }
+            guard indexPath.section < self.dateSections.count else {
                 return UICollectionReusableView()
             }
             self.configureDateHeader(header, for: self.dateSections[indexPath.section])
@@ -319,6 +362,7 @@ public final class MainGalleryViewController: UIViewController {
 
     private func setupLayout() {
         view.addSubview(collectionView)
+        view.addSubview(catalogProgressView)
         view.addSubview(emptyStateView)
         view.addSubview(transferBar)
 
@@ -343,6 +387,11 @@ public final class MainGalleryViewController: UIViewController {
             collectionView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             collectionView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             collectionView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+
+            catalogProgressView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
+            catalogProgressView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            catalogProgressView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            catalogProgressView.heightAnchor.constraint(equalToConstant: 2),
 
             emptyStateView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
             emptyStateView.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 28),
@@ -374,6 +423,7 @@ public final class MainGalleryViewController: UIViewController {
         }
         transferBar.onFormatPreferenceChanged = { [weak self] pref in
             self?.importPreference = pref
+            pref.save()
             self?.refreshTransferBar()
         }
     }
@@ -431,7 +481,6 @@ public final class MainGalleryViewController: UIViewController {
         guard gridColumns != next else { return }
         let badgeVisibilityChanged = (gridColumns.showsCornerBadges != next.showsCornerBadges)
             || (gridColumns.showsCompactSelection != next.showsCompactSelection)
-            || (gridColumns == .one || next == .one)
         gridColumns = next
         gridPrefs.columns = next
 
@@ -536,7 +585,7 @@ public final class MainGalleryViewController: UIViewController {
         }
         menuSections.append(UIMenu(title: "", options: .displayInline, children: [unimportedToggle]))
 
-        // 3. View & Layout submenu (Square vs Aspect-Fit + 1 / 2 / 4 / 8 columns)
+        // 3. View & Layout submenu (Square vs Aspect-Fit + 4 / 8 columns)
         let aspectActions = GalleryAspectMode.allCases.map { mode in
             UIAction(
                 title: mode.title,
@@ -546,7 +595,7 @@ public final class MainGalleryViewController: UIViewController {
                 self?.setAspectMode(mode)
             }
         }
-        let columnActions = GalleryGridColumns.allCases.map { cols in
+        let columnActions = GalleryGridColumns.transferColumns.map { cols in
             UIAction(
                 title: cols.title,
                 state: (cols == gridColumns) ? .on : .off
@@ -691,10 +740,40 @@ public final class MainGalleryViewController: UIViewController {
         applyFilterAndReload()
     }
 
+    private func computePlaceholderRange() -> Range<Int> {
+        guard activeFilter == .all && !onlyUnimported && catalogLoading.isLoading else {
+            return 0..<0
+        }
+        let rawTotal = catalogLoading.totalCount ?? latestDeviceStatus?.totalContentCount ?? 0
+        if rawTotal > allItems.count {
+            return allItems.count..<min(rawTotal, allItems.count + 2500)
+        }
+        if rawTotal == 0 && allItems.isEmpty {
+            return 0..<24
+        }
+        return 0..<0
+    }
+
+    private func updateCatalogProgressBar() {
+        let total = catalogLoading.totalCount ?? latestDeviceStatus?.totalContentCount ?? 0
+        guard catalogLoading.isLoading, total > 0 else {
+            catalogProgressView.isHidden = true
+            catalogProgressView.setProgress(0, animated: false)
+            return
+        }
+        let fraction = Float(min(allItems.count, total)) / Float(total)
+        let wasHidden = catalogProgressView.isHidden
+        catalogProgressView.isHidden = false
+        catalogProgressView.setProgress(fraction, animated: !wasHidden)
+    }
+
     private func updateCatalogLoading(_ progress: CatalogLoadingProgress) {
         catalogLoading = progress
+        updateCatalogProgressBar()
         updateNavHeader()
-        if filteredItems.isEmpty {
+        if computePlaceholderRange() != lastRenderedPlaceholderRange {
+            applyFilterAndReload()
+        } else if filteredItems.isEmpty {
             updateEmptyState()
         }
     }
@@ -720,7 +799,9 @@ public final class MainGalleryViewController: UIViewController {
         }
 
         dateSections = GalleryDateGrouping.group(filteredItems, dateOf: \.captureDate)
+        lastRenderedPlaceholderRange = computePlaceholderRange()
 
+        updateCatalogProgressBar()
         updateNavHeader()
         updateEmptyState()
 
@@ -729,13 +810,20 @@ public final class MainGalleryViewController: UIViewController {
             snapshot.appendSections([section.key])
             snapshot.appendItems(section.items.map(\.id), toSection: section.key)
         }
+        if !lastRenderedPlaceholderRange.isEmpty {
+            snapshot.appendSections([Self.placeholderSectionKey])
+            snapshot.appendItems(
+                lastRenderedPlaceholderRange.map { "\(Self.placeholderIDPrefix)\($0)" },
+                toSection: Self.placeholderSectionKey
+            )
+        }
         dataSource.apply(snapshot, animatingDifferences: false)
         refreshVisibleDateHeaders()
         refreshTransferBar()
     }
 
     private func updateEmptyState() {
-        guard filteredItems.isEmpty else {
+        guard filteredItems.isEmpty && lastRenderedPlaceholderRange.isEmpty else {
             emptyStateView.isHidden = true
             emptySpinner.stopAnimating()
             return
@@ -931,14 +1019,16 @@ public final class MainGalleryViewController: UIViewController {
             showGlassToast(L10n.tr("gallery.toast.transfer_in_progress_slot"))
             return
         }
+        cancelAllPrefetches()
+        selectedIDs.removeAll()
+        updateItems([])
+        updateCatalogLoading(
+            CatalogLoadingProgress(isLoading: true, loadedCount: 0, totalCount: nil, message: L10n.tr("gallery.slot.switching", slot.displayName))
+        )
         Task { [weak self] in
             guard let self else { return }
-            self.updateCatalogLoading(
-                CatalogLoadingProgress(isLoading: true, loadedCount: 0, totalCount: nil, message: L10n.tr("gallery.slot.switching", slot.displayName))
-            )
             do {
                 try await self.source.switchSDSlot(slot)
-                self.selectedIDs.removeAll()
                 _ = try await self.source.refreshPhotoList()
                 self.showGlassToast(L10n.tr("gallery.slot.switched", slot.displayName))
             } catch {
@@ -997,7 +1087,8 @@ public final class MainGalleryViewController: UIViewController {
         guard gesture.state == .began else { return }
         let pt = gesture.location(in: collectionView)
         guard let indexPath = collectionView.indexPathForItem(at: pt),
-              let itemID = dataSource.itemIdentifier(for: indexPath) else { return }
+              let itemID = dataSource.itemIdentifier(for: indexPath),
+              !Self.isPlaceholderID(itemID) else { return }
         if !isSelectionMode {
             isSelectionMode = true
             rebuildNavigationBarItems()
@@ -1010,6 +1101,10 @@ public final class MainGalleryViewController: UIViewController {
     }
 
     private func presentFolderPicker() {
+        guard !isTransferring else {
+            showGlassToast(L10n.tr("gallery.toast.transfer_in_progress_disconnect"))
+            return
+        }
         let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.folder])
         picker.delegate = self
         picker.allowsMultipleSelection = false
@@ -1022,11 +1117,17 @@ public final class MainGalleryViewController: UIViewController {
         let chosen = filteredItems.filter { selectedIDs.contains($0.id) }
         guard !chosen.isEmpty, !isTransferring else { return }
 
+        let pref = importPreference
+        let expectedBytes = chosen.reduce(Int64(0)) { $0 + $1.totalBytes(for: pref) }
         isTransferring = true
+        transferBar.beginTransfer(
+            totalItems: chosen.count,
+            totalBytes: expectedBytes,
+            firstFilename: chosen[0].primaryFilename
+        )
         setTransferBarVisible(true)
         UIApplication.shared.isIdleTimerDisabled = true
 
-        let pref = importPreference
         let activeSrc = source
 
         Task { [weak self] in
@@ -1095,7 +1196,10 @@ public final class MainGalleryViewController: UIViewController {
 
     private func reconfigureVisibleCells() {
         var snapshot = dataSource.snapshot()
-        let visibleIDs = collectionView.indexPathsForVisibleItems.compactMap { dataSource.itemIdentifier(for: $0) }
+        let visibleIDs = collectionView.indexPathsForVisibleItems.compactMap { ip -> String? in
+            guard let id = dataSource.itemIdentifier(for: ip), !Self.isPlaceholderID(id) else { return nil }
+            return id
+        }
         guard !visibleIDs.isEmpty else { return }
         snapshot.reconfigureItems(visibleIDs)
         dataSource.apply(snapshot, animatingDifferences: false)
@@ -1105,11 +1209,17 @@ public final class MainGalleryViewController: UIViewController {
         let visibleHeaderIPs = collectionView.indexPathsForVisibleSupplementaryElements(
             ofKind: UICollectionView.elementKindSectionHeader
         )
-        for ip in visibleHeaderIPs where ip.section < dateSections.count {
-            if let header = collectionView.supplementaryView(
+        for ip in visibleHeaderIPs {
+            guard let header = collectionView.supplementaryView(
                 forElementKind: UICollectionView.elementKindSectionHeader,
                 at: ip
-            ) as? GalleryDateHeaderView {
+            ) as? GalleryDateHeaderView else { continue }
+            if dataSource.sectionIdentifier(for: ip.section) == Self.placeholderSectionKey {
+                let title = dateSections.isEmpty
+                    ? (catalogLoading.message ?? L10n.tr("gallery.placeholder.syncing_latest"))
+                    : L10n.tr("gallery.placeholder.loading_more")
+                header.configure(title: title, count: lastRenderedPlaceholderRange.count)
+            } else if ip.section < dateSections.count {
                 configureDateHeader(header, for: dateSections[ip.section])
             }
         }
@@ -1200,6 +1310,10 @@ extension MainGalleryViewController: UICollectionViewDelegate, UICollectionViewD
             isSelected: { [weak self] id in
                 self?.selectedIDs.contains(id) ?? false
             },
+            isImported: { [weak self] candidate in
+                guard let self else { return false }
+                return self.importedKeys.contains(candidate.dedupKey)
+            },
             onToggleSelection: { [weak self] toggled in
                 guard let self else { return }
                 if self.selectedIDs.contains(toggled.id) {
@@ -1213,6 +1327,7 @@ extension MainGalleryViewController: UICollectionViewDelegate, UICollectionViewD
             },
             onFormatPreferenceChanged: { [weak self] pref in
                 self?.importPreference = pref
+                pref.save()
                 self?.refreshTransferBar()
             },
             onImportSingle: { [weak self] single, pref in
@@ -1228,7 +1343,8 @@ extension MainGalleryViewController: UICollectionViewDelegate, UICollectionViewD
             }
         )
         let nav = UINavigationController(rootViewController: previewVC)
-        nav.modalPresentationStyle = .fullScreen
+        nav.modalPresentationStyle = .overFullScreen
+        nav.modalPresentationCapturesStatusBarAppearance = true
         present(nav, animated: true)
     }
 
@@ -1272,14 +1388,19 @@ extension MainGalleryViewController: UICollectionViewDelegate, UICollectionViewD
 extension MainGalleryViewController: UIDocumentPickerDelegate {
     public func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
         guard let folderURL = urls.first else { return }
+        cancelAllPrefetches()
+        selectedIDs.removeAll()
+        hub.usbStorageSource.mountFolder(url: folderURL)
+        updateItems([])
+        updateCatalogLoading(CatalogLoadingProgress(isLoading: true, loadedCount: 0, totalCount: nil, message: L10n.tr("gallery.loading_media")))
         Task { [weak self] in
             guard let self else { return }
             do {
-                let items = try await self.hub.usbStorageSource.attachFolder(url: folderURL)
-                self.selectedIDs.removeAll()
+                let items = try await self.hub.usbStorageSource.refreshPhotoList()
                 self.updateItems(items)
                 self.showGlassToast(L10n.tr("gallery.toast.folder_switched", items.count))
             } catch {
+                self.updateCatalogLoading(.idle)
                 DebugLogger.shared.error("USBStorage", "读取目录失败: \(error.localizedDescription)")
                 self.showGlassToast(L10n.tr("usb_flow.toast.folder_failed", error.localizedDescription))
             }

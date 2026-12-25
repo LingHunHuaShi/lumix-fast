@@ -11,6 +11,7 @@ final class ImportedPhotoPreviewPageViewController: UIViewController, UIScrollVi
     var onSingleTap: (() -> Void)?
     var onSwipeUpInfo: (() -> Void)?
     var onPlayVideoTapped: ((ImportedPhotoItem) -> Void)?
+    var isZoomedIn: Bool { scrollView.zoomScale > 1.05 }
 
     private let scrollView: UIScrollView = {
         let sv = UIScrollView()
@@ -54,12 +55,14 @@ final class ImportedPhotoPreviewPageViewController: UIViewController, UIScrollVi
         return ai
     }()
 
+    nonisolated(unsafe) private let imageManager: PHImageManager
     nonisolated(unsafe) private var requestID: PHImageRequestID = PHInvalidImageRequestID
     nonisolated(unsafe) private var spinnerDelayTask: Task<Void, Never>?
 
-    init(item: ImportedPhotoItem, pageIndex: Int) {
+    init(item: ImportedPhotoItem, pageIndex: Int, imageManager: PHImageManager) {
         self.item = item
         self.pageIndex = pageIndex
+        self.imageManager = imageManager
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -71,7 +74,13 @@ final class ImportedPhotoPreviewPageViewController: UIViewController, UIScrollVi
     deinit {
         spinnerDelayTask?.cancel()
         if requestID != PHInvalidImageRequestID {
-            PHImageManager.default().cancelImageRequest(requestID)
+            imageManager.cancelImageRequest(requestID)
+        }
+    }
+
+    func deactivatePage() {
+        if isViewLoaded, scrollView.zoomScale != 1.0 {
+            scrollView.setZoomScale(1.0, animated: false)
         }
     }
 
@@ -198,7 +207,7 @@ final class ImportedPhotoPreviewPageViewController: UIViewController, UIScrollVi
         options.resizeMode = .fast
         options.isNetworkAccessAllowed = true
 
-        requestID = PHImageManager.default().requestImage(
+        requestID = imageManager.requestImage(
             for: item.asset,
             targetSize: targetSize,
             contentMode: .aspectFit,
@@ -232,6 +241,12 @@ public final class ImportedPhotoPreviewViewController: UIViewController {
     private var isChromeVisible = true
     private var cachedEXIFByID: [String: ImportedPhotoEXIF] = [:]
     nonisolated(unsafe) private var exifTask: Task<Void, Never>?
+    private let imageManager = PHCachingImageManager()
+    private lazy var dismissPanGesture: UIPanGestureRecognizer = {
+        let g = UIPanGestureRecognizer(target: self, action: #selector(handleDismissPan(_:)))
+        g.delegate = self
+        return g
+    }()
 
     private let navSubtitleFallback = NavigationSubtitleFallbackView()
 
@@ -290,12 +305,27 @@ public final class ImportedPhotoPreviewViewController: UIViewController {
         exifTask?.cancel()
     }
 
+    public override var prefersStatusBarHidden: Bool {
+        !isChromeVisible
+    }
+
+    public override var preferredStatusBarStyle: UIStatusBarStyle {
+        .lightContent
+    }
+
+    public override func didReceiveMemoryWarning() {
+        super.didReceiveMemoryWarning()
+        imageManager.stopCachingImagesForAllAssets()
+    }
+
     public override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .black
         overrideUserInterfaceStyle = .dark
         navigationController?.overrideUserInterfaceStyle = .dark
+        navigationController?.view.backgroundColor = .clear
         LiquidGlass.configureNavigationBar(navigationController?.navigationBar)
+        view.addGestureRecognizer(dismissPanGesture)
 
         navigationItem.leftBarButtonItem = UIBarButtonItem(
             barButtonSystemItem: .close,
@@ -357,6 +387,7 @@ public final class ImportedPhotoPreviewViewController: UIViewController {
         deleteButton.addTarget(self, action: #selector(didTapDelete), for: .touchUpInside)
 
         refreshChrome()
+        prewarmAdjacentPages()
     }
 
     private static func makeToolbarIconButton(systemName: String, tint: UIColor) -> UIButton {
@@ -372,7 +403,7 @@ public final class ImportedPhotoPreviewViewController: UIViewController {
     }
 
     private func makePage(at index: Int) -> ImportedPhotoPreviewPageViewController {
-        let page = ImportedPhotoPreviewPageViewController(item: items[index], pageIndex: index)
+        let page = ImportedPhotoPreviewPageViewController(item: items[index], pageIndex: index, imageManager: imageManager)
         page.onSingleTap = { [weak self] in
             self?.toggleChrome()
         }
@@ -385,11 +416,35 @@ public final class ImportedPhotoPreviewViewController: UIViewController {
         return page
     }
 
+    private func prewarmAdjacentPages() {
+        let candidateIndices = [currentIndex - 1, currentIndex + 1]
+        let assets: [PHAsset] = candidateIndices.compactMap { idx in
+            guard idx >= 0 && idx < items.count else { return nil }
+            let candidate = items[idx]
+            guard candidate.format != .video else { return nil }
+            return candidate.asset
+        }
+        guard !assets.isEmpty else { return }
+
+        let scale = max(traitCollection.displayScale, 2.0)
+        let screenSize = view.window?.bounds.size ?? CGSize(width: 430, height: 932)
+        let maxSide = max(screenSize.width, screenSize.height) * scale
+        let targetSize = CGSize(width: maxSide, height: maxSide)
+
+        let options = PHImageRequestOptions()
+        options.deliveryMode = .opportunistic
+        options.resizeMode = .fast
+        options.isNetworkAccessAllowed = false
+
+        imageManager.startCachingImages(for: assets, targetSize: targetSize, contentMode: .aspectFit, options: options)
+    }
+
     private func toggleChrome() {
         isChromeVisible.toggle()
         let show = isChromeVisible
         navigationController?.setNavigationBarHidden(!show, animated: true)
         UIView.animate(withDuration: 0.24, delay: 0, options: [.allowUserInteraction]) {
+            self.setNeedsStatusBarAppearanceUpdate()
             self.topDimmingView.alpha = show ? 1 : 0
             self.bottomDimmingView.alpha = show ? 1 : 0
             self.bottomCapsule.alpha = show ? 1 : 0
@@ -565,6 +620,7 @@ public final class ImportedPhotoPreviewViewController: UIViewController {
         guard currentIndex < items.count else { return }
         let item = items[currentIndex]
         let assetBox = SendablePHAsset(item.asset)
+        let stageDir = (item.format == .video) ? nil : ImportedPhotosRepository.makeShareStagingDirectory()
         shareButton.isEnabled = false
 
         Task { [weak self] in
@@ -572,11 +628,21 @@ public final class ImportedPhotoPreviewViewController: UIViewController {
             let activityItem: Any?
             if item.format == .video {
                 activityItem = await ImportedPhotosRepository.loadShareVideoURL(for: assetBox)
+            } else if let fileURL = await ImportedPhotosRepository.loadSharePhotoFileURL(for: assetBox, inDirectory: stageDir) {
+                activityItem = fileURL
             } else {
                 activityItem = await ImportedPhotosRepository.loadShareImage(for: assetBox)
             }
-            guard let self else { return }
+            guard let self else {
+                if let stageDir {
+                    try? FileManager.default.removeItem(at: stageDir)
+                }
+                return
+            }
             guard let activityItem else {
+                if let stageDir {
+                    try? FileManager.default.removeItem(at: stageDir)
+                }
                 if item.format == .video {
                     self.showGlassToast(L10n.tr("preview.toast.video_read_failed"))
                 }
@@ -584,6 +650,14 @@ public final class ImportedPhotoPreviewViewController: UIViewController {
             }
             let sheet = UIActivityViewController(activityItems: [activityItem], applicationActivities: nil)
             sheet.popoverPresentationController?.sourceView = self.shareButton
+            sheet.completionWithItemsHandler = { _, _, _, _ in
+                if let stageDir {
+                    Task.detached(priority: .background) {
+                        try? await Task.sleep(nanoseconds: 5_000_000_000)
+                        try? FileManager.default.removeItem(at: stageDir)
+                    }
+                }
+            }
             self.present(sheet, animated: true)
         }
     }
@@ -615,12 +689,74 @@ public final class ImportedPhotoPreviewViewController: UIViewController {
                 let nextPage = self.makePage(at: self.currentIndex)
                 self.pageVC.setViewControllers([nextPage], direction: .forward, animated: true)
                 self.refreshChrome()
+                self.prewarmAdjacentPages()
             } catch {
                 if (error as? PHPhotosError)?.code != .userCancelled {
                     DebugLogger.shared.warn("Library", "删除照片失败: \(error.localizedDescription)")
                 }
             }
         }
+    }
+
+    @objc private func handleDismissPan(_ gesture: UIPanGestureRecognizer) {
+        let t = gesture.translation(in: view)
+        let dy = max(0, t.y)
+        let dx = t.x * 0.35
+        let progress = min(1.0, dy / 240.0)
+
+        switch gesture.state {
+        case .changed:
+            let scale = 1.0 - progress * 0.14
+            pageVC.view.transform = CGAffineTransform(translationX: dx, y: dy).scaledBy(x: scale, y: scale)
+            view.backgroundColor = UIColor.black.withAlphaComponent(1.0 - progress * 0.55)
+            if isChromeVisible {
+                let chromeAlpha = 1.0 - progress
+                topDimmingView.alpha = chromeAlpha
+                bottomDimmingView.alpha = chromeAlpha
+                bottomCapsule.alpha = chromeAlpha
+                navigationController?.navigationBar.alpha = chromeAlpha
+            }
+        case .ended, .cancelled, .failed:
+            let vy = gesture.velocity(in: view).y
+            if gesture.state == .ended && (dy > 88 || vy > 750) {
+                UIView.animate(withDuration: 0.18, delay: 0, options: [.curveEaseOut]) {
+                    self.pageVC.view.transform = CGAffineTransform(translationX: dx, y: self.view.bounds.height * 0.45).scaledBy(x: 0.82, y: 0.82)
+                    self.pageVC.view.alpha = 0
+                    self.view.backgroundColor = .clear
+                    self.topDimmingView.alpha = 0
+                    self.bottomDimmingView.alpha = 0
+                    self.bottomCapsule.alpha = 0
+                    self.navigationController?.navigationBar.alpha = 0
+                } completion: { _ in
+                    self.dismiss(animated: false)
+                }
+            } else {
+                UIView.animate(withDuration: 0.26, delay: 0, usingSpringWithDamping: 0.86, initialSpringVelocity: 0, options: [.allowUserInteraction]) {
+                    self.pageVC.view.transform = .identity
+                    self.pageVC.view.alpha = 1
+                    self.view.backgroundColor = .black
+                    if self.isChromeVisible {
+                        self.topDimmingView.alpha = 1
+                        self.bottomDimmingView.alpha = 1
+                        self.bottomCapsule.alpha = 1
+                        self.navigationController?.navigationBar.alpha = 1
+                    }
+                }
+            }
+        default:
+            break
+        }
+    }
+}
+
+extension ImportedPhotoPreviewViewController: UIGestureRecognizerDelegate {
+    public func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        guard gestureRecognizer === dismissPanGesture,
+              (pageVC.viewControllers?.first as? ImportedPhotoPreviewPageViewController)?.isZoomedIn != true else {
+            return false
+        }
+        let v = dismissPanGesture.velocity(in: view)
+        return v.y > 0 && abs(v.y) > abs(v.x) * 1.35
     }
 }
 
@@ -651,7 +787,13 @@ extension ImportedPhotoPreviewViewController: UIPageViewControllerDataSource, UI
     ) {
         if completed, let page = pageViewController.viewControllers?.first as? ImportedPhotoPreviewPageViewController {
             currentIndex = page.pageIndex
+            for prev in previousViewControllers {
+                if let prevPage = prev as? ImportedPhotoPreviewPageViewController, prevPage !== page {
+                    prevPage.deactivatePage()
+                }
+            }
             refreshChrome()
+            prewarmAdjacentPages()
         }
     }
 }

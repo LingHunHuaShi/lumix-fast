@@ -717,3 +717,5 @@
 "help.usb.sec_speed" = "Conseils haute vitesse";
 "help.usb.speed_title" = "Utilisez un câble USB 3.0 / 10 Gbps ou lecteur UHS-II";
 "help.usb.speed_detail" = "« Lecture directe SD » atteint 150–260 Mo/s avec un lecteur UHS-II, strictement en lecture seule.";
+"gallery.placeholder.syncing_latest" = "Synchronisation des photos récentes";
+"gallery.placeholder.loading_more" = "En attente de chargement";
