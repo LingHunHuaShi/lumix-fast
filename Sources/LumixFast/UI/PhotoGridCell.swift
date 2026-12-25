@@ -9,6 +9,8 @@ import UIKit
 public final class PhotoGridCell: UICollectionViewCell {
     public static let reuseIdentifier = "PhotoGridCell"
 
+    private static let shimmerReferenceTime: CFTimeInterval = CACurrentMediaTime()
+
     private let imageView: UIImageView = {
         let iv = UIImageView()
         iv.contentMode = .scaleAspectFill
@@ -17,6 +19,25 @@ public final class PhotoGridCell: UICollectionViewCell {
         iv.translatesAutoresizingMaskIntoConstraints = false
         return iv
     }()
+
+    private let shimmerContainerView: UIView = {
+        let v = UIView()
+        v.isHidden = true
+        v.isUserInteractionEnabled = false
+        v.clipsToBounds = true
+        v.translatesAutoresizingMaskIntoConstraints = false
+        return v
+    }()
+
+    private let shimmerLayer: CAGradientLayer = {
+        let layer = CAGradientLayer()
+        layer.startPoint = CGPoint(x: 0.0, y: 0.15)
+        layer.endPoint = CGPoint(x: 1.0, y: 0.85)
+        layer.locations = [0.0, 0.5, 1.0]
+        return layer
+    }()
+
+    private var isShimmerActive = false
 
     /// Top-right restrained dark badge (`RAW` / `RAW+J`, or compact video badge during selection mode).
     private let topRightBadge: UIView = {
@@ -137,6 +158,8 @@ public final class PhotoGridCell: UICollectionViewCell {
         contentView.clipsToBounds = true
 
         contentView.addSubview(imageView)
+        shimmerContainerView.layer.addSublayer(shimmerLayer)
+        contentView.addSubview(shimmerContainerView)
         contentView.addSubview(topRightBadge)
         topRightBadge.addSubview(topRightBadgeLabel)
         contentView.addSubview(videoBadge)
@@ -157,6 +180,11 @@ public final class PhotoGridCell: UICollectionViewCell {
             imageView.leadingAnchor.constraint(equalTo: contentView.leadingAnchor),
             imageView.trailingAnchor.constraint(equalTo: contentView.trailingAnchor),
             imageView.bottomAnchor.constraint(equalTo: contentView.bottomAnchor),
+
+            shimmerContainerView.topAnchor.constraint(equalTo: contentView.topAnchor),
+            shimmerContainerView.leadingAnchor.constraint(equalTo: contentView.leadingAnchor),
+            shimmerContainerView.trailingAnchor.constraint(equalTo: contentView.trailingAnchor),
+            shimmerContainerView.bottomAnchor.constraint(equalTo: contentView.bottomAnchor),
 
             topRightBadge.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 4),
             topRightBadge.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -4),
@@ -202,6 +230,10 @@ public final class PhotoGridCell: UICollectionViewCell {
             unselectedHeightConstraint
         ])
 
+        updateShimmerColors()
+        registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (self: PhotoGridCell, _) in
+            self.updateShimmerColors()
+        }
         applySelectionMetrics(compact: false)
     }
 
@@ -210,9 +242,18 @@ public final class PhotoGridCell: UICollectionViewCell {
         fatalError("init(coder:) has not been implemented")
     }
 
+    public override func layoutSubviews() {
+        super.layoutSubviews()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        shimmerLayer.frame = contentView.bounds
+        CATransaction.commit()
+    }
+
     public override func prepareForReuse() {
         super.prepareForReuse()
         cancelPendingLoad()
+        setLoadingAnimationActive(false)
         representedItemID = nil
         imageView.image = nil
         topRightBadge.isHidden = true
@@ -227,6 +268,70 @@ public final class PhotoGridCell: UICollectionViewCell {
     public func cancelPendingLoad() {
         loadTask?.cancel()
         loadTask = nil
+    }
+
+    public func configureAsPlaceholder(aspectMode: GalleryAspectMode = .square) {
+        cancelPendingLoad()
+        representedItemID = nil
+        imageView.image = nil
+        switch aspectMode {
+        case .square:
+            imageView.backgroundColor = .secondarySystemFill
+            contentView.backgroundColor = .secondarySystemFill
+        case .aspectFit:
+            imageView.backgroundColor = .secondarySystemBackground
+            contentView.backgroundColor = .secondarySystemBackground
+        }
+        topRightBadge.isHidden = true
+        videoBadge.isHidden = true
+        importedIconView.isHidden = true
+        importedCompactDot.isHidden = true
+        selectionDimView.isHidden = true
+        selectionBadgeView.isHidden = true
+        unselectedRingView.isHidden = true
+        setLoadingAnimationActive(true)
+    }
+
+    private func updateShimmerColors() {
+        let isDark = traitCollection.userInterfaceStyle == .dark
+        let highlight = UIColor.white.withAlphaComponent(isDark ? 0.09 : 0.24).cgColor
+        let clear = UIColor.white.withAlphaComponent(0.0).cgColor
+        shimmerLayer.colors = [clear, highlight, clear]
+    }
+
+    private func setLoadingAnimationActive(_ active: Bool) {
+        guard isShimmerActive != active else {
+            if active && shimmerLayer.animation(forKey: "shimmer") == nil {
+                addShimmerAnimation()
+            }
+            return
+        }
+        isShimmerActive = active
+        if active {
+            shimmerContainerView.isHidden = false
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            shimmerLayer.frame = contentView.bounds
+            CATransaction.commit()
+            addShimmerAnimation()
+        } else {
+            shimmerLayer.removeAnimation(forKey: "shimmer")
+            shimmerContainerView.isHidden = true
+        }
+    }
+
+    private func addShimmerAnimation() {
+        let duration: CFTimeInterval = 1.35
+        let anim = CABasicAnimation(keyPath: "locations")
+        anim.fromValue = [-0.6, -0.3, 0.0]
+        anim.toValue = [1.0, 1.3, 1.6]
+        anim.duration = duration
+        anim.repeatCount = .infinity
+        anim.isRemovedOnCompletion = false
+        let elapsed = CACurrentMediaTime() - Self.shimmerReferenceTime
+        let phase = elapsed.truncatingRemainder(dividingBy: duration)
+        anim.beginTime = shimmerLayer.convertTime(CACurrentMediaTime(), from: nil) - phase
+        shimmerLayer.add(anim, forKey: "shimmer")
     }
 
     public func configure(
@@ -300,6 +405,7 @@ public final class PhotoGridCell: UICollectionViewCell {
         if preferPreviewImage, let cachedLarge = ImageThumbnailCache.shared.memoryImage(forKey: previewKey) {
             loadTask?.cancel()
             loadTask = nil
+            setLoadingAnimationActive(false)
             imageView.image = cachedLarge
             return
         }
@@ -308,20 +414,26 @@ public final class PhotoGridCell: UICollectionViewCell {
         if let cached = ImageThumbnailCache.shared.memoryImage(forKey: cacheKey) {
             loadTask?.cancel()
             loadTask = nil
+            setLoadingAnimationActive(false)
             imageView.image = cached
             return
         }
 
         let hasActiveLoad = (loadTask != nil && !(loadTask?.isCancelled ?? true))
         if isSameItem && (imageView.image != nil || hasActiveLoad) {
+            setLoadingAnimationActive(imageView.image == nil && hasActiveLoad)
             return
         }
 
         imageView.image = nil
         loadTask?.cancel()
         loadTask = nil
-        guard let source else { return }
+        guard let source else {
+            setLoadingAnimationActive(false)
+            return
+        }
 
+        setLoadingAnimationActive(true)
         let targetID = item.id
         let dedupKey = item.dedupKey
         loadTask = Task(priority: .userInitiated) { [weak self] in
@@ -330,6 +442,7 @@ public final class PhotoGridCell: UICollectionViewCell {
                 memoryKey: cacheKey
             ) {
                 guard !Task.isCancelled, let self, self.representedItemID == targetID else { return }
+                self.setLoadingAnimationActive(false)
                 self.imageView.image = diskImage
                 self.loadTask = nil
                 return
@@ -337,6 +450,7 @@ public final class PhotoGridCell: UICollectionViewCell {
 
             if deferRemoteFetch {
                 if let self, self.representedItemID == targetID {
+                    self.setLoadingAnimationActive(false)
                     self.loadTask = nil
                 }
                 return
@@ -351,6 +465,7 @@ public final class PhotoGridCell: UICollectionViewCell {
                     dedupKey: dedupKey
                 )
                 guard let self, self.representedItemID == targetID else { return }
+                self.setLoadingAnimationActive(false)
                 self.loadTask = nil
                 UIView.transition(
                     with: self.imageView,
@@ -361,6 +476,7 @@ public final class PhotoGridCell: UICollectionViewCell {
                 }
             } catch {
                 if let self, self.representedItemID == targetID {
+                    self.setLoadingAnimationActive(false)
                     self.loadTask = nil
                 }
             }

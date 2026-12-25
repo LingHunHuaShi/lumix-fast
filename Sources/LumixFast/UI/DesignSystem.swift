@@ -53,6 +53,8 @@ public enum GalleryGridColumns: Int, CaseIterable, Sendable {
     case eight = 8
 
     public static let defaultColumns: GalleryGridColumns = .four
+    public static let transferColumns: [GalleryGridColumns] = [.four, .eight]
+    public static let albumsColumns: [GalleryGridColumns] = [.one, .two, .four, .eight]
 
     public var title: String {
         switch self {
@@ -140,19 +142,38 @@ public enum GalleryAspectMode: String, CaseIterable, Sendable {
 public struct GalleryGridPreferences {
     private let columnsKey: String
     private let aspectKey: String
+    public let allowedColumns: [GalleryGridColumns]
 
-    public init(storageKey: String) {
+    public init(
+        storageKey: String,
+        allowedColumns: [GalleryGridColumns] = GalleryGridColumns.allCases
+    ) {
         self.columnsKey = "com.lumixfast.grid.columns.\(storageKey)"
         self.aspectKey = "com.lumixfast.grid.aspect.\(storageKey)"
+        self.allowedColumns = allowedColumns.isEmpty ? GalleryGridColumns.allCases : allowedColumns
     }
 
     public var columns: GalleryGridColumns {
         get {
             let raw = UserDefaults.standard.integer(forKey: columnsKey)
-            return GalleryGridColumns(rawValue: raw) ?? .defaultColumns
+            if let saved = GalleryGridColumns(rawValue: raw), allowedColumns.contains(saved) {
+                return saved
+            }
+            if allowedColumns.contains(.defaultColumns) {
+                return .defaultColumns
+            }
+            return allowedColumns[0]
         }
         nonmutating set {
-            UserDefaults.standard.set(newValue.rawValue, forKey: columnsKey)
+            let sanitized: GalleryGridColumns
+            if allowedColumns.contains(newValue) {
+                sanitized = newValue
+            } else if allowedColumns.contains(.defaultColumns) {
+                sanitized = .defaultColumns
+            } else {
+                sanitized = allowedColumns[0]
+            }
+            UserDefaults.standard.set(sanitized.rawValue, forKey: columnsKey)
         }
     }
 
@@ -256,14 +277,14 @@ public enum GalleryGridLayoutFactory {
 public final class GalleryPinchZoomHandler: NSObject, UIGestureRecognizerDelegate {
     private weak var collectionView: UICollectionView?
     private let includeDateHeaders: Bool
+    private let orderedTiers: [GalleryGridColumns]
     private let currentColumns: () -> GalleryGridColumns
     private let onApplyColumnsImmediate: (GalleryGridColumns) -> Void
     private let onPinchStateChanged: ((Bool) -> Void)?
     private let onInteractionEnded: (GalleryGridColumns) -> Void
 
     /// Calibrated so a single two-finger sweep from fingertips touching (~64pt) out to
-    /// ~80% of the screen diagonal traverses all 3 transitions (`8 <-> 4 <-> 2 <-> 1`)
-    /// symmetrically in both directions (~228pt/step on iPhone Pro, ~252pt/step on Pro Max).
+    /// ~80% of the screen diagonal traverses all transitions smoothly in both directions.
     private static let fullSweepDiagonalRatio: CGFloat = 0.80
     private static let baselineTouchSpan: CGFloat = 64
     private static let minFullSweepDistance: CGFloat = 240
@@ -280,9 +301,9 @@ public final class GalleryPinchZoomHandler: NSObject, UIGestureRecognizerDelegat
     }()
 
     private var isInteracting = false
-    private var liveLevel: Int = GalleryGridColumns.defaultColumns.levelIndex
-    private var startLevel: CGFloat = CGFloat(GalleryGridColumns.defaultColumns.levelIndex)
-    private var currentLevel: CGFloat = CGFloat(GalleryGridColumns.defaultColumns.levelIndex)
+    private var liveLevel: Int = 0
+    private var startLevel: CGFloat = 0
+    private var currentLevel: CGFloat = 0
     private var startSpan: CGFloat = 0
     private var startCentroidInHost: CGPoint = .zero
     private var lastCentroidOffset: CGPoint = .zero
@@ -304,11 +325,15 @@ public final class GalleryPinchZoomHandler: NSObject, UIGestureRecognizerDelegat
     public init(
         collectionView: UICollectionView,
         includeDateHeaders: Bool = true,
+        allowedColumns: [GalleryGridColumns] = GalleryGridColumns.allCases,
         currentColumns: @escaping () -> GalleryGridColumns,
         onApplyColumnsImmediate: @escaping (GalleryGridColumns) -> Void,
         onPinchStateChanged: ((Bool) -> Void)? = nil,
         onInteractionEnded: @escaping (GalleryGridColumns) -> Void
     ) {
+        let tiers = allowedColumns.isEmpty ? GalleryGridColumns.allCases : allowedColumns
+        // Order from densest (most columns = index 0) to largest (fewest columns = max index).
+        self.orderedTiers = tiers.sorted { $0.rawValue > $1.rawValue }
         self.collectionView = collectionView
         self.includeDateHeaders = includeDateHeaders
         self.currentColumns = currentColumns
@@ -317,7 +342,27 @@ public final class GalleryPinchZoomHandler: NSObject, UIGestureRecognizerDelegat
         self.onInteractionEnded = onInteractionEnded
         super.init()
 
+        let initialIdx = self.orderedTiers.firstIndex(of: currentColumns()) ?? 0
+        self.liveLevel = initialIdx
+        self.startLevel = CGFloat(initialIdx)
+        self.currentLevel = CGFloat(initialIdx)
+
         collectionView.addGestureRecognizer(pinchGesture)
+    }
+
+    private func tierIndex(for columns: GalleryGridColumns) -> Int {
+        if let exact = orderedTiers.firstIndex(of: columns) {
+            return exact
+        }
+        return orderedTiers.enumerated().min(by: {
+            abs($0.element.rawValue - columns.rawValue) < abs($1.element.rawValue - columns.rawValue)
+        })?.offset ?? 0
+    }
+
+    private func columns(forTierIndex index: Int) -> GalleryGridColumns {
+        guard !orderedTiers.isEmpty else { return .defaultColumns }
+        let clamped = max(0, min(orderedTiers.count - 1, index))
+        return orderedTiers[clamped]
     }
 
     /// Immediately finishes any in-flight dissolve or spring settle (e.g. if user picks columns from menu).
@@ -327,7 +372,7 @@ public final class GalleryPinchZoomHandler: NSObject, UIGestureRecognizerDelegat
         settleAnimator?.stopAnimation(true)
         settleAnimator = nil
         if let cv = collectionView {
-            let finalCols = GalleryGridColumns.fromLevelIndex(liveLevel)
+            let finalCols = columns(forTierIndex: liveLevel)
             restoreCollectionView(cv: cv, finalColumns: finalCols, notifyEnded: isInteracting)
         }
     }
@@ -380,7 +425,7 @@ public final class GalleryPinchZoomHandler: NSObject, UIGestureRecognizerDelegat
             }
 
             let startCols = currentColumns()
-            liveLevel = startCols.levelIndex
+            liveLevel = tierIndex(for: startCols)
             startLevel = CGFloat(liveLevel)
             currentLevel = startLevel
             startSpan = initialSpan
@@ -419,7 +464,7 @@ public final class GalleryPinchZoomHandler: NSObject, UIGestureRecognizerDelegat
             currentLevel = rawLevel
 
             // Switch discrete layout with a crisp 0.20s cross-dissolve whenever crossing ±0.52 of a step.
-            let maxLevel = GalleryGridColumns.allCases.count - 1
+            let maxLevel = max(0, orderedTiers.count - 1)
             var guardCount = 0
             while guardCount < 4 {
                 guardCount += 1
@@ -442,7 +487,7 @@ public final class GalleryPinchZoomHandler: NSObject, UIGestureRecognizerDelegat
 
             // Velocity-aware flick support on release if fingers were moving decisively toward next tier.
             if gesture.state == .ended {
-                let maxLevel = GalleryGridColumns.allCases.count - 1
+                let maxLevel = max(0, orderedTiers.count - 1)
                 let localDelta = currentLevel - CGFloat(liveLevel)
                 if localDelta > 0.16 && filteredLevelVelocity > 1.15 && liveLevel < maxLevel {
                     performThresholdCrossfade(to: liveLevel + 1, zoomingIn: true, cv: cv, host: host)
@@ -465,7 +510,7 @@ public final class GalleryPinchZoomHandler: NSObject, UIGestureRecognizerDelegat
         centroidOffset: CGPoint,
         cv: UICollectionView
     ) {
-        let maxLevel = GalleryGridColumns.allCases.count - 1
+        let maxLevel = max(0, orderedTiers.count - 1)
         let localDelta = rawLevel - CGFloat(liveLevel)
 
         let scale: CGFloat
@@ -473,13 +518,13 @@ public final class GalleryPinchZoomHandler: NSObject, UIGestureRecognizerDelegat
         let anchor: CGPoint
 
         if liveLevel == maxLevel && localDelta > 0 {
-            // Soft rubber-band stretch past 1-column maximum.
+            // Soft rubber-band stretch past maximum zoom tier.
             let damped = 0.19 * CGFloat(tanh(Double(localDelta / 0.55)))
             scale = pow(CGFloat(2.0), damped)
             clampToViewport = true
             anchor = liveAnchorCenter
         } else if liveLevel == 0 && localDelta < 0 {
-            // Soft rubber-band compress past 8-column minimum.
+            // Soft rubber-band compress past minimum zoom tier.
             let damped = 0.11 * CGFloat(tanh(Double(-localDelta / 0.55)))
             scale = pow(CGFloat(2.0), -damped)
             clampToViewport = false
@@ -536,7 +581,7 @@ public final class GalleryPinchZoomHandler: NSObject, UIGestureRecognizerDelegat
         }
 
         // Switch real collectionView immediately to the new column layout aligned to the anchor photo.
-        let nextCols = GalleryGridColumns.fromLevelIndex(nextLevel)
+        let nextCols = columns(forTierIndex: nextLevel)
         liveLevel = nextLevel
         onApplyColumnsImmediate(nextCols)
 
@@ -583,7 +628,7 @@ public final class GalleryPinchZoomHandler: NSObject, UIGestureRecognizerDelegat
         settleAnimator?.stopAnimation(true)
         settleAnimator = nil
 
-        let finalCols = GalleryGridColumns.fromLevelIndex(liveLevel)
+        let finalCols = columns(forTierIndex: liveLevel)
         if cv.transform == .identity {
             restoreCollectionView(cv: cv, finalColumns: finalCols, notifyEnded: true)
             return
@@ -649,8 +694,8 @@ public final class GalleryPinchZoomHandler: NSObject, UIGestureRecognizerDelegat
         let diag = hypot(max(host.bounds.width, 320), max(host.bounds.height, 480))
         let rawSweep = diag * Self.fullSweepDiagonalRatio - Self.baselineTouchSpan
         let fullSweep = min(Self.maxFullSweepDistance, max(Self.minFullSweepDistance, rawSweep))
-        let steps = CGFloat(max(1, GalleryGridColumns.allCases.count - 1))
-        return fullSweep / steps
+        let steps = CGFloat(max(1, orderedTiers.count - 1))
+        return min(220, max(150, fullSweep / steps))
     }
 
     private func anchorCenterInHost(for indexPath: IndexPath?, in cv: UICollectionView) -> CGPoint {
@@ -969,12 +1014,6 @@ public enum GalleryDateGrouping {
     private static let sameYearFormatter = DateFormatter()
     private static let otherYearFormatter = DateFormatter()
 
-    private static let dayKeyFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.dateFormat = "yyyy-MM-dd"
-        return f
-    }()
-
     private static func syncFormattersIfNeeded() {
         let locale = L10n.locale
         guard cachedLocaleId != locale.identifier else { return }
@@ -989,30 +1028,56 @@ public enum GalleryDateGrouping {
         guard !items.isEmpty else { return [] }
         syncFormattersIfNeeded()
         let calendar = Calendar.current
-        let currentYear = calendar.component(.year, from: Date())
+        let now = Date()
+        let todayComps = calendar.dateComponents([.year, .month, .day], from: now)
+        let currentYear = todayComps.year ?? 0
+        let todayStamp = currentYear * 10000 + (todayComps.month ?? 0) * 100 + (todayComps.day ?? 0)
+        let yesterdayComps = calendar.date(byAdding: .day, value: -1, to: now).map {
+            calendar.dateComponents([.year, .month, .day], from: $0)
+        }
+        let yesterdayStamp = (yesterdayComps?.year ?? 0) * 10000 + (yesterdayComps?.month ?? 0) * 100 + (yesterdayComps?.day ?? 0)
+        let unknownTitle = L10n.tr("albums.date.unknown")
+        let todayTitle = L10n.tr("albums.date.today")
+        let yesterdayTitle = L10n.tr("albums.date.yesterday")
 
         var orderedKeys: [String] = []
         var grouped: [String: [Item]] = [:]
         var titles: [String: String] = [:]
+        var dayCache: [Int: (key: String, title: String)] = [:]
 
         for item in items {
             let rawDate = dateOf(item)
             let key: String
             let title: String
             if let date = rawDate, date != .distantPast {
-                key = dayKeyFormatter.string(from: date)
-                if calendar.isDateInToday(date) {
-                    title = L10n.tr("albums.date.today")
-                } else if calendar.isDateInYesterday(date) {
-                    title = L10n.tr("albums.date.yesterday")
-                } else if calendar.component(.year, from: date) == currentYear {
-                    title = sameYearFormatter.string(from: date)
+                let comps = calendar.dateComponents([.year, .month, .day], from: date)
+                let y = comps.year ?? 0
+                let m = comps.month ?? 0
+                let d = comps.day ?? 0
+                let stamp = y * 10000 + m * 100 + d
+
+                if let cached = dayCache[stamp] {
+                    key = cached.key
+                    title = cached.title
                 } else {
-                    title = otherYearFormatter.string(from: date)
+                    let formattedKey = String(format: "%04d-%02d-%02d", y, m, d)
+                    let formattedTitle: String
+                    if stamp == todayStamp {
+                        formattedTitle = todayTitle
+                    } else if stamp == yesterdayStamp {
+                        formattedTitle = yesterdayTitle
+                    } else if y == currentYear {
+                        formattedTitle = sameYearFormatter.string(from: date)
+                    } else {
+                        formattedTitle = otherYearFormatter.string(from: date)
+                    }
+                    dayCache[stamp] = (formattedKey, formattedTitle)
+                    key = formattedKey
+                    title = formattedTitle
                 }
             } else {
                 key = "unknown"
-                title = L10n.tr("albums.date.unknown")
+                title = unknownTitle
             }
 
             if grouped[key] == nil {

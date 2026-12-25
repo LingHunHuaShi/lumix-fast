@@ -286,17 +286,19 @@ public final class USBPTPCameraSource: NSObject, CameraPhotoSource, @unchecked S
             self.demandController.beginActivity(priority: effectivePriority)
             defer { self.demandController.endActivity(priority: effectivePriority) }
 
-            guard let file = self.preferredICFile(for: item, preferJPG: true) else {
+            let mscFile = self.preferredICFile(for: item, preferJPG: false)
+            let ptpFile = self.preferredICFile(for: item, preferJPG: true)
+            guard mscFile != nil || ptpFile != nil else {
                 throw CameraSourceError.resourceUnavailable(item.primaryFilename)
             }
 
             let t0 = Date()
-            let filename = file.name ?? item.primaryFilename
 
             // Fast path (iOS 17+ Mass Storage — Lumix PC(Storage) & SD readers):
-            // Request direct kernel filesystem URL, then read ONLY 64 KB (JPG) or ~80 KB (RW2 Tag 0x002E)!
-            if let fileURL = await self.requestDirectFileURLIfSupported(for: file) {
+            // Prefer RW2 so Tag 0x002E embedded JPEG yields crisp 360px thumbnails with minimal USB reads.
+            if let mscFile, let fileURL = await self.requestDirectFileURLIfSupported(for: mscFile) {
                 try Task.checkCancellation()
+                let mscFilename = mscFile.name ?? item.primaryFilename
                 let prio: TaskPriority = effectivePriority >= .visibleThumbnail ? .userInitiated : .utility
                 let extracted: (image: UIImage, methodTag: String, exifOrientation: Int)? = await Task.detached(priority: prio) {
                     let scoped = fileURL.startAccessingSecurityScopedResource()
@@ -309,7 +311,7 @@ public final class USBPTPCameraSource: NSObject, CameraPhotoSource, @unchecked S
 
                 if let extracted {
                     self.logThumbPerf(
-                        filename: filename,
+                        filename: mscFilename,
                         image: extracted.image,
                         bytes: nil,
                         tag: "msc-\(extracted.methodTag),orient=\(extracted.exifOrientation)",
@@ -321,6 +323,10 @@ public final class USBPTPCameraSource: NSObject, CameraPhotoSource, @unchecked S
 
             // Fallback (pure PTP cameras): pass `options: nil` so ImageCaptureCore returns native fast GetThumb (~10 KB)
             // WITHOUT reading or downsampling the full 10-30 MB file, and apply `file.orientation` from IC!
+            guard let file = ptpFile ?? mscFile else {
+                throw CameraSourceError.resourceUnavailable(item.primaryFilename)
+            }
+            let filename = file.name ?? item.primaryFilename
             try Task.checkCancellation()
             let data = try await self.fetchICThumbnailData(for: file, options: nil, fallbackName: item.primaryFilename)
             let icOrientation = Int(file.orientation.rawValue)

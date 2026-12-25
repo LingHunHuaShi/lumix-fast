@@ -8,6 +8,9 @@ public final class AppDelegate: UIResponder, UIApplicationDelegate {
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
         DebugLogger.shared.info("App", "LumixFast 启动 (UIKit 原生双链路版)")
+        Task.detached(priority: .background) {
+            TransferCoordinator.cleanupStaleTemporaryDirectories()
+        }
         return true
     }
 

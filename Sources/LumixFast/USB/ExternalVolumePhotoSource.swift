@@ -52,9 +52,9 @@ public final class ExternalVolumePhotoSource: CameraPhotoSource, @unchecked Send
         releaseCurrentScope()
     }
 
-    /// Attaches a user-selected folder URL (from `UIDocumentPickerViewController` with `.folder` UTType)
-    /// and immediately scans photos.
-    public func attachFolder(url: URL) async throws -> [CameraPhotoItem] {
+    /// Mounts a user-selected folder URL immediately without blocking on directory traversal,
+    /// allowing the gallery to appear right away and stream shimmer placeholders into real items.
+    public func mountFolder(url: URL) {
         thumbCoalescer.cancelAll(below: .activeTransfer)
         previewCoalescer.cancelAll(below: .activeTransfer)
         releaseCurrentScope()
@@ -63,12 +63,10 @@ public final class ExternalVolumePhotoSource: CameraPhotoSource, @unchecked Send
         lock.withLock {
             _rootURL = url
             _hasSecurityScope = started
+            _items = []
         }
 
         DebugLogger.shared.info("USBStorage", "已挂载外置目录: \(url.lastPathComponent) (securityScope=\(started))")
-        updateState(.connecting(detail: L10n.tr("source.usb_storage.scanning_folder", url.lastPathComponent)))
-
-        let scanned = try await refreshPhotoList()
         let status = CameraDeviceStatus(
             linkType: .usbStorage,
             modelName: L10n.tr("source.usb_storage.model_name"),
@@ -78,11 +76,17 @@ public final class ExternalVolumePhotoSource: CameraPhotoSource, @unchecked Send
             currentSlot: nil,
             sd1Inserted: true,
             sd2Inserted: false,
-            totalContentCount: scanned.count,
+            totalContentCount: nil,
             endpointDescription: url.path
         )
         updateState(.connected(status))
-        return scanned
+    }
+
+    /// Attaches a user-selected folder URL (from `UIDocumentPickerViewController` with `.folder` UTType)
+    /// and immediately scans photos.
+    public func attachFolder(url: URL) async throws -> [CameraPhotoItem] {
+        mountFolder(url: url)
+        return try await refreshPhotoList()
     }
 
     public func connect() async throws {
@@ -117,19 +121,38 @@ public final class ExternalVolumePhotoSource: CameraPhotoSource, @unchecked Send
         )
         defer { onLoadingProgress?(.idle) }
 
+        final class TotalCountBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var _value: Int?
+            func set(_ v: Int?) { lock.withLock { _value = v } }
+            func get() -> Int? { lock.withLock { _value } }
+        }
+
+        let knownTotal = TotalCountBox()
         let progressCb = onLoadingProgress
         let itemsCb = onItemsUpdated
 
         let items = try await Task.detached(priority: .userInitiated) {
             try Self.scanFolderNewestFirst(
                 rootURL: rootURL,
+                onTotalCountKnown: { total in
+                    knownTotal.set(total > 0 ? total : nil)
+                    progressCb?(
+                        CatalogLoadingProgress(
+                            isLoading: true,
+                            loadedCount: 0,
+                            totalCount: total > 0 ? total : nil,
+                            message: L10n.tr("source.usb_storage.scanning_latest")
+                        )
+                    )
+                },
                 onPartialReady: { partial in
                     itemsCb?(partial)
                     progressCb?(
                         CatalogLoadingProgress(
                             isLoading: true,
                             loadedCount: partial.count,
-                            totalCount: nil,
+                            totalCount: knownTotal.get(),
                             message: nil
                         )
                     )
@@ -137,9 +160,27 @@ public final class ExternalVolumePhotoSource: CameraPhotoSource, @unchecked Send
             )
         }.value
 
-        lock.withLock {
+        let existingStatus: CameraDeviceStatus? = lock.withLock {
             _items = items
+            if case .connected(let status) = _state {
+                return status
+            }
+            return nil
         }
+
+        let status = CameraDeviceStatus(
+            linkType: .usbStorage,
+            modelName: existingStatus?.modelName ?? L10n.tr("source.usb_storage.model_name"),
+            friendlyName: existingStatus?.friendlyName ?? rootURL.lastPathComponent,
+            firmwareVersion: existingStatus?.firmwareVersion,
+            batteryText: existingStatus?.batteryText,
+            currentSlot: existingStatus?.currentSlot,
+            sd1Inserted: existingStatus?.sd1Inserted ?? true,
+            sd2Inserted: existingStatus?.sd2Inserted ?? false,
+            totalContentCount: items.count,
+            endpointDescription: existingStatus?.endpointDescription ?? rootURL.path
+        )
+        updateState(.connected(status))
 
         DebugLogger.shared.info("USBStorage", "外置目录扫描完成(新->旧): 共 \(items.count) 项")
         onItemsUpdated?(items)
@@ -200,7 +241,7 @@ public final class ExternalVolumePhotoSource: CameraPhotoSource, @unchecked Send
             self.demandController.beginActivity(priority: effectivePriority)
             defer { self.demandController.endActivity(priority: effectivePriority) }
 
-            let targetURL = item.jpgResource?.url ?? item.rawResource?.url
+            let targetURL = item.rawResource?.url ?? item.jpgResource?.url
             if targetURL == nil, let videoURL = item.videoResource?.url {
                 if let videoThumb = await Self.extractVideoThumbnail(
                     from: videoURL,
@@ -474,6 +515,7 @@ public final class ExternalVolumePhotoSource: CameraPhotoSource, @unchecked Send
 
     private static func scanFolderNewestFirst(
         rootURL: URL,
+        onTotalCountKnown: (@Sendable (Int) -> Void)?,
         onPartialReady: (@Sendable ([CameraPhotoItem]) -> Void)?
     ) throws -> [CameraPhotoItem] {
         let fm = FileManager.default
@@ -485,32 +527,86 @@ public final class ExternalVolumePhotoSource: CameraPhotoSource, @unchecked Send
             }
         }
 
-        // Order top-level DCIM subdirectories DESCENDING (e.g. 102_PANA -> 101_PANA -> 100_PANA)
-        // so the newest camera folder is scanned and displayed FIRST!
-        let topEntries = (try? fm.contentsOfDirectory(
-            at: scanRoot,
-            includingPropertiesForKeys: [.isDirectoryKey, .contentModificationDateKey],
-            options: [.skipsHiddenFiles]
-        )) ?? []
+        let supportedExts: Set<String> = ["JPG", "JPEG", "RW2", "DNG", "MP4", "MOV"]
 
-        var subdirs: [URL] = []
-        var rootFiles: [URL] = []
-        for entry in topEntries {
-            let isDir = (try? entry.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
-            if isDir {
-                subdirs.append(entry)
-            } else {
-                rootFiles.append(entry)
+        func isSupportedMedia(_ url: URL) -> Bool {
+            let name = url.lastPathComponent
+            if name.hasPrefix("._") { return false }
+            return supportedExts.contains(url.pathExtension.uppercased())
+        }
+
+        func sortFoldersDescending(_ dirs: [URL]) -> [URL] {
+            dirs.sorted { lhs, rhs in
+                let lName = lhs.lastPathComponent.uppercased()
+                let rName = rhs.lastPathComponent.uppercased()
+                if lName != rName { return lName > rName }
+                let ld = (try? lhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                let rd = (try? rhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                return ld > rd
             }
         }
-        subdirs.sort { lhs, rhs in
-            let lName = lhs.lastPathComponent.uppercased()
-            let rName = rhs.lastPathComponent.uppercased()
-            if lName != rName { return lName > rName }
-            let ld = (try? lhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-            let rd = (try? rhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-            return ld > rd
+
+        func sortFilesDescending(_ urls: [URL]) -> [URL] {
+            urls.sorted { lhs, rhs in
+                let lName = lhs.lastPathComponent.uppercased()
+                let rName = rhs.lastPathComponent.uppercased()
+                let lStem = (lName as NSString).deletingPathExtension
+                let rStem = (rName as NSString).deletingPathExtension
+                if lStem != rStem { return lStem > rStem }
+                return lName > rName
+            }
         }
+
+        // Collect all media URLs grouped by folder in descending folder + descending (stem, filename) order
+        var orderedFolders: [(folderKey: String, urls: [URL])] = []
+        let dirKeys: [URLResourceKey] = [.isDirectoryKey, .contentModificationDateKey]
+
+        func collectFolder(_ dir: URL, depth: Int) throws {
+            try Task.checkCancellation()
+            let entries = (try? fm.contentsOfDirectory(
+                at: dir,
+                includingPropertiesForKeys: dirKeys,
+                options: [.skipsHiddenFiles]
+            )) ?? []
+
+            var subdirs: [URL] = []
+            var files: [URL] = []
+            for entry in entries {
+                let isDir = (try? entry.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
+                if isDir {
+                    if depth < 4 {
+                        subdirs.append(entry)
+                    }
+                } else if isSupportedMedia(entry) {
+                    files.append(entry)
+                }
+            }
+
+            if !subdirs.isEmpty {
+                for sub in sortFoldersDescending(subdirs) {
+                    try collectFolder(sub, depth: depth + 1)
+                }
+            }
+            if !files.isEmpty {
+                orderedFolders.append((
+                    folderKey: dir.lastPathComponent.uppercased(),
+                    urls: sortFilesDescending(files)
+                ))
+            }
+        }
+
+        try collectFolder(scanRoot, depth: 0)
+
+        // Quickly count distinct (folderKey, stem) pairs before per-file stat syscalls so the UI lays out exact placeholders immediately.
+        var stemSet = Set<String>()
+        for folder in orderedFolders {
+            for url in folder.urls {
+                let stem = (url.lastPathComponent as NSString).deletingPathExtension.uppercased()
+                stemSet.insert("\(folder.folderKey)/\(stem)")
+            }
+        }
+        let totalStems = stemSet.count
+        onTotalCountKnown?(totalStems)
 
         let keys: Set<URLResourceKey> = [
             .isRegularFileKey,
@@ -520,23 +616,15 @@ public final class ExternalVolumePhotoSource: CameraPhotoSource, @unchecked Send
         ]
 
         var groups: [String: PendingGroup] = [:]
+        groups.reserveCapacity(totalStems)
 
-        func ingest(fileURL: URL) {
+        func ingest(fileURL: URL, folderKey: String, stem: String, groupKey: String) {
             guard let values = try? fileURL.resourceValues(forKeys: keys),
                   values.isRegularFile == true else {
                 return
             }
             let filename = fileURL.lastPathComponent
-            if filename.hasPrefix("._") { return }
-
             let ext = fileURL.pathExtension.uppercased()
-            guard ext == "JPG" || ext == "JPEG" || ext == "RW2" || ext == "DNG" || ext == "MP4" || ext == "MOV" else {
-                return
-            }
-
-            let stem = (filename as NSString).deletingPathExtension.uppercased()
-            let folderKey = fileURL.deletingLastPathComponent().lastPathComponent.uppercased()
-            let groupKey = "\(folderKey)/\(stem)"
             let size = Int64(values.fileSize ?? 0)
             let fileDate = values.creationDate ?? values.contentModificationDate
 
@@ -564,31 +652,36 @@ public final class ExternalVolumePhotoSource: CameraPhotoSource, @unchecked Send
             groups[groupKey] = entry
         }
 
-        // Scan newest folders first, emitting immediately after each folder if multiple folders exist
-        for (idx, dir) in subdirs.enumerated() {
-            try Task.checkCancellation()
-            if let enumerator = fm.enumerator(
-                at: dir,
-                includingPropertiesForKeys: Array(keys),
-                options: [.skipsHiddenFiles, .skipsPackageDescendants]
-            ) {
-                var visited = 0
-                for case let fileURL as URL in enumerator {
-                    visited += 1
-                    if visited % 128 == 0 {
-                        try Task.checkCancellation()
-                    }
-                    ingest(fileURL: fileURL)
-                }
-            }
-            if subdirs.count > 1 && idx < subdirs.count - 1 && !groups.isEmpty {
-                onPartialReady?(buildSortedItems(from: groups))
-            }
-        }
+        var currentGroupKey: String?
+        var completedStems = 0
+        var lastEmittedCount = 0
+        var lastEmitTime = Date()
+        var visited = 0
 
-        for fileURL in rootFiles {
-            try Task.checkCancellation()
-            ingest(fileURL: fileURL)
+        for folder in orderedFolders {
+            for fileURL in folder.urls {
+                visited += 1
+                if visited % 128 == 0 {
+                    try Task.checkCancellation()
+                }
+                let stem = (fileURL.lastPathComponent as NSString).deletingPathExtension.uppercased()
+                let groupKey = "\(folder.folderKey)/\(stem)"
+
+                if let prev = currentGroupKey, prev != groupKey {
+                    completedStems += 1
+                    let shouldEmitFirst = (lastEmittedCount == 0 && completedStems >= 20)
+                    let shouldEmitNext = (lastEmittedCount > 0
+                        && (completedStems - lastEmittedCount) >= 100
+                        && Date().timeIntervalSince(lastEmitTime) >= 0.12)
+                    if shouldEmitFirst || shouldEmitNext {
+                        onPartialReady?(buildSortedItems(from: groups))
+                        lastEmittedCount = completedStems
+                        lastEmitTime = Date()
+                    }
+                }
+                currentGroupKey = groupKey
+                ingest(fileURL: fileURL, folderKey: folder.folderKey, stem: stem, groupKey: groupKey)
+            }
         }
 
         return buildSortedItems(from: groups)

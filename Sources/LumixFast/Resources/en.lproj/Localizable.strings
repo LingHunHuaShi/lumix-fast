@@ -717,3 +717,5 @@
 "help.usb.sec_speed" = "High-Speed Transfer Tips";
 "help.usb.speed_title" = "Use USB 3.0 / 10Gbps Cable or UHS-II Reader";
 "help.usb.speed_detail" = "\"Direct SD Card / Volume\" reaches 150–260 MB/s with a UHS-II reader and is strictly read-only.";
+"gallery.placeholder.syncing_latest" = "Syncing Latest Photos";
+"gallery.placeholder.loading_more" = "Loading More";

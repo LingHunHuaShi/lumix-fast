@@ -1,4 +1,5 @@
 import Foundation
+import UIKit
 
 /// Coordinates high-speed decoupled producer-consumer batch transfers from any `CameraPhotoSource`
 /// into `PHPhotoLibrary`:
@@ -23,6 +24,34 @@ public actor TransferCoordinator {
 
     public func cancelCurrentBatch() {
         activeTask?.cancel()
+    }
+
+    public nonisolated static func cleanupStaleTemporaryDirectories() {
+        let fm = FileManager.default
+        let tempRoot = fm.temporaryDirectory
+        let subdirs = [
+            "LumixFastDownloads",
+            "LumixFastLabDownloads",
+            "LumixFastUSBDownloads",
+            "LumixFastUSBStage",
+            "LumixFastShareStage"
+        ]
+        var removedCount = 0
+        for name in subdirs {
+            let dirURL = tempRoot.appendingPathComponent(name, isDirectory: true)
+            guard fm.fileExists(atPath: dirURL.path),
+                  let entries = try? fm.contentsOfDirectory(at: dirURL, includingPropertiesForKeys: nil) else {
+                continue
+            }
+            for entry in entries {
+                if (try? fm.removeItem(at: entry)) != nil {
+                    removedCount += 1
+                }
+            }
+        }
+        if removedCount > 0 {
+            DebugLogger.shared.info("Storage", "启动时清理残留临时传输文件: \(removedCount) 项")
+        }
     }
 
     public func importBatch(
@@ -51,8 +80,20 @@ public actor TransferCoordinator {
                 )
             }
 
+            let bgLease = await MainActor.run { () -> BackgroundTaskLease in
+                let lease = BackgroundTaskLease()
+                lease.begin(name: "com.lumixfast.transfer.batch")
+                return lease
+            }
+            defer {
+                Task { @MainActor in
+                    bgLease.end()
+                }
+            }
+
+            let allSizesKnown = items.allSatisfy { $0.totalBytes(for: preference) > 0 }
             let totalBytes = items.reduce(Int64(0)) { $0 + $1.totalBytes(for: preference) }
-            let tracker = SpeedProgressTracker(totalItems: items.count, totalBytes: totalBytes)
+            let tracker = SpeedProgressTracker(totalItems: items.count, totalBytes: totalBytes, allItemSizesKnown: allSizesKnown)
             let startDate = Date()
             let concurrency = max(1, source.optimalTransferConcurrency)
 
@@ -209,6 +250,29 @@ public actor TransferCoordinator {
                 try? fm.removeItem(at: url)
             }
         }
+    }
+}
+
+@MainActor
+private final class BackgroundTaskLease {
+    private var id: UIBackgroundTaskIdentifier = .invalid
+
+    init() {}
+
+    func begin(name: String) {
+        guard id == .invalid else { return }
+        id = UIApplication.shared.beginBackgroundTask(withName: name) { [weak self] in
+            MainActor.assumeIsolated {
+                self?.end()
+            }
+        }
+    }
+
+    func end() {
+        guard id != .invalid else { return }
+        let current = id
+        id = .invalid
+        UIApplication.shared.endBackgroundTask(current)
     }
 }
 
@@ -428,6 +492,7 @@ private final class SpeedProgressTracker: @unchecked Sendable {
     private let lock = NSLock()
     private let totalItems: Int
     private let totalBytes: Int64
+    private let allItemSizesKnown: Bool
     private var completedItems = 0
     private var failedCount = 0
     private var bytesTransferred: Int64 = 0
@@ -437,9 +502,10 @@ private final class SpeedProgressTracker: @unchecked Sendable {
     private var rollingBytesSum: Int64 = 0
     private var lastEmitTime = Date.distantPast
 
-    init(totalItems: Int, totalBytes: Int64) {
+    init(totalItems: Int, totalBytes: Int64, allItemSizesKnown: Bool = true) {
         self.totalItems = totalItems
         self.totalBytes = totalBytes
+        self.allItemSizesKnown = allItemSizesKnown
     }
 
     func beginItem(filename: String) -> TransferProgressSnapshot {
@@ -519,7 +585,8 @@ private final class SpeedProgressTracker: @unchecked Sendable {
             totalBytes: totalBytes,
             currentSpeedBytesPerSecond: rollingSpeedLocked(now: now),
             currentFilename: currentFilename,
-            failedCount: failedCount
+            failedCount: failedCount,
+            allItemSizesKnown: allItemSizesKnown
         )
     }
 }

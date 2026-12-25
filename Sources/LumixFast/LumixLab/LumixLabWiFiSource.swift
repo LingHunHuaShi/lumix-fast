@@ -73,7 +73,7 @@ public final class LumixLabWiFiSource: CameraPhotoSource, @unchecked Sendable {
         let uuid = LumixLabStore.persistentClientUUID()
         self.clientUUID = uuid
         self.bleManager = LumixLabBLEManager(clientUUID: uuid)
-        self.thumbPool = PriorityPermitPool(value: 2, demandController: demandController)
+        self.thumbPool = PriorityPermitPool(value: 3, demandController: demandController)
         self.previewPool = PriorityPermitPool(value: 1, demandController: demandController)
         self.transferPool = PriorityPermitPool(value: 1, demandController: demandController)
 
@@ -341,7 +341,7 @@ public final class LumixLabWiFiSource: CameraPhotoSource, @unchecked Sendable {
             CatalogLoadingProgress(isLoading: true, loadedCount: 0, totalCount: totalCount, message: L10n.tr("source.lab.loading_latest"))
         )
 
-        let firstPageSize = 20
+        let firstPageSize = 12
         let firstStart = max(0, totalCount - firstPageSize)
         let firstLimit = totalCount - firstStart
         let rawFirstPage = try await httpsClient.fetchGalleryInfo(startIndex: firstStart, limit: firstLimit)
@@ -458,10 +458,12 @@ public final class LumixLabWiFiSource: CameraPhotoSource, @unchecked Sendable {
         ) { [weak self] in
             guard let self else { throw CameraSourceError.cancelled }
             let data = try await self.loadThumbnailData(for: item, highPriority: highPriority)
+            let fallbackOrient = self.stateLock.withLock { self._labItemsByID[item.id]?.orientation }
             let img = await Task.detached(priority: highPriority ? .userInitiated : .utility) {
                 guard let decoded = ImageThumbnailCache.decodeImage(
                     from: data,
-                    maxPixelSize: ThumbnailTier.listMaxPixelSize
+                    maxPixelSize: ThumbnailTier.listMaxPixelSize,
+                    fallbackEXIFOrientation: fallbackOrient
                 ) else {
                     return nil as UIImage?
                 }
@@ -952,11 +954,11 @@ public final class LumixLabWiFiSource: CameraPhotoSource, @unchecked Sendable {
         var cursor = initialCursor
         var items = seedItems
         var map = seedMap
-        let pageSize = 24
+        let pageSize = 12
 
         while cursor > 0 && !Task.isCancelled {
             do {
-                try await demandController.waitUntilCatalogBackgroundReady(quietMillis: 220)
+                try await demandController.waitUntilCatalogBackgroundReady(quietMillis: 120)
                 let start = max(0, cursor - pageSize)
                 let limit = cursor - start
                 guard limit > 0 else { break }

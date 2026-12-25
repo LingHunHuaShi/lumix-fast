@@ -67,8 +67,18 @@ public final class CameraSessionHub {
 public extension UIViewController {
     /// Displays a transient native Liquid Glass capsule toast cleanly pinned beneath the navigation bar.
     func showGlassToast(_ message: String) {
+        let toastTag = 0x4C58_5453
         let hostView: UIView = view
+        for old in hostView.subviews where old.tag == toastTag {
+            old.tag = 0
+            UIView.animate(withDuration: 0.15) {
+                old.alpha = 0
+            } completion: { _ in
+                old.removeFromSuperview()
+            }
+        }
         let toastGlass = GlassView(style: .regular, shape: .capsule)
+        toastGlass.tag = toastTag
         toastGlass.isUserInteractionEnabled = false
         toastGlass.alpha = 0
         toastGlass.transform = CGAffineTransform(translationX: 0, y: -10).scaledBy(x: 0.94, y: 0.94)
