@@ -14,6 +14,102 @@ import UIKit
 ///    paired with embedded step-by-step UI guidance.
 /// 3. HTTPS `:443` JSON REST catalog streaming, dual SD slot switching (S5M2/G9II/GH7/S1II), letterbox-trimmed
 ///    thumbnails, full-screen previews, and 4 MiB `Range` chunked downloads integrated with `PriorityDemandController`.
+/// Generation-safe gate holding grid thumbnail fetches until the fast (~1s) JSON catalog stream completes
+/// so a hanging thumbnail item cannot wedge S5M2's HTTPD threads before all catalog pages are retrieved.
+private final class CatalogPhaseGate: @unchecked Sendable {
+    private struct Waiter {
+        let continuation: CheckedContinuation<Void, Error>
+        var timeoutTask: Task<Void, Never>?
+    }
+
+    private let lock = NSLock()
+    private var isOpen = true
+    private var generation: UInt64 = 0
+    private var waiters: [UUID: Waiter] = [:]
+
+    func closeForNewGeneration() -> UInt64 {
+        lock.withLock {
+            generation &+= 1
+            isOpen = false
+            return generation
+        }
+    }
+
+    func open(ifGeneration expected: UInt64) {
+        let entries = lock.withLock { () -> [Waiter] in
+            guard generation == expected, !isOpen else { return [] }
+            isOpen = true
+            let list = Array(waiters.values)
+            waiters.removeAll()
+            return list
+        }
+        for entry in entries {
+            entry.timeoutTask?.cancel()
+            entry.continuation.resume()
+        }
+    }
+
+    func openAll() {
+        let entries = lock.withLock { () -> [Waiter] in
+            generation &+= 1
+            isOpen = true
+            let list = Array(waiters.values)
+            waiters.removeAll()
+            return list
+        }
+        for entry in entries {
+            entry.timeoutTask?.cancel()
+            entry.continuation.resume()
+        }
+    }
+
+    func waitUntilOpen(maxWaitNanoseconds: UInt64 = 8_000_000_000) async throws {
+        try Task.checkCancellation()
+        if lock.withLock({ isOpen }) {
+            return
+        }
+        let id = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                let outcome: Int = lock.withLock {
+                    if Task.isCancelled { return -1 }
+                    if isOpen { return 1 }
+                    waiters[id] = Waiter(continuation: continuation, timeoutTask: nil)
+                    return 0
+                }
+                if outcome == 1 {
+                    continuation.resume()
+                    return
+                }
+                if outcome == -1 {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                let timeout = Task.detached(priority: .utility) { [weak self] in
+                    try? await Task.sleep(nanoseconds: maxWaitNanoseconds)
+                    guard !Task.isCancelled, let self else { return }
+                    let entry = self.lock.withLock { self.waiters.removeValue(forKey: id) }
+                    entry?.continuation.resume()
+                }
+                let shouldCancelTimeout = lock.withLock { () -> Bool in
+                    if waiters[id] != nil {
+                        waiters[id]?.timeoutTask = timeout
+                        return false
+                    }
+                    return true
+                }
+                if shouldCancelTimeout {
+                    timeout.cancel()
+                }
+            }
+        } onCancel: {
+            let entry = self.lock.withLock { self.waiters.removeValue(forKey: id) }
+            entry?.timeoutTask?.cancel()
+            entry?.continuation.resume(throwing: CancellationError())
+        }
+    }
+}
+
 public final class LumixLabWiFiSource: CameraPhotoSource, @unchecked Sendable {
     public let linkType: CameraLinkType = .wifi
     public var optimalTransferConcurrency: Int { 1 }
@@ -27,6 +123,7 @@ public final class LumixLabWiFiSource: CameraPhotoSource, @unchecked Sendable {
 
     private let httpsClient = LumixLabHTTPSClient()
     private let demandController = PriorityDemandController()
+    private let catalogPhaseGate = CatalogPhaseGate()
     private let thumbPool: PriorityPermitPool
     private let previewPool: PriorityPermitPool
     private let transferPool: PriorityPermitPool
@@ -45,6 +142,8 @@ public final class LumixLabWiFiSource: CameraPhotoSource, @unchecked Sendable {
     private var _appliedHotspotSSID: String?
     private var _cachedCatalogItems: [CameraPhotoItem] = []
     private var _labItemsByID: [String: LumixLabGalleryItem] = [:]
+    private var _quarantinedThumbnailKeys: Set<String> = []
+    private var _cameraUsesExplicitThumbCategory1 = false
     private var _catalogStreamTask: Task<Void, Never>?
     private var _hotspotMonitorTask: Task<Void, Never>?
     private var _pathMonitor: NWPathMonitor?
@@ -256,6 +355,7 @@ public final class LumixLabWiFiSource: CameraPhotoSource, @unchecked Sendable {
 
     public func disconnect() async {
         cancelCatalogStream()
+        catalogPhaseGate.openAll()
         thumbCoalescer.cancelAll(below: .activeTransfer)
         previewCoalescer.cancelAll(below: .activeTransfer)
         setPreviewPriorityActive(false)
@@ -310,6 +410,14 @@ public final class LumixLabWiFiSource: CameraPhotoSource, @unchecked Sendable {
         }
 
         cancelCatalogStream()
+        let catalogGen = catalogPhaseGate.closeForNewGeneration()
+        var handedGateToStream = false
+        defer {
+            if !handedGateToStream {
+                catalogPhaseGate.open(ifGeneration: catalogGen)
+            }
+        }
+
         thumbCoalescer.cancelAll(below: .visibleThumbnail)
         onLoadingProgress?(
             CatalogLoadingProgress(isLoading: true, loadedCount: 0, totalCount: nil, message: L10n.tr("source.lab.loading_catalog"))
@@ -356,6 +464,8 @@ public final class LumixLabWiFiSource: CameraPhotoSource, @unchecked Sendable {
             stateLock.withLock {
                 _cachedCatalogItems = []
                 _labItemsByID = [:]
+                _quarantinedThumbnailKeys.removeAll()
+                _cameraUsesExplicitThumbCategory1 = false
             }
             onItemsUpdated?([])
             onLoadingProgress?(.idle)
@@ -373,13 +483,12 @@ public final class LumixLabWiFiSource: CameraPhotoSource, @unchecked Sendable {
         let sortedFirst = Self.sortedNewestFirst(rawFirstPage)
 
         var labMap: [String: LumixLabGalleryItem] = [:]
-        var photoItems: [CameraPhotoItem] = []
-        photoItems.reserveCapacity(sortedFirst.count)
-        for raw in sortedFirst {
-            let converted = raw.toCameraPhotoItem()
-            labMap[converted.id] = raw
-            photoItems.append(converted)
+        var loggedSpecialCount = 0
+        stateLock.withLock {
+            _quarantinedThumbnailKeys.removeAll()
+            _cameraUsesExplicitThumbCategory1 = false
         }
+        let photoItems = ingestGalleryItems(sortedFirst, into: &labMap, loggedSpecialCount: &loggedSpecialCount)
 
         stateLock.withLock {
             _cachedCatalogItems = photoItems
@@ -393,12 +502,16 @@ public final class LumixLabWiFiSource: CameraPhotoSource, @unchecked Sendable {
             )
             let seedItems = photoItems
             let seedMap = labMap
+            let seedSpecialCount = loggedSpecialCount
+            handedGateToStream = true
             let task = Task<Void, Never> { [weak self] in
                 await self?.streamRemainingPages(
                     initialCursor: firstStart,
                     totalCount: totalCount,
                     seedItems: seedItems,
-                    seedMap: seedMap
+                    seedMap: seedMap,
+                    initialLoggedSpecialCount: seedSpecialCount,
+                    catalogGeneration: catalogGen
                 )
             }
             stateLock.withLock { _catalogStreamTask = task }
@@ -414,6 +527,7 @@ public final class LumixLabWiFiSource: CameraPhotoSource, @unchecked Sendable {
             throw CameraSourceError.notConnected
         }
         cancelCatalogStream()
+        catalogPhaseGate.openAll()
         let slotName = (slot == .sd1) ? "SD1" : "SD2"
         try await httpsClient.setCurrentSD(slotName)
 
@@ -422,6 +536,8 @@ public final class LumixLabWiFiSource: CameraPhotoSource, @unchecked Sendable {
             _confirmedRemoteSlot = slot
             _cachedCatalogItems = []
             _labItemsByID = [:]
+            _quarantinedThumbnailKeys.removeAll()
+            _cameraUsesExplicitThumbCategory1 = false
             guard let prev = _latestDeviceStatus else { return nil }
             let next = CameraDeviceStatus(
                 linkType: prev.linkType,
@@ -444,17 +560,83 @@ public final class LumixLabWiFiSource: CameraPhotoSource, @unchecked Sendable {
         }
     }
 
+    private func ingestGalleryItems(
+        _ rawList: [LumixLabGalleryItem],
+        into map: inout [String: LumixLabGalleryItem],
+        loggedSpecialCount: inout Int
+    ) -> [CameraPhotoItem] {
+        var added: [CameraPhotoItem] = []
+        added.reserveCapacity(rawList.count)
+        var sawCat1 = false
+        for raw in rawList {
+            if raw.thumbnailCategory == 1 {
+                sawCat1 = true
+            }
+            let converted = raw.toCameraPhotoItem()
+            guard map[converted.id] == nil else { continue }
+            map[converted.id] = raw
+            added.append(converted)
+
+            let isUnusual = (raw.burstCount ?? 0) > 0
+                || (raw.burstType ?? 0) > 0
+                || (raw.thumbnailCategory != nil && raw.thumbnailCategory != 1 && raw.thumbnailCategory != 0)
+                || (raw.fileSize == 0 && (raw.rawSize ?? 0) == 0)
+            if isUnusual && loggedSpecialCount < 8 {
+                loggedSpecialCount += 1
+                DebugLogger.shared.info(
+                    "LabWiFi",
+                    "检测到特殊媒体条目: id=\(raw.imageID) file=\(raw.fileName ?? "nil") type=\(raw.type ?? -1) size=\(raw.fileSize ?? -1) rawSize=\(raw.rawSize ?? -1) thumbCat=\(raw.thumbnailCategory ?? -1) burstCount=\(raw.burstCount ?? -1) burstType=\(raw.burstType ?? -1) burstId=\(raw.burstID ?? "nil")"
+                )
+            }
+        }
+        if sawCat1 {
+            stateLock.withLock { _cameraUsesExplicitThumbCategory1 = true }
+        }
+        return added
+    }
+
     // MARK: - Thumbnails, Previews & Original Downloads
 
     public func loadThumbnailData(for item: CameraPhotoItem, highPriority: Bool) async throws -> Data {
+        try await catalogPhaseGate.waitUntilOpen()
         let priority: CameraWorkPriority = highPriority ? .visibleThumbnail : .thumbnailPrefetch
         let imageID = resolveImageID(for: item)
+        let (rawMeta, usesExplicitCat1) = stateLock.withLock {
+            (_labItemsByID[item.id], _cameraUsesExplicitThumbCategory1)
+        }
+        if (rawMeta?.fileSize == 0 && (rawMeta?.rawSize ?? 0) == 0) || (rawMeta?.thumbnailCategory ?? 1) < 0 {
+            throw CameraSourceError.resourceUnavailable(item.primaryFilename)
+        }
+
+        let category: Int
+        if let tc = rawMeta?.thumbnailCategory, tc > 1 {
+            category = tc
+        } else if rawMeta?.thumbnailCategory == 0 && usesExplicitCat1 {
+            category = 0
+        } else {
+            category = 1
+        }
+        let quarantineKey = "\(category):\(imageID)"
+        let alreadyQuarantined = stateLock.withLock { _quarantinedThumbnailKeys.contains(quarantineKey) }
+        if alreadyQuarantined {
+            throw CameraSourceError.resourceUnavailable(item.primaryFilename)
+        }
+        let burstID = rawMeta?.effectiveBurstID
+
         let effectivePriority = try await thumbPool.acquire(priority: priority, key: "lab-tn-\(item.id)")
         defer { thumbPool.release() }
         demandController.beginActivity(priority: effectivePriority)
         defer { demandController.endActivity(priority: effectivePriority) }
-        // Category 1 = grid thumbnail; MUST pass burstID = nil for main gallery grid items!
-        return try await httpsClient.fetchThumbnail(imageID: imageID, category: 1, burstID: nil)
+        do {
+            return try await httpsClient.fetchThumbnail(imageID: imageID, category: category, burstID: burstID)
+        } catch let err as LumixLabHTTPError where err.isTimeout {
+            _ = stateLock.withLock { _quarantinedThumbnailKeys.insert(quarantineKey) }
+            DebugLogger.shared.warn(
+                "LabWiFi",
+                "缩略图请求超时，已隔离该项避免阻塞相机: id=\(imageID) file=\(item.primaryFilename) type=\(rawMeta?.type ?? -1) size=\(rawMeta?.fileSize ?? -1) rawSize=\(rawMeta?.rawSize ?? -1) thumbCat=\(rawMeta?.thumbnailCategory ?? -1) burstCount=\(rawMeta?.burstCount ?? -1) burstType=\(rawMeta?.burstType ?? -1) burstId=\(rawMeta?.burstID ?? "nil")"
+            )
+            throw err
+        }
     }
 
     public func loadPreviewData(for item: CameraPhotoItem) async throws -> Data {
@@ -463,20 +645,47 @@ public final class LumixLabWiFiSource: CameraPhotoSource, @unchecked Sendable {
 
     private func loadPreviewData(for item: CameraPhotoItem, priority: CameraWorkPriority) async throws -> Data {
         let imageID = resolveImageID(for: item)
+        let rawMeta = stateLock.withLock { _labItemsByID[item.id] }
+        let burstID = rawMeta?.effectiveBurstID
+        let key0 = "0:\(imageID)"
+        let key1 = "1:\(imageID)"
+        let (q0, q1) = stateLock.withLock {
+            (_quarantinedThumbnailKeys.contains(key0), _quarantinedThumbnailKeys.contains(key1))
+        }
+        if q0 && q1 {
+            throw CameraSourceError.resourceUnavailable(item.primaryFilename)
+        }
+
         let effectivePriority = try await previewPool.acquire(priority: priority, key: "lab-pv-\(item.id)")
         defer { previewPool.release() }
         demandController.beginActivity(priority: effectivePriority)
         defer { demandController.endActivity(priority: effectivePriority) }
+
+        if !q0 {
+            do {
+                // Category 0 = high-resolution preview JPEG
+                return try await httpsClient.fetchThumbnail(imageID: imageID, category: 0, burstID: burstID)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch let err as LumixLabHTTPError where err.isLinkFailure {
+                throw err
+            } catch let err as LumixLabHTTPError where err.isTimeout {
+                _ = stateLock.withLock { _quarantinedThumbnailKeys.insert(key0) }
+                DebugLogger.shared.warn("LabWiFi", "预览图(cat=0)超时已隔离: id=\(imageID) file=\(item.primaryFilename)")
+                throw err
+            } catch {
+                // Fall through to category 1 if not quarantined
+            }
+        }
+        guard !q1 else {
+            throw CameraSourceError.resourceUnavailable(item.primaryFilename)
+        }
         do {
-            // Category 0 = high-resolution preview JPEG
-            return try await httpsClient.fetchThumbnail(imageID: imageID, category: 0, burstID: nil)
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch let err as LumixLabHTTPError where err.isLinkFailure {
+            return try await httpsClient.fetchThumbnail(imageID: imageID, category: 1, burstID: burstID)
+        } catch let err as LumixLabHTTPError where err.isTimeout {
+            _ = stateLock.withLock { _quarantinedThumbnailKeys.insert(key1) }
+            DebugLogger.shared.warn("LabWiFi", "预览回退缩略图(cat=1)超时已隔离: id=\(imageID) file=\(item.primaryFilename)")
             throw err
-        } catch {
-            // Fallback to standard thumbnail if camera lacks category 0 for this item
-            return try await httpsClient.fetchThumbnail(imageID: imageID, category: 1, burstID: nil)
         }
     }
 
@@ -620,7 +829,7 @@ public final class LumixLabWiFiSource: CameraPhotoSource, @unchecked Sendable {
                     imageID: imageID,
                     mediaType: targetType,
                     imageSize: .original,
-                    burstID: nil,
+                    burstID: rawMeta?.effectiveBurstID,
                     expectedSize: expected,
                     destination: dest,
                     onBytesProgress: onBytesProgress
@@ -636,7 +845,7 @@ public final class LumixLabWiFiSource: CameraPhotoSource, @unchecked Sendable {
                     imageID: imageID,
                     mediaType: .raw,
                     imageSize: .original,
-                    burstID: nil,
+                    burstID: rawMeta?.effectiveBurstID,
                     expectedSize: expected,
                     destination: dest,
                     onBytesProgress: onBytesProgress
@@ -653,7 +862,7 @@ public final class LumixLabWiFiSource: CameraPhotoSource, @unchecked Sendable {
                     imageID: imageID,
                     mediaType: targetType,
                     imageSize: .original,
-                    burstID: nil,
+                    burstID: rawMeta?.effectiveBurstID,
                     expectedSize: expected,
                     destination: dest,
                     onBytesProgress: onBytesProgress
@@ -985,58 +1194,64 @@ public final class LumixLabWiFiSource: CameraPhotoSource, @unchecked Sendable {
         initialCursor: Int,
         totalCount: Int,
         seedItems: [CameraPhotoItem],
-        seedMap: [String: LumixLabGalleryItem]
+        seedMap: [String: LumixLabGalleryItem],
+        initialLoggedSpecialCount: Int,
+        catalogGeneration: UInt64
     ) async {
+        defer {
+            catalogPhaseGate.open(ifGeneration: catalogGeneration)
+        }
+
         var cursor = initialCursor
         var items = seedItems
         var map = seedMap
+        var loggedSpecialCount = initialLoggedSpecialCount
         let defaultPageSize = 24
         var currentStepSize = defaultPageSize
         var consecutiveFailures = 0
         var skippedSlices = 0
-
-        // Let UIKit dequeue first-screen cells and register .visibleThumbnail requests first.
-        try? await Task.sleep(nanoseconds: 220_000_000)
+        var lastEmitUptime = ProcessInfo.processInfo.systemUptime
+        var hasPendingEmit = false
 
         while cursor > 0 && !Task.isCancelled {
+            while !Task.isCancelled && (demandController.isDemandActive(.transfer) || demandController.isDemandActive(.preview)) {
+                try? await Task.sleep(nanoseconds: 80_000_000)
+            }
+            if Task.isCancelled { return }
+
             let start = max(0, cursor - currentStepSize)
             let limit = cursor - start
             guard limit > 0 else { break }
 
             do {
-                try await demandController.waitUntilCatalogBackgroundReady(quietMillis: 160)
-                try Task.checkCancellation()
-
-                let page = try await httpsClient.fetchGalleryInfo(startIndex: start, limit: limit, highPriority: false)
+                let page = try await httpsClient.fetchGalleryInfo(startIndex: start, limit: limit, highPriority: true)
                 try Task.checkCancellation()
                 cursor = start
                 consecutiveFailures = 0
                 currentStepSize = defaultPageSize
 
                 let sorted = Self.sortedNewestFirst(page)
-                var added = false
-                for raw in sorted {
-                    let converted = raw.toCameraPhotoItem()
-                    if map[converted.id] == nil {
-                        map[converted.id] = raw
-                        items.append(converted)
-                        added = true
-                    }
-                }
-                if added {
+                let newlyAdded = ingestGalleryItems(sorted, into: &map, loggedSpecialCount: &loggedSpecialCount)
+                if !newlyAdded.isEmpty {
+                    items.append(contentsOf: newlyAdded)
+                    hasPendingEmit = true
                     let snapshot = items
                     let mapSnapshot = map
                     stateLock.withLock {
                         _cachedCatalogItems = snapshot
                         _labItemsByID = mapSnapshot
                     }
+                }
+
+                let now = ProcessInfo.processInfo.systemUptime
+                if hasPendingEmit && (cursor == 0 || now - lastEmitUptime >= 0.09) {
+                    hasPendingEmit = false
+                    lastEmitUptime = now
+                    let snapshot = items
                     onItemsUpdated?(snapshot)
                     onLoadingProgress?(
                         CatalogLoadingProgress(isLoading: cursor > 0, loadedCount: snapshot.count, totalCount: totalCount, message: nil)
                     )
-                }
-                if cursor > 0 {
-                    try? await Task.sleep(nanoseconds: 60_000_000)
                 }
             } catch is CancellationError {
                 return
@@ -1066,6 +1281,10 @@ public final class LumixLabWiFiSource: CameraPhotoSource, @unchecked Sendable {
             }
         }
         guard !Task.isCancelled else { return }
+        if hasPendingEmit {
+            let snapshot = items
+            onItemsUpdated?(snapshot)
+        }
         if cursor == 0 {
             DebugLogger.shared.info("LabWiFi", "后台完整目录加载完毕，共 \(items.count) 项")
         }
@@ -1082,10 +1301,13 @@ public final class LumixLabWiFiSource: CameraPhotoSource, @unchecked Sendable {
     }
 
     private func clearCatalogCache() {
+        catalogPhaseGate.openAll()
         stateLock.withLock {
             _confirmedRemoteSlot = nil
             _cachedCatalogItems = []
             _labItemsByID = [:]
+            _quarantinedThumbnailKeys.removeAll()
+            _cameraUsesExplicitThumbCategory1 = false
             _latestDeviceStatus = nil
         }
     }
@@ -1319,7 +1541,7 @@ public final class LumixLabWiFiSource: CameraPhotoSource, @unchecked Sendable {
         }
         if let httpErr = error as? LumixLabHTTPError {
             switch httpErr {
-            case .transport:
+            case .transport, .timedOut:
                 return L10n.tr("source.lab.hint.disable_vpn")
             case .certificateMismatch:
                 return L10n.tr("source.lab.hint.refresh_tls")

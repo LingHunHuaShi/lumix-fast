@@ -10,6 +10,7 @@ public enum LumixLabHTTPError: LocalizedError, Sendable {
     case cameraRejected(code: Int?, detail: String)
     case certificateMismatch
     case transport(String)
+    case timedOut(String)
 
     public var errorDescription: String? {
         switch self {
@@ -28,7 +29,7 @@ public enum LumixLabHTTPError: LocalizedError, Sendable {
             return L10n.tr("error.http.camera_rejected", detail)
         case .certificateMismatch:
             return L10n.tr("error.http.cert_mismatch")
-        case .transport(let detail):
+        case .transport(let detail), .timedOut(let detail):
             return L10n.tr("error.http.transport", detail)
         }
     }
@@ -39,14 +40,19 @@ public enum LumixLabHTTPError: LocalizedError, Sendable {
             return true
         case .httpStatus(let code):
             return code == 401 || code == 403
-        case .transport, .malformedResponse, .cameraRejected:
+        case .transport, .timedOut, .malformedResponse, .cameraRejected:
             return false
         }
     }
 
+    public var isTimeout: Bool {
+        if case .timedOut = self { return true }
+        return false
+    }
+
     public var isTransientCameraBusyOrTransport: Bool {
         switch self {
-        case .transport:
+        case .transport, .timedOut:
             return true
         case .httpStatus(let code):
             return code == 429 || code == 500 || code == 502 || code == 503 || code == 504
@@ -287,6 +293,8 @@ private final class TransferStreamSink: @unchecked Sendable {
                 }
             } else if pinRejected {
                 cont.resume(throwing: LumixLabHTTPError.certificateMismatch)
+            } else if (error as? URLError)?.code == .timedOut {
+                cont.resume(throwing: LumixLabHTTPError.timedOut(error.localizedDescription))
             } else {
                 cont.resume(throwing: LumixLabHTTPError.transport(error.localizedDescription))
             }
@@ -826,7 +834,7 @@ public final class LumixLabHTTPSClient: @unchecked Sendable {
                             requiresAuth: true,
                             contentType: "application/json",
                             accept: "binary/octet-stream",
-                            timeout: 6
+                            timeout: 3.5
                         )
                     }
                 } else {
@@ -839,7 +847,7 @@ public final class LumixLabHTTPSClient: @unchecked Sendable {
                             requiresAuth: true,
                             contentType: "application/json",
                             accept: "binary/octet-stream",
-                            timeout: 6
+                            timeout: 3.5
                         )
                     }
                 }
@@ -848,7 +856,7 @@ public final class LumixLabHTTPSClient: @unchecked Sendable {
                 }
                 try validateBinaryPayloadNotJSONError(data, generation: gen, expectedToken: token)
                 return data
-            } catch let err as LumixLabHTTPError where !err.isLinkFailure && attempt < 3 {
+            } catch let err as LumixLabHTTPError where !err.isLinkFailure && !err.isTimeout && attempt < 3 {
                 lastError = err
                 let delayNs: UInt64 = (attempt == 1) ? 350_000_000 : 750_000_000
                 try await Task.sleep(nanoseconds: delayNs)
@@ -1168,6 +1176,9 @@ public final class LumixLabHTTPSClient: @unchecked Sendable {
             }
             if delegate.wasPinRejected() {
                 throw LumixLabHTTPError.certificateMismatch
+            }
+            if (error as? URLError)?.code == .timedOut {
+                throw LumixLabHTTPError.timedOut(error.localizedDescription)
             }
             throw LumixLabHTTPError.transport(error.localizedDescription)
         }

@@ -119,6 +119,10 @@ public final class LumixLabBLEManager: NSObject {
     private var activeRequest: GATTRequest?
     private var activeTimeoutTask: Task<Void, Never>?
     private var reconnectTask: Task<Void, Never>?
+    private var handshakeCompletedAt: Date?
+    private var consecutiveQuickDisconnects: Int = 0
+    private var awaitingReadyConfirmation = false
+    private var readyConfirmTask: Task<Void, Never>?
 
     // Waiters for AP enable flow
     private var apWaitContinuation: CheckedContinuation<Void, Error>?
@@ -195,6 +199,7 @@ public final class LumixLabBLEManager: NSObject {
         }
 
         isCurrentPairingFirstTime = true
+        consecutiveQuickDisconnects = 0
         activeConnectName = discovered.name
 
         let newRecord = LumixLabPairedCamera(
@@ -218,6 +223,7 @@ public final class LumixLabBLEManager: NSObject {
     public func reconnectPairedCamera() {
         ensureCentral()
         wantsManualScan = false
+        consecutiveQuickDisconnects = 0
         guard let paired = pairedCamera else {
             setBLEState(.idle)
             return
@@ -620,18 +626,26 @@ public final class LumixLabBLEManager: NSObject {
 
     private func finishHandshakeAndReadTelemetry() {
         isCurrentPairingFirstTime = false
+        handshakeCompletedAt = Date()
         let initialTelemetry = LumixLabCameraTelemetry(
             displayName: pairedCamera?.displayName ?? activeConnectName,
             modelName: pairedCamera?.modelName,
             firmwareVersion: pairedCamera?.firmwareVersion
         )
         telemetry = initialTelemetry
-        setBLEState(.ready(initialTelemetry))
-        DebugLogger.shared.info("BLE", "LUMIX Lab 蓝牙握手成功，已就绪 (\(initialTelemetry.displayName))")
+        awaitingReadyConfirmation = true
+        readyConfirmTask?.cancel()
+        readyConfirmTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 1_350_000_000)
+            guard !Task.isCancelled, let self else { return }
+            self.promoteToReadyIfAwaiting()
+        }
 
         // Best-effort read of model, firmware, SD slots, and Wi-Fi band in the background.
         readOptionalString(LumixLabBLEUUIDs.cameraModelName) { [weak self] val in
-            guard let self, !val.isEmpty else { return }
+            guard let self else { return }
+            self.promoteToReadyIfAwaiting()
+            guard !val.isEmpty else { return }
             self.updateTelemetry { $0.modelName = val }
             if var p = self.pairedCamera {
                 p.modelName = val
@@ -640,7 +654,9 @@ public final class LumixLabBLEManager: NSObject {
             }
         }
         readOptionalString(LumixLabBLEUUIDs.cameraFirmwareVersion) { [weak self] val in
-            guard let self, !val.isEmpty else { return }
+            guard let self else { return }
+            self.promoteToReadyIfAwaiting()
+            guard !val.isEmpty else { return }
             self.updateTelemetry { $0.firmwareVersion = val }
             if var p = self.pairedCamera {
                 p.firmwareVersion = val
@@ -649,7 +665,9 @@ public final class LumixLabBLEManager: NSObject {
             }
         }
         readOptionalString(LumixLabBLEUUIDs.sdCardSlotsInfo) { [weak self] raw in
-            guard let self, !raw.isEmpty else { return }
+            guard let self else { return }
+            self.promoteToReadyIfAwaiting()
+            guard !raw.isEmpty else { return }
             let slots = LumixLabCodec.parseSDCardSlots(raw)
             DebugLogger.shared.info("BLE", "读取机内卡槽状态: \(raw)")
             if !slots.isEmpty {
@@ -658,14 +676,26 @@ public final class LumixLabBLEManager: NSObject {
         }
         if let bandChar = characteristics[LumixLabBLEUUIDs.readWiFiFrequencyBand] {
             enqueue(.read(bandChar), timeout: 6) { [weak self] result in
-                guard let self,
-                      case .success(let data) = result,
-                      let first = data?.first,
+                guard let self, case .success(let data) = result else { return }
+                self.promoteToReadyIfAwaiting()
+                guard let first = data?.first,
                       let band = LumixLabFrequencyBand(rawValue: first) else { return }
                 DebugLogger.shared.info("BLE", "当前相机 Wi-Fi 频段: \(band.displayName)")
                 self.updateTelemetry { $0.frequencyBand = band }
             }
         }
+    }
+
+    private func promoteToReadyIfAwaiting() {
+        guard awaitingReadyConfirmation else { return }
+        awaitingReadyConfirmation = false
+        readyConfirmTask?.cancel()
+        readyConfirmTask = nil
+        consecutiveQuickDisconnects = 0
+        let current = telemetry ?? LumixLabCameraTelemetry(displayName: pairedCamera?.displayName ?? activeConnectName)
+        telemetry = current
+        setBLEState(.ready(current))
+        DebugLogger.shared.info("BLE", "LUMIX Lab 蓝牙握手成功，已就绪 (\(current.displayName))")
     }
 
     private func readOptionalString(_ uuid: CBUUID, apply: @escaping (String) -> Void) {
@@ -804,6 +834,10 @@ public final class LumixLabBLEManager: NSObject {
     private func resetPeripheralSession() {
         activeTimeoutTask?.cancel()
         activeTimeoutTask = nil
+        readyConfirmTask?.cancel()
+        readyConfirmTask = nil
+        awaitingReadyConfirmation = false
+        handshakeCompletedAt = nil
         let failed = pendingRequests
         pendingRequests.removeAll()
         if let active = activeRequest {
@@ -963,12 +997,21 @@ extension LumixLabBLEManager: CBCentralManagerDelegate {
     ) {
         MainActor.assumeIsolated {
             guard self.peripheral?.identifier == peripheral.identifier else { return }
-            DebugLogger.shared.info("BLE", "蓝牙已断开 (\(error?.localizedDescription ?? "相机主动断开或关机"))")
+            let wasStandbyDrop = self.awaitingReadyConfirmation
+                || (self.handshakeCompletedAt.map { Date().timeIntervalSince($0) < 2.5 } ?? false)
+            self.consecutiveQuickDisconnects = wasStandbyDrop ? min(self.consecutiveQuickDisconnects + 1, 6) : 0
+            let reason = error?.localizedDescription ?? "相机主动断开或关机"
+            if wasStandbyDrop && self.consecutiveQuickDisconnects > 1 {
+                DebugLogger.shared.debug("BLE", "蓝牙待机快速断开 (\(self.consecutiveQuickDisconnects)): \(reason)")
+            } else {
+                DebugLogger.shared.info("BLE", "蓝牙已断开 (\(reason))")
+            }
             self.cancelAPWaiter(with: LumixLabBLEError.disconnected)
             self.resetPeripheralSession()
             if let paired = self.pairedCamera, !self.wantsManualScan {
                 self.setBLEState(.waitingForCamera(paired.displayName))
-                self.scheduleReconnect(after: 2.0)
+                let delay = wasStandbyDrop ? min(8.0, 2.0 + Double(self.consecutiveQuickDisconnects) * 1.5) : 2.0
+                self.scheduleReconnect(after: delay)
             } else if !self.wantsManualScan {
                 self.setBLEState(.idle)
             }
@@ -1174,6 +1217,7 @@ extension LumixLabBLEManager: CBPeripheralDelegate {
     }
 
     private func handleNotification(uuid: CBUUID, firstByte: UInt8, fullValue: Data) {
+        promoteToReadyIfAwaiting()
         let name = LumixLabBLEUUIDs.displayName(for: uuid)
         DebugLogger.shared.info("BLE", "收到相机通知 \(name) = 0x\(String(format: "%02X", firstByte)) (\(LumixLabCodec.hexString(fullValue)))")
 

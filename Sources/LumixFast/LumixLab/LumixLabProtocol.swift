@@ -811,6 +811,17 @@ public struct LumixLabGalleryItem: Codable, Sendable, Equatable {
         type.flatMap(LumixLabMediaType.init(rawValue:)) ?? .jpeg
     }
 
+    public var effectiveBurstID: String? {
+        let isBurstGroup = ((burstCount ?? 0) > 1) || ((burstType ?? 0) > 0)
+        guard isBurstGroup,
+              let trimmed = burstID?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty,
+              trimmed.contains(where: { $0 != "0" }) else {
+            return nil
+        }
+        return trimmed
+    }
+
     /// Converts a LUMIX Lab gallery JSON record into LumixFast's unified `CameraPhotoItem`.
     public func toCameraPhotoItem() -> CameraPhotoItem {
         let kind = mediaType
