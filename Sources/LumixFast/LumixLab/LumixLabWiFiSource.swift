@@ -39,6 +39,7 @@ public final class LumixLabWiFiSource: CameraPhotoSource, @unchecked Sendable {
     private var _workflowState: LumixLabWorkflowState = .unpaired
     private var _latestDeviceStatus: CameraDeviceStatus?
     private var _currentSlot: SDSlot = .sd1
+    private var _confirmedRemoteSlot: SDSlot?
     private var _activeHost: String = LumixLabConstants.defaultHotspotHost
     private var _activeCredentials: LumixLabWiFiCredentials?
     private var _appliedHotspotSSID: String?
@@ -73,7 +74,7 @@ public final class LumixLabWiFiSource: CameraPhotoSource, @unchecked Sendable {
         let uuid = LumixLabStore.persistentClientUUID()
         self.clientUUID = uuid
         self.bleManager = LumixLabBLEManager(clientUUID: uuid)
-        self.thumbPool = PriorityPermitPool(value: 3, demandController: demandController)
+        self.thumbPool = PriorityPermitPool(value: 2, demandController: demandController)
         self.previewPool = PriorityPermitPool(value: 1, demandController: demandController)
         self.transferPool = PriorityPermitPool(value: 1, demandController: demandController)
 
@@ -309,20 +310,44 @@ public final class LumixLabWiFiSource: CameraPhotoSource, @unchecked Sendable {
         }
 
         cancelCatalogStream()
+        thumbCoalescer.cancelAll(below: .visibleThumbnail)
         onLoadingProgress?(
             CatalogLoadingProgress(isLoading: true, loadedCount: 0, totalCount: nil, message: L10n.tr("source.lab.loading_catalog"))
         )
 
-        let slot = stateLock.withLock { _currentSlot }
+        let (slot, confirmedSlot) = stateLock.withLock { (_currentSlot, _confirmedRemoteSlot) }
         let slotName = (slot == .sd1) ? "SD1" : "SD2"
-        do {
-            try await httpsClient.setCurrentSD(slotName)
-            DebugLogger.shared.info("LabWiFi", "已确认当前存储卡槽: \(slotName)")
-        } catch {
-            DebugLogger.shared.warn("LabWiFi", "setCurrentSD(\(slotName)) 警告（单卡槽或已就绪时可忽略）: \(error.localizedDescription)")
+        var didCallSetCurrentSD = false
+        if confirmedSlot != slot {
+            didCallSetCurrentSD = true
+            do {
+                try await httpsClient.setCurrentSD(slotName)
+                stateLock.withLock { _confirmedRemoteSlot = slot }
+                DebugLogger.shared.info("LabWiFi", "已确认当前存储卡槽: \(slotName)")
+            } catch {
+                DebugLogger.shared.warn("LabWiFi", "setCurrentSD(\(slotName)) 警告（单卡槽或已就绪时可忽略）: \(error.localizedDescription)")
+            }
         }
 
-        let totalCount = try await httpsClient.fetchCount()
+        let totalCount: Int
+        do {
+            totalCount = try await httpsClient.fetchCount()
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            if !didCallSetCurrentSD {
+                stateLock.withLock { _confirmedRemoteSlot = nil }
+                do {
+                    try await httpsClient.setCurrentSD(slotName)
+                    stateLock.withLock { _confirmedRemoteSlot = slot }
+                } catch {
+                    DebugLogger.shared.warn("LabWiFi", "刷新重试 setCurrentSD(\(slotName)) 警告: \(error.localizedDescription)")
+                }
+                totalCount = try await httpsClient.fetchCount()
+            } else {
+                throw error
+            }
+        }
         DebugLogger.shared.info("LabWiFi", "当前卡槽照片总数: \(totalCount)")
 
         updateDeviceTotalCount(totalCount)
@@ -341,10 +366,10 @@ public final class LumixLabWiFiSource: CameraPhotoSource, @unchecked Sendable {
             CatalogLoadingProgress(isLoading: true, loadedCount: 0, totalCount: totalCount, message: L10n.tr("source.lab.loading_latest"))
         )
 
-        let firstPageSize = 12
+        let firstPageSize = 24
         let firstStart = max(0, totalCount - firstPageSize)
         let firstLimit = totalCount - firstStart
-        let rawFirstPage = try await httpsClient.fetchGalleryInfo(startIndex: firstStart, limit: firstLimit)
+        let rawFirstPage = try await httpsClient.fetchGalleryInfo(startIndex: firstStart, limit: firstLimit, highPriority: true)
         let sortedFirst = Self.sortedNewestFirst(rawFirstPage)
 
         var labMap: [String: LumixLabGalleryItem] = [:]
@@ -394,6 +419,7 @@ public final class LumixLabWiFiSource: CameraPhotoSource, @unchecked Sendable {
 
         let updatedStatus = stateLock.withLock { () -> CameraDeviceStatus? in
             _currentSlot = slot
+            _confirmedRemoteSlot = slot
             _cachedCatalogItems = []
             _labItemsByID = [:]
             guard let prev = _latestDeviceStatus else { return nil }
@@ -423,23 +449,31 @@ public final class LumixLabWiFiSource: CameraPhotoSource, @unchecked Sendable {
     public func loadThumbnailData(for item: CameraPhotoItem, highPriority: Bool) async throws -> Data {
         let priority: CameraWorkPriority = highPriority ? .visibleThumbnail : .thumbnailPrefetch
         let imageID = resolveImageID(for: item)
-        try await thumbPool.acquire(priority: priority, key: "lab-tn-\(item.id)")
+        let effectivePriority = try await thumbPool.acquire(priority: priority, key: "lab-tn-\(item.id)")
         defer { thumbPool.release() }
-        demandController.beginActivity(priority: priority)
-        defer { demandController.endActivity(priority: priority) }
+        demandController.beginActivity(priority: effectivePriority)
+        defer { demandController.endActivity(priority: effectivePriority) }
         // Category 1 = grid thumbnail; MUST pass burstID = nil for main gallery grid items!
         return try await httpsClient.fetchThumbnail(imageID: imageID, category: 1, burstID: nil)
     }
 
     public func loadPreviewData(for item: CameraPhotoItem) async throws -> Data {
+        try await loadPreviewData(for: item, priority: .activePreview)
+    }
+
+    private func loadPreviewData(for item: CameraPhotoItem, priority: CameraWorkPriority) async throws -> Data {
         let imageID = resolveImageID(for: item)
-        try await previewPool.acquire(priority: .activePreview, key: "lab-pv-\(item.id)")
+        let effectivePriority = try await previewPool.acquire(priority: priority, key: "lab-pv-\(item.id)")
         defer { previewPool.release() }
-        demandController.beginActivity(priority: .activePreview)
-        defer { demandController.endActivity(priority: .activePreview) }
+        demandController.beginActivity(priority: effectivePriority)
+        defer { demandController.endActivity(priority: effectivePriority) }
         do {
             // Category 0 = high-resolution preview JPEG
             return try await httpsClient.fetchThumbnail(imageID: imageID, category: 0, burstID: nil)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let err as LumixLabHTTPError where err.isLinkFailure {
+            throw err
         } catch {
             // Fallback to standard thumbnail if camera lacks category 0 for this item
             return try await httpsClient.fetchThumbnail(imageID: imageID, category: 1, burstID: nil)
@@ -484,7 +518,7 @@ public final class LumixLabWiFiSource: CameraPhotoSource, @unchecked Sendable {
             }
         ) { [weak self] in
             guard let self else { throw CameraSourceError.cancelled }
-            let data = try await self.loadPreviewData(for: item)
+            let data = try await self.loadPreviewData(for: item, priority: priority)
             let img = await Task.detached(priority: priority >= .activePreview ? .userInitiated : .utility) {
                 ImageThumbnailCache.decodeImage(
                     from: data,
@@ -871,6 +905,7 @@ public final class LumixLabWiFiSource: CameraPhotoSource, @unchecked Sendable {
         stateLock.withLock {
             _activeHost = host
             _currentSlot = initialSlot
+            _confirmedRemoteSlot = nil
             _latestDeviceStatus = status
         }
 
@@ -895,6 +930,7 @@ public final class LumixLabWiFiSource: CameraPhotoSource, @unchecked Sendable {
                 guard let self else { return }
                 self.httpsClient.reset()
                 self.cancelCatalogStream()
+                self.stateLock.withLock { self._confirmedRemoteSlot = nil }
                 if let telemetry = self.bleManager.telemetry, self.bleManager.isReady {
                     let hasOnce = self.bleManager.pairedCamera?.hasConnectedWiFiOnce ?? false
                     self.updateWorkflow(.bleReady(telemetry: telemetry, hasConnectedWiFiOnce: hasOnce))
@@ -954,18 +990,28 @@ public final class LumixLabWiFiSource: CameraPhotoSource, @unchecked Sendable {
         var cursor = initialCursor
         var items = seedItems
         var map = seedMap
-        let pageSize = 12
+        let defaultPageSize = 24
+        var currentStepSize = defaultPageSize
+        var consecutiveFailures = 0
+        var skippedSlices = 0
+
+        // Let UIKit dequeue first-screen cells and register .visibleThumbnail requests first.
+        try? await Task.sleep(nanoseconds: 220_000_000)
 
         while cursor > 0 && !Task.isCancelled {
-            do {
-                try await demandController.waitUntilCatalogBackgroundReady(quietMillis: 120)
-                let start = max(0, cursor - pageSize)
-                let limit = cursor - start
-                guard limit > 0 else { break }
+            let start = max(0, cursor - currentStepSize)
+            let limit = cursor - start
+            guard limit > 0 else { break }
 
-                let page = try await httpsClient.fetchGalleryInfo(startIndex: start, limit: limit)
+            do {
+                try await demandController.waitUntilCatalogBackgroundReady(quietMillis: 160)
+                try Task.checkCancellation()
+
+                let page = try await httpsClient.fetchGalleryInfo(startIndex: start, limit: limit, highPriority: false)
                 try Task.checkCancellation()
                 cursor = start
+                consecutiveFailures = 0
+                currentStepSize = defaultPageSize
 
                 let sorted = Self.sortedNewestFirst(page)
                 var added = false
@@ -989,12 +1035,39 @@ public final class LumixLabWiFiSource: CameraPhotoSource, @unchecked Sendable {
                         CatalogLoadingProgress(isLoading: cursor > 0, loadedCount: snapshot.count, totalCount: totalCount, message: nil)
                     )
                 }
+                if cursor > 0 {
+                    try? await Task.sleep(nanoseconds: 60_000_000)
+                }
             } catch is CancellationError {
                 return
+            } catch let err as LumixLabHTTPError where !err.isLinkFailure {
+                if err.isTransientCameraBusyOrTransport && consecutiveFailures < 3 {
+                    consecutiveFailures += 1
+                    DebugLogger.shared.warn("LabWiFi", "后台分页繁忙，等待重试 (\(consecutiveFailures)/3): \(err.localizedDescription)")
+                    try? await Task.sleep(nanoseconds: UInt64(consecutiveFailures) * 700_000_000)
+                    continue
+                } else if !err.isTransientCameraBusyOrTransport && currentStepSize > 6 {
+                    currentStepSize = 6
+                    continue
+                } else if !err.isTransientCameraBusyOrTransport && skippedSlices < 3 {
+                    skippedSlices += 1
+                    consecutiveFailures = 0
+                    currentStepSize = defaultPageSize
+                    DebugLogger.shared.warn("LabWiFi", "跳过异常目录片段 [\(start)..<\(cursor)]: \(err.localizedDescription)")
+                    cursor = start
+                    continue
+                } else {
+                    DebugLogger.shared.warn("LabWiFi", "后台分页加载中断: \(err.localizedDescription)")
+                    break
+                }
             } catch {
                 DebugLogger.shared.warn("LabWiFi", "后台分页加载中断: \(error.localizedDescription)")
                 break
             }
+        }
+        guard !Task.isCancelled else { return }
+        if cursor == 0 {
+            DebugLogger.shared.info("LabWiFi", "后台完整目录加载完毕，共 \(items.count) 项")
         }
         onLoadingProgress?(.idle)
     }
@@ -1010,6 +1083,7 @@ public final class LumixLabWiFiSource: CameraPhotoSource, @unchecked Sendable {
 
     private func clearCatalogCache() {
         stateLock.withLock {
+            _confirmedRemoteSlot = nil
             _cachedCatalogItems = []
             _labItemsByID = [:]
             _latestDeviceStatus = nil

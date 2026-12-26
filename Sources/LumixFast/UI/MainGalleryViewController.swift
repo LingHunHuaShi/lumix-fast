@@ -768,6 +768,7 @@ public final class MainGalleryViewController: UIViewController {
     }
 
     private func updateCatalogLoading(_ progress: CatalogLoadingProgress) {
+        let wasLoading = catalogLoading.isLoading
         catalogLoading = progress
         updateCatalogProgressBar()
         updateNavHeader()
@@ -775,6 +776,9 @@ public final class MainGalleryViewController: UIViewController {
             applyFilterAndReload()
         } else if filteredItems.isEmpty {
             updateEmptyState()
+        }
+        if wasLoading && !progress.isLoading {
+            reconfigureVisibleCells()
         }
     }
 
@@ -1043,10 +1047,17 @@ public final class MainGalleryViewController: UIViewController {
             onDisconnected?()
             return
         }
+        guard !isTransferring else {
+            showGlassToast(L10n.tr("gallery.toast.transfer_in_progress_disconnect"))
+            return
+        }
+        cancelAllPrefetches()
         Task { [weak self] in
             guard let self else { return }
             do {
-                _ = try await self.source.refreshPhotoList()
+                let items = try await self.source.refreshPhotoList()
+                self.updateItems(items)
+                self.reconfigureVisibleCells()
             } catch {
                 self.updateCatalogLoading(.idle)
                 self.showGlassToast(L10n.tr("gallery.toast.refresh_failed", error.localizedDescription))
@@ -1058,9 +1069,12 @@ public final class MainGalleryViewController: UIViewController {
         Task { [weak self] in
             guard let self else { return }
             defer { self.refreshControl.endRefreshing() }
-            guard self.latestState.isConnected else { return }
+            guard self.latestState.isConnected, !self.isTransferring else { return }
+            self.cancelAllPrefetches()
             do {
-                _ = try await self.source.refreshPhotoList()
+                let items = try await self.source.refreshPhotoList()
+                self.updateItems(items)
+                self.reconfigureVisibleCells()
             } catch {
                 self.updateCatalogLoading(.idle)
                 self.showGlassToast(L10n.tr("gallery.toast.refresh_failed", error.localizedDescription))
@@ -1247,10 +1261,14 @@ public final class MainGalleryViewController: UIViewController {
     }
 
     private func endScrollDemand() {
+        let hadToken = (scrollDemandToken != nil)
         if let token = scrollDemandToken {
             source.endDemand(token)
         }
         scrollDemandToken = nil
+        if hadToken && !isPinchZooming && !isTransferring {
+            reconfigureVisibleCells()
+        }
     }
 }
 

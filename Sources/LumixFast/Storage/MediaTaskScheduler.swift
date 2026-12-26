@@ -49,6 +49,7 @@ public final class PriorityDemandController: @unchecked Sendable {
     private var counts: [CameraDemandKind: Int] = [:]
     private var activeCounts: [CameraWorkPriority: Int] = [:]
     private var lastForegroundActivityAt: Date = .distantPast
+    private var lastCameraMediaActivityAt: Date = .distantPast
     private var waiters: [Waiter] = []
     private var onDemandChangedHandlers: [UUID: @Sendable (Set<CameraDemandKind>) -> Void] = [:]
 
@@ -113,6 +114,9 @@ public final class PriorityDemandController: @unchecked Sendable {
             if priority >= .visibleThumbnail {
                 lastForegroundActivityAt = Date()
             }
+            if priority >= .thumbnailPrefetch {
+                lastCameraMediaActivityAt = Date()
+            }
         }
     }
 
@@ -122,6 +126,9 @@ public final class PriorityDemandController: @unchecked Sendable {
             activeCounts[priority] = next
             if priority >= .visibleThumbnail {
                 lastForegroundActivityAt = Date()
+            }
+            if priority >= .thumbnailPrefetch {
+                lastCameraMediaActivityAt = Date()
             }
             let notify = (next == 0) ? Array(onDemandChangedHandlers.values) : []
             return (popEligibleWaitersLocked(), notify, activeKindsLocked())
@@ -190,7 +197,7 @@ public final class PriorityDemandController: @unchecked Sendable {
 
             let remaining: TimeInterval = lock.withLock {
                 guard isAllowedLocked(.catalogBackground) else { return 0.1 }
-                let elapsed = Date().timeIntervalSince(lastForegroundActivityAt)
+                let elapsed = Date().timeIntervalSince(lastCameraMediaActivityAt)
                 return max(0, quietSec - elapsed)
             }
             if remaining <= 0.005 {
@@ -240,7 +247,7 @@ public final class PriorityDemandController: @unchecked Sendable {
             return true
         case .catalogBackground:
             if transferActive || previewActive || scrollingActive { return false }
-            if hasActiveLocked(atOrAbove: .visibleThumbnail) { return false }
+            if hasActiveLocked(atOrAbove: .thumbnailPrefetch) { return false }
             return true
         }
     }

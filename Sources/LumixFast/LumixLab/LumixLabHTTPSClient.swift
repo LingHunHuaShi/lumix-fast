@@ -43,6 +43,24 @@ public enum LumixLabHTTPError: LocalizedError, Sendable {
             return false
         }
     }
+
+    public var isTransientCameraBusyOrTransport: Bool {
+        switch self {
+        case .transport:
+            return true
+        case .httpStatus(let code):
+            return code == 429 || code == 500 || code == 502 || code == 503 || code == 504
+        case .cameraRejected(let code, let detail):
+            if code == 401 { return false }
+            let lower = detail.lowercased()
+            if lower.contains("busy") || lower.contains("critical") || lower.contains("db") {
+                return true
+            }
+            return code == 403 || code == 503
+        default:
+            return false
+        }
+    }
 }
 
 /// Strict leaf-certificate SHA-256 pinning delegate for Panasonic LUMIX Lab HTTPS (`:443`) sessions.
@@ -136,6 +154,7 @@ private struct StreamAttemptResult: Sendable {
     let statusCode: Int
     let bytesWritten: Int64
     let errorBody: Data
+    let jsonErrorDetected: Bool
 }
 
 private final class TransferTaskBox: @unchecked Sendable {
@@ -171,6 +190,7 @@ private final class TransferStreamSink: @unchecked Sendable {
     private var statusCode: Int?
     private var isSuccessStatus = false
     private var rejectedFullBody = false
+    private var jsonErrorDetected = false
     private var bytesWritten: Int64 = 0
     private var errorBody = Data()
     private var writeError: Error?
@@ -198,12 +218,15 @@ private final class TransferStreamSink: @unchecked Sendable {
                 statusCode = http.statusCode
                 isSuccessStatus = false
                 rejectedFullBody = true
+                jsonErrorDetected = false
             }
             return .cancel
         }
+        let isJSON = (http.mimeType?.lowercased().contains("json") == true)
         lock.withLock {
             statusCode = http.statusCode
-            isSuccessStatus = (200...299).contains(http.statusCode)
+            jsonErrorDetected = isJSON
+            isSuccessStatus = (200...299).contains(http.statusCode) && !isJSON
         }
         return .allow
     }
@@ -214,8 +237,8 @@ private final class TransferStreamSink: @unchecked Sendable {
             if isSuccessStatus {
                 return (true, onBytesChunk)
             }
-            if errorBody.count < 512 {
-                let remaining = 512 - errorBody.count
+            if errorBody.count < 2048 {
+                let remaining = 2048 - errorBody.count
                 errorBody.append(data.prefix(remaining))
             }
             return (false, nil)
@@ -238,17 +261,17 @@ private final class TransferStreamSink: @unchecked Sendable {
     }
 
     func finish(error: Error?, pinRejected: Bool) {
-        let taken: (CheckedContinuation<StreamAttemptResult, Error>?, Int?, Int64, Data, Error?, Bool) = lock.withLock {
-            guard !finished else { return (nil, nil, 0, Data(), nil, false) }
+        let taken: (CheckedContinuation<StreamAttemptResult, Error>?, Int?, Int64, Data, Error?, Bool, Bool) = lock.withLock {
+            guard !finished else { return (nil, nil, 0, Data(), nil, false, false) }
             finished = true
             let cont = continuation
             continuation = nil
-            return (cont, statusCode, bytesWritten, errorBody, writeError, rejectedFullBody)
+            return (cont, statusCode, bytesWritten, errorBody, writeError, rejectedFullBody, jsonErrorDetected)
         }
         guard let cont = taken.0 else { return }
 
         if taken.5, let code = taken.1 {
-            cont.resume(returning: StreamAttemptResult(statusCode: code, bytesWritten: 0, errorBody: Data()))
+            cont.resume(returning: StreamAttemptResult(statusCode: code, bytesWritten: 0, errorBody: Data(), jsonErrorDetected: false))
             return
         }
         if let ioErr = taken.4 {
@@ -273,7 +296,7 @@ private final class TransferStreamSink: @unchecked Sendable {
             cont.resume(throwing: LumixLabHTTPError.malformedResponse)
             return
         }
-        cont.resume(returning: StreamAttemptResult(statusCode: code, bytesWritten: taken.2, errorBody: taken.3))
+        cont.resume(returning: StreamAttemptResult(statusCode: code, bytesWritten: taken.2, errorBody: taken.3, jsonErrorDetected: taken.6))
     }
 }
 
@@ -320,6 +343,162 @@ private final class LumixLabTransferDelegate: LumixLabPinningDelegate, URLSessio
     }
 }
 
+/// Fair, cancellation-safe gate preventing concurrent `/media/gallery/info` or downloads
+/// from colliding with thumbnail traffic on S5M2's single embedded media/SD subsystem.
+private final class CameraMediaGate: @unchecked Sendable {
+    private struct Waiter {
+        let id: UUID
+        let isExclusive: Bool
+        let highPriority: Bool
+        let order: UInt64
+        let continuation: CheckedContinuation<Void, Error>
+    }
+
+    private let maxConcurrentThumbnails = 2
+    private let lock = NSLock()
+    private var activeThumbnails = 0
+    private var activeExclusive = false
+    private var nextOrder: UInt64 = 0
+    private var waiters: [Waiter] = []
+
+    func acquireThumbnail() async throws {
+        try await acquire(isExclusive: false, highPriority: false)
+    }
+
+    func releaseThumbnail() {
+        let toWake = lock.withLock { () -> [CheckedContinuation<Void, Error>] in
+            activeThumbnails = max(0, activeThumbnails - 1)
+            return drainLocked()
+        }
+        for cont in toWake {
+            cont.resume()
+        }
+    }
+
+    func acquireExclusive(highPriority: Bool) async throws {
+        try await acquire(isExclusive: true, highPriority: highPriority)
+    }
+
+    func releaseExclusive() {
+        let toWake = lock.withLock { () -> [CheckedContinuation<Void, Error>] in
+            activeExclusive = false
+            return drainLocked()
+        }
+        for cont in toWake {
+            cont.resume()
+        }
+    }
+
+    private func acquire(isExclusive: Bool, highPriority: Bool) async throws {
+        try Task.checkCancellation()
+        let waiterID = UUID()
+
+        enum Outcome {
+            case granted
+            case cancelled
+            case parked
+        }
+
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                let outcome: Outcome = lock.withLock {
+                    if Task.isCancelled {
+                        return .cancelled
+                    }
+                    if isExclusive {
+                        let blockedByHigherOrFair = !highPriority && waiters.contains(where: { $0.highPriority || !$0.isExclusive })
+                        if !activeExclusive && activeThumbnails == 0 && !blockedByHigherOrFair {
+                            activeExclusive = true
+                            return .granted
+                        }
+                    } else {
+                        if !activeExclusive && activeThumbnails < maxConcurrentThumbnails && !waiters.contains(where: { $0.isExclusive && $0.highPriority }) {
+                            activeThumbnails += 1
+                            return .granted
+                        }
+                    }
+                    nextOrder &+= 1
+                    waiters.append(Waiter(
+                        id: waiterID,
+                        isExclusive: isExclusive,
+                        highPriority: highPriority,
+                        order: nextOrder,
+                        continuation: continuation
+                    ))
+                    return .parked
+                }
+                switch outcome {
+                case .granted:
+                    continuation.resume()
+                case .cancelled:
+                    continuation.resume(throwing: CancellationError())
+                case .parked:
+                    break
+                }
+            }
+        } onCancel: {
+            let (removed, toWake) = self.lock.withLock { () -> (Waiter?, [CheckedContinuation<Void, Error>]) in
+                guard let idx = self.waiters.firstIndex(where: { $0.id == waiterID }) else {
+                    return (nil, [])
+                }
+                let w = self.waiters.remove(at: idx)
+                return (w, self.drainLocked())
+            }
+            removed?.continuation.resume(throwing: CancellationError())
+            for cont in toWake {
+                cont.resume()
+            }
+        }
+    }
+
+    private func drainLocked() -> [CheckedContinuation<Void, Error>] {
+        guard !activeExclusive, !waiters.isEmpty else { return [] }
+        var woken: [CheckedContinuation<Void, Error>] = []
+
+        // (a) High-priority exclusive waiter blocks new thumbnails until activeThumbnails hits 0.
+        if let highIdx = earliestWaiterIndexLocked(where: { $0.isExclusive && $0.highPriority }) {
+            if activeThumbnails == 0 {
+                let w = waiters.remove(at: highIdx)
+                activeExclusive = true
+                woken.append(w.continuation)
+            }
+            return woken
+        }
+
+        // (b) Shared thumbnail waiters run up to maxConcurrentThumbnails.
+        while activeThumbnails < maxConcurrentThumbnails {
+            guard let thumbIdx = earliestWaiterIndexLocked(where: { !$0.isExclusive }) else {
+                break
+            }
+            let w = waiters.remove(at: thumbIdx)
+            activeThumbnails += 1
+            woken.append(w.continuation)
+        }
+
+        // (c) Low-priority exclusive waiter runs only when the wire is completely idle.
+        if activeThumbnails == 0,
+           let lowIdx = earliestWaiterIndexLocked(where: { $0.isExclusive }) {
+            let w = waiters.remove(at: lowIdx)
+            activeExclusive = true
+            woken.append(w.continuation)
+        }
+
+        return woken
+    }
+
+    private func earliestWaiterIndexLocked(where predicate: (Waiter) -> Bool) -> Int? {
+        var bestIdx: Int?
+        var bestOrder: UInt64 = .max
+        for (idx, w) in waiters.enumerated() where predicate(w) {
+            if w.order < bestOrder {
+                bestOrder = w.order
+                bestIdx = idx
+            }
+        }
+        return bestIdx
+    }
+}
+
 /// Thread-safe HTTPS `:443` client for the Panasonic LUMIX Lab JSON REST API with isolated
 /// control, media thumbnail, and chunked `Range` transfer pools.
 public final class LumixLabHTTPSClient: @unchecked Sendable {
@@ -336,6 +515,7 @@ public final class LumixLabHTTPSClient: @unchecked Sendable {
 
     private let lock = NSLock()
     private var state = State()
+    private let mediaGate = CameraMediaGate()
 
     private let controlDelegate: LumixLabPinningDelegate
     private let thumbDelegate: LumixLabPinningDelegate
@@ -355,7 +535,7 @@ public final class LumixLabHTTPSClient: @unchecked Sendable {
         self.transferDelegate = LumixLabTransferDelegate(expectedFingerprintProvider: provider)
 
         let controlCfg = URLSessionConfiguration.ephemeral
-        controlCfg.httpMaximumConnectionsPerHost = 2
+        controlCfg.httpMaximumConnectionsPerHost = 1
         controlCfg.timeoutIntervalForRequest = 15
         controlCfg.timeoutIntervalForResource = 25
         controlCfg.waitsForConnectivity = false
@@ -364,9 +544,9 @@ public final class LumixLabHTTPSClient: @unchecked Sendable {
         self.controlSession = URLSession(configuration: controlCfg, delegate: controlDelegate, delegateQueue: nil)
 
         let thumbCfg = URLSessionConfiguration.ephemeral
-        thumbCfg.httpMaximumConnectionsPerHost = 3
-        thumbCfg.timeoutIntervalForRequest = 12
-        thumbCfg.timeoutIntervalForResource = 20
+        thumbCfg.httpMaximumConnectionsPerHost = 2
+        thumbCfg.timeoutIntervalForRequest = 8
+        thumbCfg.timeoutIntervalForResource = 14
         thumbCfg.waitsForConnectivity = false
         thumbCfg.urlCache = nil
         thumbCfg.requestCachePolicy = .reloadIgnoringLocalCacheData
@@ -492,6 +672,38 @@ public final class LumixLabHTTPSClient: @unchecked Sendable {
         return token
     }
 
+    private func withExclusiveMediaAccess<T>(highPriority: Bool, _ operation: () async throws -> T) async throws -> T {
+        try await mediaGate.acquireExclusive(highPriority: highPriority)
+        defer { mediaGate.releaseExclusive() }
+        return try await operation()
+    }
+
+    private func withThumbnailMediaAccess<T>(_ operation: () async throws -> T) async throws -> T {
+        try await mediaGate.acquireThumbnail()
+        defer { mediaGate.releaseThumbnail() }
+        return try await operation()
+    }
+
+    private func validateBinaryPayloadNotJSONError(
+        _ data: Data,
+        forceJSONCheck: Bool = false,
+        generation: UInt64,
+        expectedToken: String?
+    ) throws {
+        let firstNonWS = data.first(where: { $0 != 0x20 && $0 != 0x09 && $0 != 0x0D && $0 != 0x0A })
+        guard forceJSONCheck || (data.count < 4096 && firstNonWS == UInt8(ascii: "{")) else {
+            return
+        }
+        if let decoded = try? JSONDecoder().decode(LumixLabEmptyResponse.self, from: data),
+           decoded.header != nil {
+            try validateHeader(decoded.header, generation: generation, expectedToken: expectedToken)
+            throw LumixLabHTTPError.malformedResponse
+        }
+        if forceJSONCheck {
+            throw LumixLabHTTPError.malformedResponse
+        }
+    }
+
     /// Selects SD slot (`"SD1"` or `"SD2"`) with up to 5 backoff retries while the camera initializes its media DB.
     public func setCurrentSD(_ slot: String) async throws {
         var lastError: Error?
@@ -499,16 +711,18 @@ public final class LumixLabHTTPSClient: @unchecked Sendable {
             try Task.checkCancellation()
             do {
                 let body = try JSONEncoder().encode(LumixLabCurrentSDRequest(currentSD: slot))
-                let (data, gen, token) = try await performDataRequest(
-                    session: controlSession,
-                    delegate: controlDelegate,
-                    path: "media/gallery/current-sd",
-                    body: body,
-                    requiresAuth: true,
-                    contentType: "application/json",
-                    accept: "application/json",
-                    timeout: 12
-                )
+                let (data, gen, token) = try await withExclusiveMediaAccess(highPriority: true) {
+                    try await performDataRequest(
+                        session: controlSession,
+                        delegate: controlDelegate,
+                        path: "media/gallery/current-sd",
+                        body: body,
+                        requiresAuth: true,
+                        contentType: "application/json",
+                        accept: "application/json",
+                        timeout: 12
+                    )
+                }
                 let decoded = try JSONDecoder().decode(LumixLabCurrentSDResponse.self, from: data)
                 try validateHeader(decoded.header, generation: gen, expectedToken: token)
                 guard decoded.data?.result == 0 else {
@@ -530,37 +744,62 @@ public final class LumixLabHTTPSClient: @unchecked Sendable {
 
     public func fetchCount() async throws -> Int {
         let body = try JSONEncoder().encode(LumixLabCountRequest(rating: nil, date: nil))
-        let (data, gen, token) = try await performDataRequest(
-            session: controlSession,
-            delegate: controlDelegate,
-            path: "media/gallery/count",
-            body: body,
-            requiresAuth: true,
-            contentType: "application/json",
-            accept: "application/json",
-            timeout: 12
-        )
-        let decoded = try JSONDecoder().decode(LumixLabCountResponse.self, from: data)
-        try validateHeader(decoded.header, generation: gen, expectedToken: token)
-        return decoded.data?.count ?? 0
+        var lastError: Error?
+        for attempt in 1...4 {
+            try Task.checkCancellation()
+            do {
+                let (data, gen, token) = try await withExclusiveMediaAccess(highPriority: true) {
+                    try await performDataRequest(
+                        session: controlSession,
+                        delegate: controlDelegate,
+                        path: "media/gallery/count",
+                        body: body,
+                        requiresAuth: true,
+                        contentType: "application/json",
+                        accept: "application/json",
+                        timeout: 12
+                    )
+                }
+                let decoded = try JSONDecoder().decode(LumixLabCountResponse.self, from: data)
+                try validateHeader(decoded.header, generation: gen, expectedToken: token)
+                return decoded.data?.count ?? 0
+            } catch let err as LumixLabHTTPError where err.isTransientCameraBusyOrTransport && attempt < 4 {
+                lastError = err
+                try await Task.sleep(nanoseconds: UInt64(attempt) * 350_000_000)
+            }
+        }
+        throw lastError ?? LumixLabHTTPError.malformedResponse
     }
 
-    public func fetchGalleryInfo(startIndex: Int, limit: Int) async throws -> [LumixLabGalleryItem] {
+    public func fetchGalleryInfo(startIndex: Int, limit: Int, highPriority: Bool = true) async throws -> [LumixLabGalleryItem] {
         let req = LumixLabGalleryInfoRequest(startIndex: startIndex, limit: limit, rating: nil, date: nil)
         let body = try JSONEncoder().encode(req)
-        let (data, gen, token) = try await performDataRequest(
-            session: controlSession,
-            delegate: controlDelegate,
-            path: "media/gallery/info",
-            body: body,
-            requiresAuth: true,
-            contentType: "application/json",
-            accept: "application/json",
-            timeout: 15
-        )
-        let decoded = try JSONDecoder().decode(LumixLabGalleryResponse.self, from: data)
-        try validateHeader(decoded.header, generation: gen, expectedToken: token)
-        return decoded.data?.dataList ?? []
+        var lastError: Error?
+        for attempt in 1...4 {
+            try Task.checkCancellation()
+            do {
+                let (data, gen, token) = try await withExclusiveMediaAccess(highPriority: highPriority) {
+                    try await performDataRequest(
+                        session: controlSession,
+                        delegate: controlDelegate,
+                        path: "media/gallery/info",
+                        body: body,
+                        requiresAuth: true,
+                        contentType: "application/json",
+                        accept: "application/json",
+                        timeout: 15
+                    )
+                }
+                let decoded = try JSONDecoder().decode(LumixLabGalleryResponse.self, from: data)
+                try validateHeader(decoded.header, generation: gen, expectedToken: token)
+                return decoded.data?.dataList ?? []
+            } catch let err as LumixLabHTTPError where err.isTransientCameraBusyOrTransport && attempt < 4 {
+                lastError = err
+                DebugLogger.shared.warn("HTTPS", "media/gallery/info 暂时繁忙（\(err.localizedDescription)），重试 (\(attempt)/3)")
+                try await Task.sleep(nanoseconds: UInt64(attempt) * 400_000_000)
+            }
+        }
+        throw lastError ?? LumixLabHTTPError.malformedResponse
     }
 
     /// Fetches grid thumbnail (`category = 1`) or full-screen preview (`category = 0`).
@@ -572,34 +811,50 @@ public final class LumixLabHTTPSClient: @unchecked Sendable {
     ) async throws -> Data {
         let req = LumixLabThumbnailRequest(imageID: imageID, thumbnailCategory: category, burstID: burstID)
         let body = try JSONEncoder().encode(req)
-
-        do {
-            let (data, _, _) = try await performDataRequest(
-                session: thumbSession,
-                delegate: thumbDelegate,
-                path: "media/gallery/thumbnail",
-                body: body,
-                requiresAuth: true,
-                contentType: "application/json",
-                accept: "binary/octet-stream",
-                timeout: 12
-            )
-            return data
-        } catch let err as LumixLabHTTPError where !err.isLinkFailure {
+        var lastError: Error?
+        for attempt in 1...3 {
             try Task.checkCancellation()
-            try await Task.sleep(nanoseconds: 450_000_000)
-            let (data, _, _) = try await performDataRequest(
-                session: thumbSession,
-                delegate: thumbDelegate,
-                path: "media/gallery/thumbnail",
-                body: body,
-                requiresAuth: true,
-                contentType: "application/json",
-                accept: "binary/octet-stream",
-                timeout: 12
-            )
-            return data
+            do {
+                let (data, gen, token): (Data, UInt64, String?)
+                if attempt == 1 {
+                    (data, gen, token) = try await withThumbnailMediaAccess {
+                        try await performDataRequest(
+                            session: thumbSession,
+                            delegate: thumbDelegate,
+                            path: "media/gallery/thumbnail",
+                            body: body,
+                            requiresAuth: true,
+                            contentType: "application/json",
+                            accept: "binary/octet-stream",
+                            timeout: 6
+                        )
+                    }
+                } else {
+                    (data, gen, token) = try await withExclusiveMediaAccess(highPriority: true) {
+                        try await performDataRequest(
+                            session: thumbSession,
+                            delegate: thumbDelegate,
+                            path: "media/gallery/thumbnail",
+                            body: body,
+                            requiresAuth: true,
+                            contentType: "application/json",
+                            accept: "binary/octet-stream",
+                            timeout: 6
+                        )
+                    }
+                }
+                guard !data.isEmpty else {
+                    throw LumixLabHTTPError.malformedResponse
+                }
+                try validateBinaryPayloadNotJSONError(data, generation: gen, expectedToken: token)
+                return data
+            } catch let err as LumixLabHTTPError where !err.isLinkFailure && attempt < 3 {
+                lastError = err
+                let delayNs: UInt64 = (attempt == 1) ? 350_000_000 : 750_000_000
+                try await Task.sleep(nanoseconds: delayNs)
+            }
         }
+        throw lastError ?? LumixLabHTTPError.malformedResponse
     }
 
     /// Sends a camera command such as `"wifioff"` to cleanly shut down the camera's hotspot.
@@ -694,12 +949,14 @@ public final class LumixLabHTTPSClient: @unchecked Sendable {
                 transferDelegate.resetRejectionState()
 
                 do {
-                    let result = try await performStreamingRequest(
-                        request: request,
-                        handle: handle,
-                        reject200Status: reject200Status,
-                        onBytesChunk: chunkCb
-                    )
+                    let result = try await withExclusiveMediaAccess(highPriority: true) {
+                        try await performStreamingRequest(
+                            request: request,
+                            handle: handle,
+                            reject200Status: reject200Status,
+                            onBytesChunk: chunkCb
+                        )
+                    }
 
                     if result.statusCode == 401,
                        !usedUnquoted,
@@ -710,20 +967,32 @@ public final class LumixLabHTTPSClient: @unchecked Sendable {
                         clearTokenIfMatches(expectedGeneration: gen, expectedToken: token)
                         throw LumixLabHTTPError.httpStatus(401)
                     }
+                    if result.jsonErrorDetected {
+                        try validateBinaryPayloadNotJSONError(
+                            result.errorBody,
+                            forceJSONCheck: true,
+                            generation: gen,
+                            expectedToken: token
+                        )
+                    }
                     if result.statusCode == 200 && reject200Status {
                         return result
                     }
                     if (200...299).contains(result.statusCode) {
+                        if chunkStart == 0 && result.bytesWritten > 0 && result.bytesWritten < 2048,
+                           let small = try? Data(contentsOf: destination) {
+                            try validateBinaryPayloadNotJSONError(small, generation: gen, expectedToken: token)
+                        }
                         return result
                     }
                     if result.statusCode == 416 {
                         throw LumixLabHTTPError.httpStatus(416)
                     }
                     if (result.statusCode == 500 || result.statusCode == 502 || result.statusCode == 503 || result.statusCode == 504),
-                       networkAttempts < 2 {
+                       networkAttempts < 3 {
                         networkAttempts += 1
-                        DebugLogger.shared.warn("HTTPS", "media/image 返回 HTTP \(result.statusCode)，250ms 后重试 (\(networkAttempts)/2)")
-                        try await Task.sleep(nanoseconds: 250_000_000)
+                        DebugLogger.shared.warn("HTTPS", "media/image 返回 HTTP \(result.statusCode)，退避后重试 (\(networkAttempts)/3)")
+                        try await Task.sleep(nanoseconds: UInt64(networkAttempts) * 350_000_000)
                         continue
                     }
                     DebugLogger.shared.warn("HTTPS", "media/image 返回 HTTP \(result.statusCode): \(Self.previewText(result.errorBody))")
@@ -731,15 +1000,13 @@ public final class LumixLabHTTPSClient: @unchecked Sendable {
                 } catch is CancellationError {
                     throw CancellationError()
                 } catch let err as LumixLabHTTPError {
-                    switch err {
-                    case .transport where networkAttempts < 2:
+                    if err.isTransientCameraBusyOrTransport && networkAttempts < 3 {
                         networkAttempts += 1
-                        DebugLogger.shared.warn("HTTPS", "media/image 传输中断（\(err.localizedDescription)），250ms 后重试 (\(networkAttempts)/2)")
-                        try await Task.sleep(nanoseconds: 250_000_000)
+                        DebugLogger.shared.warn("HTTPS", "media/image 暂时繁忙或中断（\(err.localizedDescription)），退避后重试 (\(networkAttempts)/3)")
+                        try await Task.sleep(nanoseconds: UInt64(networkAttempts) * 350_000_000)
                         continue
-                    default:
-                        throw err
                     }
+                    throw err
                 } catch {
                     throw error
                 }
