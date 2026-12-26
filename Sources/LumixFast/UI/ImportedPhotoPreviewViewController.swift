@@ -569,8 +569,7 @@ public final class ImportedPhotoPreviewViewController: UIViewController {
         InfoSheetViewController.present(
             from: self,
             title: L10n.tr("preview.info.title"),
-            sections: sections,
-            darkStyle: true
+            sections: sections
         )
     }
 
@@ -649,6 +648,9 @@ public final class ImportedPhotoPreviewViewController: UIViewController {
                 return
             }
             let sheet = UIActivityViewController(activityItems: [activityItem], applicationActivities: nil)
+            if let winStyle = self.view.window?.traitCollection.userInterfaceStyle, winStyle != .unspecified {
+                sheet.overrideUserInterfaceStyle = winStyle
+            }
             sheet.popoverPresentationController?.sourceView = self.shareButton
             sheet.completionWithItemsHandler = { _, _, _, _ in
                 if let stageDir {

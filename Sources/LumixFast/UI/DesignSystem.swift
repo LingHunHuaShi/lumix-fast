@@ -1289,11 +1289,65 @@ public struct InfoSheetSection: Sendable {
 
 @MainActor
 public final class InfoSheetViewController: UIViewController {
+    private static let sheetWashColor = UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 0.08, green: 0.08, blue: 0.10, alpha: 0.72)
+            : UIColor(red: 0.95, green: 0.95, blue: 0.97, alpha: 0.74)
+    }
+
+    private static let cardFillColor = UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 0.16, green: 0.16, blue: 0.19, alpha: 0.88)
+            : UIColor(white: 1.0, alpha: 0.88)
+    }
+
+    private static let primaryTextColor = UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor.white
+            : UIColor(red: 0.07, green: 0.07, blue: 0.09, alpha: 1.0)
+    }
+
+    private static let secondaryTextColor = UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(white: 0.80, alpha: 0.88)
+            : UIColor(red: 0.24, green: 0.24, blue: 0.29, alpha: 0.90)
+    }
+
+    private static let headerTextColor = UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(white: 0.84, alpha: 0.92)
+            : UIColor(red: 0.20, green: 0.20, blue: 0.25, alpha: 0.92)
+    }
+
+    private static let pillFillColor = UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor.white.withAlphaComponent(0.13)
+            : UIColor(red: 0.10, green: 0.11, blue: 0.16, alpha: 0.085)
+    }
+
+    private static let separatorLineColor = UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor.white.withAlphaComponent(0.12)
+            : UIColor.black.withAlphaComponent(0.09)
+    }
+
     private let sheetTitle: String
     private let sections: [InfoSheetSection]
+    private let followsWindowStyle: Bool
+    private var cardViews: [UIView] = []
+    private var windowTraitRegistration: (any UITraitChangeRegistration)?
+
+    private let backdropWashView: UIView = {
+        let v = UIView()
+        v.backgroundColor = InfoSheetViewController.sheetWashColor
+        v.isUserInteractionEnabled = false
+        v.translatesAutoresizingMaskIntoConstraints = false
+        return v
+    }()
 
     private let scrollView: UIScrollView = {
         let sv = UIScrollView()
+        sv.backgroundColor = .clear
         sv.alwaysBounceVertical = true
         sv.translatesAutoresizingMaskIntoConstraints = false
         return sv
@@ -1308,9 +1362,10 @@ public final class InfoSheetViewController: UIViewController {
         return s
     }()
 
-    public init(title: String, sections: [InfoSheetSection]) {
+    public init(title: String, sections: [InfoSheetSection], followsWindowStyle: Bool = true) {
         self.sheetTitle = title
         self.sections = sections
+        self.followsWindowStyle = followsWindowStyle
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -1322,7 +1377,7 @@ public final class InfoSheetViewController: UIViewController {
     public override func viewDidLoad() {
         super.viewDidLoad()
         title = sheetTitle
-        view.backgroundColor = .systemGroupedBackground
+        view.backgroundColor = .clear
 
         navigationItem.rightBarButtonItem = UIBarButtonItem(
             barButtonSystemItem: .done,
@@ -1330,10 +1385,16 @@ public final class InfoSheetViewController: UIViewController {
             action: #selector(didTapDone)
         )
 
+        view.addSubview(backdropWashView)
         view.addSubview(scrollView)
         scrollView.addSubview(stackView)
 
         NSLayoutConstraint.activate([
+            backdropWashView.topAnchor.constraint(equalTo: view.topAnchor),
+            backdropWashView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            backdropWashView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            backdropWashView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+
             scrollView.topAnchor.constraint(equalTo: view.topAnchor),
             scrollView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             scrollView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
@@ -1347,6 +1408,42 @@ public final class InfoSheetViewController: UIViewController {
         ])
 
         renderSections()
+        registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (self: InfoSheetViewController, _) in
+            self.updateCardBorders()
+        }
+    }
+
+    public override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        syncWithWindowInterfaceStyleIfNeeded()
+    }
+
+    public override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        syncWithWindowInterfaceStyleIfNeeded()
+        if followsWindowStyle && windowTraitRegistration == nil {
+            windowTraitRegistration = view.window?.registerForTraitChanges([UITraitUserInterfaceStyle.self]) { [weak self] (_: UIWindow, _) in
+                self?.syncWithWindowInterfaceStyleIfNeeded()
+            }
+        }
+    }
+
+    private func syncWithWindowInterfaceStyleIfNeeded() {
+        guard followsWindowStyle else { return }
+        let winStyle = view.window?.traitCollection.userInterfaceStyle ?? .unspecified
+        if winStyle != .unspecified {
+            overrideUserInterfaceStyle = winStyle
+            navigationController?.overrideUserInterfaceStyle = winStyle
+        }
+    }
+
+    private func updateCardBorders() {
+        let borderColor = (traitCollection.userInterfaceStyle == .dark
+            ? UIColor.white.withAlphaComponent(0.10)
+            : UIColor.black.withAlphaComponent(0.07)).cgColor
+        for card in cardViews {
+            card.layer.borderColor = borderColor
+        }
     }
 
     @objc private func didTapDone() {
@@ -1363,7 +1460,7 @@ public final class InfoSheetViewController: UIViewController {
                 let headerLabel = UILabel()
                 headerLabel.text = header
                 headerLabel.font = .systemFont(ofSize: 13, weight: .semibold)
-                headerLabel.textColor = .secondaryLabel
+                headerLabel.textColor = Self.headerTextColor
                 let headerWrap = UIView()
                 headerLabel.translatesAutoresizingMaskIntoConstraints = false
                 headerWrap.addSubview(headerLabel)
@@ -1377,9 +1474,11 @@ public final class InfoSheetViewController: UIViewController {
             }
 
             let card = UIView()
-            card.backgroundColor = .secondarySystemGroupedBackground
+            card.backgroundColor = Self.cardFillColor
             card.layer.cornerRadius = LumixTheme.cardCornerRadius
             card.layer.cornerCurve = .continuous
+            card.layer.borderWidth = 0.5
+            cardViews.append(card)
 
             let rowsStack = UIStackView()
             rowsStack.axis = .vertical
@@ -1404,6 +1503,7 @@ public final class InfoSheetViewController: UIViewController {
             sectionStack.addArrangedSubview(card)
             stackView.addArrangedSubview(sectionStack)
         }
+        updateCardBorders()
     }
 
     private func makeRowView(_ row: InfoSheetSection.Row) -> UIView {
@@ -1419,13 +1519,13 @@ public final class InfoSheetViewController: UIViewController {
             let titleLabel = UILabel()
             titleLabel.text = title
             titleLabel.font = .systemFont(ofSize: 15, weight: .semibold)
-            titleLabel.textColor = .label
+            titleLabel.textColor = Self.primaryTextColor
             titleLabel.numberOfLines = 0
 
             let detailLabel = UILabel()
             detailLabel.text = detail
             detailLabel.font = .systemFont(ofSize: 13.5, weight: .regular)
-            detailLabel.textColor = .secondaryLabel
+            detailLabel.textColor = Self.secondaryTextColor
             detailLabel.numberOfLines = 0
 
             let textStack = UIStackView(arrangedSubviews: [titleLabel, detailLabel])
@@ -1450,7 +1550,7 @@ public final class InfoSheetViewController: UIViewController {
             let keyLabel = UILabel()
             keyLabel.text = label
             keyLabel.font = .systemFont(ofSize: 14.5, weight: .regular)
-            keyLabel.textColor = .secondaryLabel
+            keyLabel.textColor = Self.secondaryTextColor
             keyLabel.setContentHuggingPriority(.required, for: .horizontal)
             keyLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
 
@@ -1459,7 +1559,7 @@ public final class InfoSheetViewController: UIViewController {
             valLabel.font = monospaced
                 ? .monospacedDigitSystemFont(ofSize: 14.5, weight: .medium)
                 : .systemFont(ofSize: 14.5, weight: .medium)
-            valLabel.textColor = .label
+            valLabel.textColor = Self.primaryTextColor
             valLabel.textAlignment = .right
             valLabel.numberOfLines = 0
 
@@ -1485,17 +1585,11 @@ public final class InfoSheetViewController: UIViewController {
             rowStack.spacing = 8
             rowStack.translatesAutoresizingMaskIntoConstraints = false
 
-            let pillFill = UIColor { traits in
-                traits.userInterfaceStyle == .dark
-                    ? UIColor.white.withAlphaComponent(0.13)
-                    : UIColor.black.withAlphaComponent(0.06)
-            }
-
             for chipText in values {
                 // Keep UILabel.backgroundColor = .clear inside a UIView pill so iOS 26 Liquid Glass
                 // sheets never trigger vibrant UILabel backing compositing (solid white fill bug).
                 let pill = UIView()
-                pill.backgroundColor = pillFill
+                pill.backgroundColor = Self.pillFillColor
                 pill.layer.cornerRadius = 10
                 pill.layer.cornerCurve = .continuous
                 pill.clipsToBounds = true
@@ -1504,7 +1598,7 @@ public final class InfoSheetViewController: UIViewController {
                 let chip = UILabel()
                 chip.text = chipText
                 chip.font = .monospacedDigitSystemFont(ofSize: 13.5, weight: .semibold)
-                chip.textColor = .label
+                chip.textColor = Self.primaryTextColor
                 chip.textAlignment = .center
                 chip.backgroundColor = .clear
                 chip.adjustsFontSizeToFitWidth = true
@@ -1534,7 +1628,7 @@ public final class InfoSheetViewController: UIViewController {
     private func makeSeparator() -> UIView {
         let wrap = UIView()
         let line = UIView()
-        line.backgroundColor = .separator
+        line.backgroundColor = Self.separatorLineColor
         line.translatesAutoresizingMaskIntoConstraints = false
         wrap.addSubview(line)
         let scale = max(1.0, traitCollection.displayScale)
@@ -1568,11 +1662,26 @@ public final class InfoSheetViewController: UIViewController {
         sections: [InfoSheetSection],
         darkStyle: Bool = false
     ) {
-        let contentVC = InfoSheetViewController(title: title, sections: sections)
+        let contentVC = InfoSheetViewController(title: title, sections: sections, followsWindowStyle: !darkStyle)
         let nav = UINavigationController(rootViewController: contentVC)
+
+        let targetStyle: UIUserInterfaceStyle
         if darkStyle {
-            contentVC.overrideUserInterfaceStyle = .dark
-            nav.overrideUserInterfaceStyle = .dark
+            targetStyle = .dark
+        } else if let winStyle = presenter.view.window?.traitCollection.userInterfaceStyle,
+                  winStyle != .unspecified {
+            targetStyle = winStyle
+        } else {
+            let sceneStyle = UIApplication.shared.connectedScenes
+                .compactMap { $0 as? UIWindowScene }
+                .map(\.traitCollection.userInterfaceStyle)
+                .first { $0 != .unspecified }
+            targetStyle = sceneStyle ?? .unspecified
+        }
+
+        if targetStyle != .unspecified {
+            contentVC.overrideUserInterfaceStyle = targetStyle
+            nav.overrideUserInterfaceStyle = targetStyle
         }
         nav.modalPresentationStyle = .pageSheet
         if let sheet = nav.sheetPresentationController {

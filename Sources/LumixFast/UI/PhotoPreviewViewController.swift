@@ -708,8 +708,7 @@ public final class PhotoPreviewPagerViewController: UIViewController {
         InfoSheetViewController.present(
             from: self,
             title: L10n.tr("preview.info.media_title"),
-            sections: [InfoSheetSection(title: L10n.tr("preview.info.file_section"), rows: fileRows)],
-            darkStyle: true
+            sections: [InfoSheetSection(title: L10n.tr("preview.info.file_section"), rows: fileRows)]
         )
     }
 
